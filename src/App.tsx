@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AboutKeepModal } from './components/AboutKeepModal';
+import { AdminApkManagerModal } from './components/AdminApkManagerModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { NoteCard } from './components/NoteCard';
@@ -37,10 +38,12 @@ import {
   subscribeToEntitlement,
   subscribeToNotes,
   updateNoteInFirestore,
+  upsertImportedNotesBatchInFirestore,
 } from './lib/firestoreNotes';
 import type { SearchNavTarget } from './lib/searchMatch';
 import type {
   EntitlementState,
+  GoogleConnectionStatus,
   NavSection,
   Note,
   NoteType,
@@ -96,6 +99,7 @@ export default function App() {
   >(null);
   const [editLabelsOpen, setEditLabelsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [adminApkOpen, setAdminApkOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -230,6 +234,7 @@ export default function App() {
         setSharesMap(map);
       })
       .catch(() => {});
+
 
     return () => {
       unsubNotes();
@@ -623,11 +628,20 @@ export default function App() {
 
   if (!fbUser) {
     return (
-      <SignInView
-        onSignIn={handleSignIn}
-        isSigningIn={isSigningIn}
-        error={authError}
-      />
+      <>
+        <SignInView
+          onSignIn={handleSignIn}
+          isSigningIn={isSigningIn}
+          error={authError}
+          onOpenAdminApk={() => setAdminApkOpen(true)}
+          userEmail="tonygists@gmail.com"
+        />
+        <AdminApkManagerModal
+          isOpen={adminApkOpen}
+          onClose={() => setAdminApkOpen(false)}
+          userEmail="tonygists@gmail.com"
+        />
+      </>
     );
   }
 
@@ -1069,6 +1083,14 @@ export default function App() {
         storageBytes={storageBytes}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
+        onOpenAdminApk={() => setAdminApkOpen(true)}
+      />
+
+      {/* Admin APK Manager Modal */}
+      <AdminApkManagerModal
+        isOpen={adminApkOpen}
+        onClose={() => setAdminApkOpen(false)}
+        userEmail={userInfo.email}
       />
 
       {/* About Modal */}
