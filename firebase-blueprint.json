@@ -1,0 +1,132 @@
+{
+  "entities": {
+    "Note": {
+      "title": "Note",
+      "description": "Unified Tonygists Keep note synchronized across Android and Web in Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the note owner."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Note title."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 200000,
+          "description": "Plain-text note body."
+        },
+        "color": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Keep background hex color (e.g. #FFFFFF, #F28B82)."
+        },
+        "isPinned": {
+          "type": "boolean",
+          "description": "Whether the note is pinned."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Android compatibility alias for isPinned."
+        },
+        "isArchived": {
+          "type": "boolean",
+          "description": "Whether the note is archived."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Android compatibility alias for isArchived."
+        },
+        "isInTrash": {
+          "type": "boolean",
+          "description": "Whether the note is in Trash."
+        },
+        "inTrash": {
+          "type": "boolean",
+          "description": "Android compatibility alias for isInTrash."
+        },
+        "trashDeletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore Timestamp when note entered Trash."
+        },
+        "labels": {
+          "type": "array",
+          "description": "Assigned label names (max 50)."
+        },
+        "checklist": {
+          "type": "array",
+          "description": "Checklist items [{id, text, isChecked}] (max 500)."
+        },
+        "imageUris": {
+          "type": "array",
+          "description": "Attached image URLs/URIs (max 50)."
+        },
+        "drawingUris": {
+          "type": "array",
+          "description": "Attached drawing URLs/URIs (max 50)."
+        },
+        "audioUris": {
+          "type": "array",
+          "description": "Attached audio URLs/URIs (max 50)."
+        },
+        "reminderTime": {
+          "type": "number",
+          "description": "Optional reminder timestamp in epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last modification server timestamp."
+        }
+      },
+      "required": ["userId"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "User premium subscription document managed alongside the Android app.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "status": { "type": "string" },
+        "amountKobo": { "type": "number" },
+        "currency": { "type": "string" },
+        "currentPeriodEndMs": { "type": "number" }
+      },
+      "required": ["uid", "status", "amountKobo", "currency"]
+    },
+    "AdminAccess": {
+      "title": "AdminAccess",
+      "description": "Administrator PIN unlock status for a signed-in user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "unlocked": { "type": "boolean" },
+        "revokedAtMs": { "type": "number" }
+      },
+      "required": ["uid", "unlocked"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/Note" },
+      "description": "User-owned notes synchronized between Tonygists Keep Android and Web."
+    },
+    "/users/{userId}/subscription/{docId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Subscription status document ('current')."
+    },
+    "/users/{userId}/adminAccess/{docId}": {
+      "schema": { "$ref": "#/entities/AdminAccess" },
+      "description": "Admin access state document ('current')."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Tonygists Keep",
+  "description": "Cloud-synced notes, checklists, drawings, audio memos, and reminders inspired by Google Keep, with Google Sign-In and Google Keep / Takeout import.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

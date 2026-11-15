@@ -1,0 +1,1565 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Bell,
+  Camera,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Edit3,
+  Highlighter,
+  Image as ImageIcon,
+  Languages,
+  List,
+  Lock,
+  Mic,
+  Palette,
+  Paperclip,
+  PenTool,
+  Pin,
+  Plus,
+  RotateCcw,
+  Search,
+  Share2,
+  Smartphone,
+  Square,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  blobToBase64,
+  compressImageFile,
+  isCloudHttpUri,
+} from '../lib/api';
+import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
+import {
+  findNoteOccurrences,
+  splitTextWithHighlights,
+  type SearchNavTarget,
+} from '../lib/searchMatch';
+import type {
+  ChecklistItem,
+  EntitlementState,
+  Note,
+  SaveStatus,
+  ShareInfo,
+} from '../types';
+import { AudioRecorderModal } from './AudioRecorderModal';
+import { DrawingCanvasModal } from './DrawingCanvasModal';
+import { HighlightedText } from './HighlightedText';
+import { ShareNoteModal } from './ShareNoteModal';
+
+interface NoteEditorModalProps {
+  note: Note;
+  allLabels: string[];
+  entitlement: EntitlementState;
+  shareInfo: ShareInfo | null;
+  saveStatus: SaveStatus;
+  searchQuery?: string;
+  searchTarget?: SearchNavTarget | null;
+  onClose: () => void;
+  onPatchNote: (noteId: string, patch: Partial<Note>, immediate?: boolean) => Promise<void>;
+  onShareUpdated: (share: ShareInfo | null) => void;
+  onDeleteForever: (note: Note) => void;
+  initialAction?: 'image' | 'drawing' | 'audio' | 'list' | null;
+}
+
+const LANGUAGES = [
+  'Spanish',
+  'French',
+  'German',
+  'Portuguese',
+  'Italian',
+  'Japanese',
+  'Chinese (Simplified)',
+  'Arabic',
+  'Hindi',
+  'English',
+];
+
+export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
+  note,
+  allLabels,
+  entitlement,
+  shareInfo,
+  saveStatus,
+  searchQuery = '',
+  searchTarget = null,
+  onClose,
+  onPatchNote,
+  onShareUpdated,
+  onDeleteForever,
+  initialAction,
+}) => {
+  const trimmedQuery = searchQuery.trim();
+  const isSearchActive = trimmedQuery.length > 0;
+
+  const [title, setTitle] = useState(note.title);
+  const [content, setContent] = useState(note.content);
+  const [checklist, setChecklist] = useState<ChecklistItem[]>(note.checklist);
+  const [isListMode, setIsListMode] = useState(
+    initialAction === 'list' || note.checklist.length > 0
+  );
+  const [newItemText, setNewItemText] = useState('');
+
+  // Search highlight & edit-mode states
+  const [isEditingTitle, setIsEditingTitle] = useState(!isSearchActive);
+  const [isEditingBody, setIsEditingBody] = useState(!isSearchActive);
+  const [editingChecklistId, setEditingChecklistId] = useState<string | null>(null);
+  const [activeOccurrenceIdx, setActiveOccurrenceIdx] = useState<number>(() =>
+    searchTarget && searchTarget.noteId === note.id ? searchTarget.occurrenceIndex : 0
+  );
+
+  // Popovers & modals
+  const [colorOpen, setColorOpen] = useState(false);
+  const [labelOpen, setLabelOpen] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [reminderOpen, setReminderOpen] = useState(false);
+  const [translateOpen, setTranslateOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [drawingOpen, setDrawingOpen] = useState(initialAction === 'drawing');
+  const [audioOpen, setAudioOpen] = useState(
+    initialAction === 'audio' && entitlement.hasPremiumAccess
+  );
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(
+    initialAction === 'audio' && !entitlement.hasPremiumAccess
+      ? 'Cloud audio recordings require Tonygists Keep Premium or Verified Admin access. Drawings, text notes, and checklists are available on all plans.'
+      : initialAction === 'image' && !entitlement.hasPremiumAccess
+        ? 'Cloud image attachments require Tonygists Keep Premium or Verified Admin access. Drawings, text notes, and checklists are available on all plans.'
+        : null
+  );
+  const [uploading, setUploading] = useState(false);
+
+  // Reminder draft fields
+  const defaultRemDate = useMemo(() => {
+    const d = note.reminderTime ? new Date(note.reminderTime) : new Date(Date.now() + 3600_000);
+    return d.toISOString().slice(0, 10);
+  }, [note.reminderTime]);
+  const defaultRemTime = useMemo(() => {
+    const d = note.reminderTime ? new Date(note.reminderTime) : new Date(Date.now() + 3600_000);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }, [note.reminderTime]);
+
+  const [remDate, setRemDate] = useState(defaultRemDate);
+  const [remTime, setRemTime] = useState(defaultRemTime);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const contentRef = useRef<HTMLTextAreaElement>(null);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
+
+  // Compute live search occurrences aligned 1:1 with rendered fields
+  const liveNote = useMemo(
+    () => ({ ...note, title, content, checklist }),
+    [note, title, content, checklist]
+  );
+
+  const noteOccurrences = useMemo(
+    () => (isSearchActive ? findNoteOccurrences(liveNote, trimmedQuery) : []),
+    [liveNote, isSearchActive, trimmedQuery]
+  );
+
+  const occurrenceOffsets = useMemo(() => {
+    if (!isSearchActive) {
+      return {
+        title: 0,
+        content: 0,
+        checklist: new Map<string, number>(),
+        labels: new Map<string, number>(),
+      };
+    }
+    const countMatches = (t: string) =>
+      splitTextWithHighlights(t, trimmedQuery).filter((s) => s.isMatch).length;
+
+    let cursor = 0;
+    const titleOffset = cursor;
+    cursor += countMatches(title);
+
+    const contentOffset = cursor;
+    cursor += countMatches(content);
+
+    const checklistMap = new Map<string, number>();
+    for (const item of checklist) {
+      checklistMap.set(item.id, cursor);
+      cursor += countMatches(item.text);
+    }
+
+    const labelMap = new Map<string, number>();
+    for (const lbl of note.labels) {
+      labelMap.set(lbl, cursor);
+      cursor += countMatches(lbl);
+    }
+
+    return {
+      title: titleOffset,
+      content: contentOffset,
+      checklist: checklistMap,
+      labels: labelMap,
+    };
+  }, [isSearchActive, trimmedQuery, title, content, checklist, note.labels]);
+
+  // Reset search/edit state whenever opening a different note or search target
+  useEffect(() => {
+    setTitle(note.title);
+    setContent(note.content);
+    setChecklist(note.checklist);
+    setIsListMode(initialAction === 'list' || note.checklist.length > 0);
+    setEditingChecklistId(null);
+
+    if (isSearchActive) {
+      const targetIdx =
+        searchTarget && searchTarget.noteId === note.id
+          ? searchTarget.occurrenceIndex
+          : 0;
+      setActiveOccurrenceIdx(targetIdx);
+      setIsEditingTitle(false);
+      setIsEditingBody(false);
+    } else {
+      setActiveOccurrenceIdx(0);
+      setIsEditingTitle(true);
+      setIsEditingBody(true);
+    }
+  }, [note.id, searchTarget, isSearchActive, initialAction]);
+
+  // Sync incoming remote updates from Android/another tab when not actively editing that field
+  useEffect(() => {
+    if (document.activeElement !== titleInputRef.current) {
+      setTitle(note.title);
+    }
+    if (document.activeElement !== contentRef.current) {
+      setContent(note.content);
+    }
+    setChecklist(note.checklist);
+    if (note.checklist.length > 0) setIsListMode(true);
+  }, [note.id, note.updatedAt, note.title, note.content, note.checklist]);
+
+  useEffect(() => {
+    if (initialAction === 'image' && entitlement.hasPremiumAccess) {
+      const t = window.setTimeout(() => fileInputRef.current?.click(), 120);
+      return () => window.clearTimeout(t);
+    }
+  }, [initialAction, entitlement.hasPremiumAccess]);
+
+  // Escape key closes modal cleanly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !drawingOpen && !audioOpen && !shareOpen && !lightboxUrl) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
+
+  const scrollToOccurrence = useCallback((idx: number) => {
+    const container = scrollBodyRef.current;
+    if (!container) return;
+    const markEl = container.querySelector<HTMLElement>(
+      `[data-note-occurrence="${idx}"]`
+    );
+    if (!markEl) return;
+
+    const containerRect = container.getBoundingClientRect();
+    const markRect = markEl.getBoundingClientRect();
+    const offsetInsideContainer =
+      markRect.top - containerRect.top + container.scrollTop;
+    const desiredTop = Math.max(
+      0,
+      offsetInsideContainer - container.clientHeight * 0.36
+    );
+    container.scrollTo({ top: desiredTop, behavior: 'smooth' });
+  }, []);
+
+  // Scroll reliably to the active search match after render & layout settle
+  useEffect(() => {
+    if (!isSearchActive || noteOccurrences.length === 0) return;
+
+    const clampedIdx = Math.min(activeOccurrenceIdx, noteOccurrences.length - 1);
+    let cancelled = false;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!cancelled) scrollToOccurrence(clampedIdx);
+      });
+    });
+
+    const settleTimer = window.setTimeout(() => {
+      if (!cancelled) scrollToOccurrence(clampedIdx);
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      window.clearTimeout(settleTimer);
+    };
+  }, [
+    note.id,
+    isSearchActive,
+    activeOccurrenceIdx,
+    noteOccurrences.length,
+    isEditingBody,
+    isEditingTitle,
+    editingChecklistId,
+    isListMode,
+    scrollToOccurrence,
+  ]);
+
+  const jumpToOccurrence = (nextIdx: number) => {
+    if (noteOccurrences.length === 0) return;
+    const wrapped =
+      ((nextIdx % noteOccurrences.length) + noteOccurrences.length) %
+      noteOccurrences.length;
+    const targetOcc = noteOccurrences[wrapped];
+    if (targetOcc.field === 'title') setIsEditingTitle(false);
+    if (targetOcc.field === 'content') setIsEditingBody(false);
+    if (targetOcc.field === 'checklist') setEditingChecklistId(null);
+    setActiveOccurrenceIdx(wrapped);
+  };
+
+  const wordCount = useMemo(() => {
+    const combined = `${title} ${content} ${checklist.map((c) => c.text).join(' ')}`.trim();
+    if (!combined) return 0;
+    return combined.split(/\s+/).filter(Boolean).length;
+  }, [title, content, checklist]);
+
+  const charCount = useMemo(() => {
+    return (
+      title.length +
+      content.length +
+      checklist.reduce((acc, c) => acc + c.text.length, 0)
+    );
+  }, [title, content, checklist]);
+
+  const handleTitleChange = (val: string) => {
+    setTitle(val);
+    onPatchNote(note.id, { title: val });
+  };
+
+  const handleContentChange = (val: string) => {
+    setContent(val);
+    onPatchNote(note.id, { content: val });
+  };
+
+  const handleInsertPrefix = (prefix: string) => {
+    setIsEditingBody(true);
+    requestAnimationFrame(() => {
+      const el = contentRef.current;
+      if (!el) {
+        const next = content ? `${content}\n${prefix}` : prefix;
+        handleContentChange(next);
+        return;
+      }
+      const start = el.selectionStart ?? content.length;
+      const end = el.selectionEnd ?? content.length;
+      const before = content.slice(0, start);
+      const after = content.slice(end);
+      const needsNewline = before.length > 0 && !before.endsWith('\n');
+      const insertion = `${needsNewline ? '\n' : ''}${prefix}`;
+      const next = `${before}${insertion}${after}`;
+      handleContentChange(next);
+      requestAnimationFrame(() => {
+        el.focus();
+        const cursor = before.length + insertion.length;
+        el.setSelectionRange(cursor, cursor);
+      });
+    });
+  };
+
+  const commitChecklist = (next: ChecklistItem[], immediate = false) => {
+    setChecklist(next);
+    onPatchNote(note.id, { checklist: next }, immediate);
+  };
+
+  const handleAddChecklistItem = () => {
+    const text = newItemText.trim();
+    if (!text) return;
+    const next: ChecklistItem[] = [
+      ...checklist,
+      {
+        id: crypto.randomUUID(),
+        text,
+        isChecked: false,
+      },
+    ];
+    setNewItemText('');
+    commitChecklist(next, true);
+  };
+
+  const handleToggleItem = (itemId: string) => {
+    const toggled = checklist.map((item) =>
+      item.id === itemId ? { ...item, isChecked: !item.isChecked } : item
+    );
+    const unfinished = toggled.filter((i) => !i.isChecked);
+    const finished = toggled.filter((i) => i.isChecked);
+    commitChecklist([...unfinished, ...finished], true);
+  };
+
+  const handleMoveItem = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= checklist.length) return;
+    const copy = [...checklist];
+    const [removed] = copy.splice(index, 1);
+    copy.splice(target, 0, removed);
+    commitChecklist(copy, true);
+  };
+
+  const handleUpdateItemText = (itemId: string, text: string) => {
+    const next = checklist.map((i) => (i.id === itemId ? { ...i, text } : i));
+    setChecklist(next);
+    onPatchNote(note.id, { checklist: next });
+  };
+
+  const handleDeleteItem = (itemId: string) => {
+    commitChecklist(checklist.filter((i) => i.id !== itemId), true);
+  };
+
+  const handleToggleChecklistMode = () => {
+    if (!isListMode) {
+      setIsListMode(true);
+      const lines = content
+        .split('\n')
+        .map((l) => l.replace(/^[•\-*]\s+/, '').trim())
+        .filter(Boolean);
+      const items: ChecklistItem[] =
+        checklist.length > 0
+          ? checklist
+          : lines.map((line) => ({
+              id: crypto.randomUUID(),
+              text: line,
+              isChecked: false,
+            }));
+      setChecklist(items);
+      onPatchNote(note.id, { checklist: items, content: checklist.length > 0 ? content : '' }, true);
+      if (checklist.length === 0) setContent('');
+    } else {
+      setIsListMode(false);
+      setIsEditingBody(true);
+      const plain = checklist.map((i) => i.text).filter(Boolean).join('\n');
+      const nextContent = content ? `${content}\n${plain}`.trim() : plain;
+      setContent(nextContent);
+      setChecklist([]);
+      onPatchNote(note.id, { content: nextContent, checklist: [] }, true);
+    }
+  };
+
+  const handleImageFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    if (!entitlement.hasPremiumAccess) {
+      setUploadError(
+        'Cloud image attachments require Tonygists Keep Premium or Verified Admin access.'
+      );
+      return;
+    }
+    setUploadError(null);
+    setUploading(true);
+    try {
+      const nextUris = [...note.imageUris];
+      for (const file of Array.from(files)) {
+        const compressed = await compressImageFile(file);
+        const res = await api.uploadMedia({
+          noteId: note.id,
+          kind: 'image',
+          filename: file.name || 'photo.jpg',
+          mimeType: compressed.mimeType,
+          base64Data: compressed.base64,
+        });
+        nextUris.push(res.url);
+      }
+      await onPatchNote(note.id, { imageUris: nextUris }, true);
+    } catch (err: any) {
+      setUploadError(err?.message || 'Failed to upload image');
+    } finally {
+      setUploading(false);
+      setAttachOpen(false);
+    }
+  };
+
+  const handleSaveDrawing = async (dataUrl: string) => {
+    setUploadError(null);
+    setUploading(true);
+    try {
+      const res = await api.uploadMedia({
+        noteId: note.id,
+        kind: 'drawing',
+        filename: `drawing-${Date.now()}.png`,
+        mimeType: 'image/png',
+        base64Data: dataUrl,
+      });
+      await onPatchNote(
+        note.id,
+        { drawingUris: [...note.drawingUris, res.url] },
+        true
+      );
+    } catch (err: any) {
+      setUploadError(err?.message || 'Failed to save drawing');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleSaveAudio = async (blob: Blob, _durationSec: number, mimeType: string) => {
+    if (!entitlement.hasPremiumAccess) {
+      setUploadError(
+        'Cloud audio recordings require Tonygists Keep Premium or Verified Admin access.'
+      );
+      return;
+    }
+    setUploadError(null);
+    setUploading(true);
+    try {
+      const base64Data = await blobToBase64(blob);
+      const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
+      const res = await api.uploadMedia({
+        noteId: note.id,
+        kind: 'audio',
+        filename: `voice-memo-${Date.now()}.${ext}`,
+        mimeType,
+        base64Data,
+      });
+      await onPatchNote(
+        note.id,
+        { audioUris: [...note.audioUris, res.url] },
+        true
+      );
+    } catch (err: any) {
+      setUploadError(err?.message || 'Failed to save audio recording');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleRemoveMediaUri = async (
+    field: 'imageUris' | 'drawingUris' | 'audioUris',
+    uri: string
+  ) => {
+    try {
+      const next = note[field].filter((u) => u !== uri);
+      await onPatchNote(note.id, { [field]: next }, true);
+      if (uri.includes('/api/media/')) {
+        await api.deleteMedia(uri).catch(() => {});
+      }
+    } catch (err: any) {
+      setUploadError(err?.message || 'Failed to remove attachment');
+    }
+  };
+
+  const handleToggleLabel = (labelName: string) => {
+    const has = note.labels.includes(labelName);
+    const nextLabels = has
+      ? note.labels.filter((l) => l !== labelName)
+      : [...note.labels, labelName];
+    onPatchNote(note.id, { labels: nextLabels }, true);
+  };
+
+  const handleSaveReminder = async () => {
+    const timestamp = new Date(`${remDate}T${remTime || '09:00'}`).getTime();
+    if (Number.isNaN(timestamp)) return;
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+    await onPatchNote(note.id, { reminderTime: timestamp }, true);
+    setReminderOpen(false);
+  };
+
+  const handleTranslate = async (lang: string) => {
+    setTranslateOpen(false);
+    setTranslating(true);
+    setUploadError(null);
+    try {
+      const res = await api.translateNote({
+        title,
+        content,
+        checklistItems: checklist.map((c) => c.text),
+        targetLanguage: lang,
+      });
+      setTitle(res.title);
+      setContent(res.content);
+      const nextList = checklist.map((item, idx) => ({
+        ...item,
+        text: res.checklistItems?.[idx] ?? item.text,
+      }));
+      setChecklist(nextList);
+      await onPatchNote(
+        note.id,
+        {
+          title: res.title,
+          content: res.content,
+          checklist: nextList,
+        },
+        true
+      );
+    } catch (err: any) {
+      setUploadError(err?.message || 'Translation failed');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const normalizedColor = normalizeHexColor(note.color);
+  const colorClasses = getNoteColorClasses(normalizedColor);
+
+  const visualMedia: Array<{ field: 'imageUris' | 'drawingUris'; uri: string }> = [
+    ...note.imageUris.map((uri) => ({ field: 'imageUris' as const, uri })),
+    ...note.drawingUris.map((uri) => ({ field: 'drawingUris' as const, uri })),
+  ];
+
+  const uncheckedItems = checklist.filter((i) => !i.isChecked);
+  const checkedItems = checklist.filter((i) => i.isChecked);
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center sm:p-4 bg-black/55 backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`w-full h-full sm:h-auto sm:max-h-[90vh] sm:max-w-2xl sm:rounded-3xl border flex flex-col overflow-hidden shadow-2xl transition-colors ${colorClasses}`}
+      >
+        {/* TOP TOOLBAR */}
+        <div className="flex items-center justify-between px-2 sm:px-4 py-2.5 border-b border-black/5 dark:border-white/10 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Back to notes"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
+              {translating
+                ? 'Translating...'
+                : uploading
+                  ? 'Uploading attachment...'
+                  : saveStatus === 'saving' || note.hasPendingWrites
+                    ? 'Syncing...'
+                    : saveStatus === 'offline'
+                      ? 'Offline (cached)'
+                      : saveStatus === 'error'
+                        ? 'Save error'
+                        : 'Synced'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-0.5 sm:gap-1 relative">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setTranslateOpen((v) => !v)}
+                title="Translate note"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <Languages className="w-5 h-5" />
+              </button>
+              {translateOpen && (
+                <div className="absolute right-0 mt-2 w-48 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-50 max-h-64 overflow-y-auto">
+                  <div className="px-3 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    Translate note to
+                  </div>
+                  {LANGUAGES.map((lang) => (
+                    <button
+                      key={lang}
+                      type="button"
+                      onClick={() => handleTranslate(lang)}
+                      className="w-full px-3 py-2 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      {lang}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onPatchNote(note.id, { isPinned: !note.isPinned }, true)}
+              title={note.isPinned ? 'Unpin' : 'Pin'}
+              className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
+                note.isPinned ? 'text-orange-600 dark:text-orange-400' : ''
+              }`}
+            >
+              <Pin className={`w-5 h-5 ${note.isPinned ? 'fill-current' : ''}`} />
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setReminderOpen((v) => !v)}
+                title="Set reminder"
+                className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
+                  note.reminderTime ? 'text-purple-700 dark:text-purple-300' : ''
+                }`}
+              >
+                <Bell className="w-5 h-5" />
+              </button>
+              {reminderOpen && (
+                <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-4 z-50 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-display font-semibold text-sm">Set reminder</span>
+                    {note.reminderTime && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await onPatchNote(note.id, { reminderTime: null }, true);
+                          setReminderOpen(false);
+                        }}
+                        className="text-xs text-red-600 dark:text-red-400 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="date"
+                      value={remDate}
+                      onChange={(e) => setRemDate(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-xs"
+                    />
+                    <input
+                      type="time"
+                      value={remTime}
+                      onChange={(e) => setRemTime(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-xs"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setReminderOpen(false)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveReminder}
+                      className="px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
+                    >
+                      Save reminder
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                onPatchNote(
+                  note.id,
+                  { isArchived: !note.isArchived, isPinned: false },
+                  true
+                )
+              }
+              title={note.isArchived ? 'Unarchive' : 'Archive'}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              {note.isArchived ? (
+                <ArchiveRestore className="w-5 h-5" />
+              ) : (
+                <Archive className="w-5 h-5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShareOpen(true)}
+              title="Share note"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <Share2 className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* SEARCH MATCH NAVIGATOR BAR */}
+        {isSearchActive && noteOccurrences.length > 0 && (
+          <div className="px-3 sm:px-5 py-2 bg-yellow-50/90 dark:bg-yellow-950/35 border-b border-yellow-200/80 dark:border-yellow-900/50 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <Search className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0" />
+              <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                Match{' '}
+                <span className="font-semibold tabular-nums">
+                  {Math.min(activeOccurrenceIdx + 1, noteOccurrences.length)} of{' '}
+                  {noteOccurrences.length}
+                </span>{' '}
+                for &ldquo;{trimmedQuery}&rdquo;
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => jumpToOccurrence(activeOccurrenceIdx - 1)}
+                title="Previous match"
+                aria-label="Previous match"
+                className="p-1.5 rounded-lg hover:bg-yellow-200/70 dark:hover:bg-yellow-900/50 text-slate-700 dark:text-slate-200"
+              >
+                <ChevronUp className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToOccurrence(activeOccurrenceIdx + 1)}
+                title="Next match"
+                aria-label="Next match"
+                className="p-1.5 rounded-lg hover:bg-yellow-200/70 dark:hover:bg-yellow-900/50 text-slate-700 dark:text-slate-200"
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+              {!isListMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isEditingBody) {
+                      setIsEditingBody(false);
+                      setIsEditingTitle(false);
+                    } else {
+                      setIsEditingBody(true);
+                      requestAnimationFrame(() => contentRef.current?.focus());
+                    }
+                  }}
+                  className="ml-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1"
+                >
+                  {isEditingBody ? (
+                    <>
+                      <Highlighter className="w-3.5 h-3.5 text-orange-500" />
+                      Show highlights
+                    </>
+                  ) : (
+                    <>
+                      <Edit3 className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                      Edit
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* MAIN SCROLLABLE EDITOR BODY */}
+        <div
+          ref={scrollBodyRef}
+          className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-4"
+        >
+          {uploadError && (
+            <div className="rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-3 py-2 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+              <span>{uploadError}</span>
+              <button type="button" onClick={() => setUploadError(null)}>
+                <X className="w-4 h-4 shrink-0" />
+              </button>
+            </div>
+          )}
+
+          {/* Attached Images & Drawings */}
+          {visualMedia.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {visualMedia.map(({ field, uri }, idx) => {
+                const isCloud = isCloudHttpUri(uri);
+                return (
+                  <div
+                    key={`${uri}-${idx}`}
+                    className="group relative rounded-xl overflow-hidden bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10"
+                  >
+                    {isCloud ? (
+                      <img
+                        src={uri}
+                        alt={field === 'drawingUris' ? 'Drawing attachment' : 'Image attachment'}
+                        referrerPolicy="no-referrer"
+                        onLoad={() => {
+                          if (isSearchActive && noteOccurrences.length > 0) {
+                            scrollToOccurrence(activeOccurrenceIdx);
+                          }
+                        }}
+                        onClick={() => setLightboxUrl(uri)}
+                        className="w-full max-h-64 object-cover cursor-zoom-in"
+                      />
+                    ) : (
+                      <div className="p-4 flex items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
+                        <Smartphone className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="font-semibold">
+                            {field === 'drawingUris' ? 'Android drawing' : 'Android image'}
+                          </div>
+                          <div className="text-[11px] opacity-80 truncate">
+                            Stored locally on your Android phone
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    <div className="absolute top-2 right-2 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                      {isCloud && (
+                        <a
+                          href={uri}
+                          download
+                          title="Download image"
+                          className="p-1.5 rounded-full bg-black/65 text-white hover:bg-black/85"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveMediaUri(field, uri)}
+                        title="Remove attachment"
+                        className="p-1.5 rounded-full bg-black/65 text-white hover:bg-red-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Audio Attachments */}
+          {note.audioUris.length > 0 && (
+            <div className="space-y-2">
+              {note.audioUris.map((uri, idx) => {
+                const isCloud = isCloudHttpUri(uri);
+                return (
+                  <div
+                    key={`${uri}-${idx}`}
+                    className="rounded-xl bg-black/5 dark:bg-white/10 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Mic className="w-4 h-4 text-orange-500 shrink-0" />
+                      <span className="text-xs font-medium truncate">
+                        {isCloud ? `Voice recording ${idx + 1}` : 'Android device recording'}
+                      </span>
+                    </div>
+                    {isCloud ? (
+                      <audio controls src={uri} className="flex-1 h-9 min-w-0" />
+                    ) : (
+                      <span className="flex-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                        Stored locally on Android phone
+                      </span>
+                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isCloud && (
+                        <a
+                          href={uri}
+                          download
+                          title="Download audio"
+                          className="p-2 rounded-full hover:bg-black/10 dark:hover:bg-white/10"
+                        >
+                          <Download className="w-4 h-4" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveMediaUri('audioUris', uri)}
+                        title="Delete recording"
+                        className="p-2 rounded-full hover:bg-red-100 dark:hover:bg-red-950/60 text-red-600 dark:text-red-400"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Title (highlighted in search mode; tap to edit) */}
+          {isSearchActive && !isEditingTitle && title ? (
+            <h2
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                setIsEditingTitle(true);
+                requestAnimationFrame(() => titleInputRef.current?.focus());
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setIsEditingTitle(true);
+                  requestAnimationFrame(() => titleInputRef.current?.focus());
+                }
+              }}
+              title="Click to edit title"
+              className="w-full font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white cursor-text break-words"
+            >
+              <HighlightedText
+                text={title}
+                query={trimmedQuery}
+                occurrenceOffset={occurrenceOffsets.title}
+                activeOccurrenceIndex={activeOccurrenceIdx}
+              />
+            </h2>
+          ) : (
+            <input
+              ref={titleInputRef}
+              type="text"
+              value={title}
+              onChange={(e) => handleTitleChange(e.target.value)}
+              onBlur={() => {
+                if (isSearchActive) setIsEditingTitle(false);
+              }}
+              placeholder="Title"
+              className="w-full bg-transparent font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
+            />
+          )}
+
+          {/* Complete Original Body (highlighted view during search navigation; tap to edit) OR Checklist */}
+          {!isListMode ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-black/5 dark:border-white/10">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleInsertPrefix('• ')}
+                    title="Insert bullet line"
+                    className="px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-xs font-medium flex items-center gap-1 text-slate-600 dark:text-slate-300"
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    Bullet
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleChecklistMode}
+                    title="Convert to checklist"
+                    className="px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-xs font-medium flex items-center gap-1 text-slate-600 dark:text-slate-300"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    Checklist
+                  </button>
+                </div>
+
+                {isSearchActive && !isEditingBody && content && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditingBody(true);
+                      requestAnimationFrame(() => contentRef.current?.focus());
+                    }}
+                    className="px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-xs font-medium text-purple-700 dark:text-purple-300 flex items-center gap-1"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Tap text to edit
+                  </button>
+                )}
+              </div>
+
+              {isSearchActive && !isEditingBody && content ? (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setIsEditingBody(true);
+                    requestAnimationFrame(() => contentRef.current?.focus());
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      setIsEditingBody(true);
+                      requestAnimationFrame(() => contentRef.current?.focus());
+                    }
+                  }}
+                  className="min-h-[180px] text-sm sm:text-base text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words leading-relaxed cursor-text select-text"
+                >
+                  <HighlightedText
+                    text={content}
+                    query={trimmedQuery}
+                    occurrenceOffset={occurrenceOffsets.content}
+                    activeOccurrenceIndex={activeOccurrenceIdx}
+                  />
+                </div>
+              ) : (
+                <textarea
+                  ref={contentRef}
+                  value={content}
+                  onChange={(e) => handleContentChange(e.target.value)}
+                  placeholder="Note"
+                  rows={8}
+                  className="w-full min-h-[180px] bg-transparent text-sm sm:text-base text-slate-800 dark:text-slate-100 placeholder:text-slate-400 leading-relaxed focus:outline-none resize-y"
+                />
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {uncheckedItems.map((item) => {
+                const idx = checklist.findIndex((c) => c.id === item.id);
+                const isEditingItem = !isSearchActive || editingChecklistId === item.id;
+                return (
+                  <div key={item.id} className="flex items-center gap-2 group">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleItem(item.id)}
+                      aria-label="Mark item completed"
+                      className="p-1 text-slate-500 hover:text-purple-600"
+                    >
+                      <Square className="w-4 h-4" />
+                    </button>
+                    {isEditingItem ? (
+                      <input
+                        type="text"
+                        value={item.text}
+                        autoFocus={isSearchActive && editingChecklistId === item.id}
+                        onBlur={() => {
+                          if (isSearchActive) setEditingChecklistId(null);
+                        }}
+                        onChange={(e) => handleUpdateItemText(item.id, e.target.value)}
+                        className="flex-1 bg-transparent text-sm sm:text-base focus:outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setEditingChecklistId(item.id)}
+                        className="flex-1 text-left text-sm sm:text-base break-words cursor-text"
+                      >
+                        <HighlightedText
+                          text={item.text || 'Empty item'}
+                          query={trimmedQuery}
+                          occurrenceOffset={occurrenceOffsets.checklist.get(item.id)}
+                          activeOccurrenceIndex={activeOccurrenceIdx}
+                        />
+                      </button>
+                    )}
+                    <div className="flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => handleMoveItem(idx, -1)}
+                        disabled={idx === 0}
+                        title="Move up"
+                        className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveItem(idx, 1)}
+                        disabled={idx === checklist.length - 1}
+                        title="Move down"
+                        className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteItem(item.id)}
+                        title="Remove item"
+                        className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 text-slate-500 hover:text-red-500"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Add new checklist item */}
+              <div className="flex items-center gap-2 pt-1">
+                <Plus className="w-4 h-4 text-slate-400 ml-1" />
+                <input
+                  type="text"
+                  value={newItemText}
+                  onChange={(e) => setNewItemText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddChecklistItem();
+                    }
+                  }}
+                  placeholder="List item"
+                  className="flex-1 bg-transparent text-sm sm:text-base placeholder:text-slate-400 focus:outline-none"
+                />
+                {newItemText.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleAddChecklistItem}
+                    className="px-2.5 py-1 rounded-lg bg-orange-500 text-white text-xs font-semibold"
+                  >
+                    Add
+                  </button>
+                )}
+              </div>
+
+              {checkedItems.length > 0 && (
+                <div className="pt-3 mt-3 border-t border-black/10 dark:border-white/10 space-y-2">
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                    {checkedItems.length} completed {checkedItems.length === 1 ? 'item' : 'items'}
+                  </div>
+                  {checkedItems.map((item) => (
+                    <div key={item.id} className="flex items-center gap-2 opacity-75 group">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleItem(item.id)}
+                        aria-label="Uncheck item"
+                        className="p-1 text-purple-600 dark:text-purple-400"
+                      >
+                        <CheckSquare className="w-4 h-4" />
+                      </button>
+                      <span className="flex-1 text-sm line-through break-words">
+                        <HighlightedText
+                          text={item.text}
+                          query={trimmedQuery}
+                          occurrenceOffset={occurrenceOffsets.checklist.get(item.id)}
+                          activeOccurrenceIndex={activeOccurrenceIdx}
+                        />
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteItem(item.id)}
+                        className="p-1 rounded opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Metadata & Word/Character Counts */}
+          <div className="pt-3 border-t border-black/5 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-2">
+              {note.reminderTime && (
+                <span className="inline-flex items-center gap-1 font-medium text-purple-700 dark:text-purple-300">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Reminder: {new Date(note.reminderTime).toLocaleString()}
+                </span>
+              )}
+              {note.labels.length > 0 && (
+                <span className="inline-flex flex-wrap items-center gap-1">
+                  Labels:{' '}
+                  {note.labels.map((lbl, idx) => (
+                    <React.Fragment key={lbl}>
+                      {idx > 0 && <span aria-hidden="true">·</span>}
+                      <HighlightedText
+                        text={lbl}
+                        query={trimmedQuery}
+                        occurrenceOffset={occurrenceOffsets.labels.get(lbl)}
+                        activeOccurrenceIndex={activeOccurrenceIdx}
+                      />
+                    </React.Fragment>
+                  ))}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 tabular-nums ml-auto">
+              <span>{wordCount} words</span>
+              <span aria-hidden="true">·</span>
+              <span>{charCount} chars</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Edited{' '}
+                {new Date(note.updatedAt).toLocaleString([], {
+                  month: 'short',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* BOTTOM TOOLBAR */}
+        <div className="px-2 sm:px-4 py-2 border-t border-black/5 dark:border-white/10 flex items-center justify-between shrink-0 relative">
+          <div className="flex items-center gap-0.5 sm:gap-1">
+            {/* Add Attachment */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setAttachOpen((v) => !v);
+                  setColorOpen(false);
+                  setLabelOpen(false);
+                }}
+                title="Add attachment"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <Paperclip className="w-5 h-5" />
+              </button>
+
+              {attachOpen && (
+                <div className="absolute left-0 bottom-full mb-2 w-56 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl py-1.5 z-50">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!entitlement.hasPremiumAccess) {
+                        setAttachOpen(false);
+                        setUploadError(
+                          'Cloud image attachments require Tonygists Keep Premium or Verified Admin access.'
+                        );
+                        return;
+                      }
+                      fileInputRef.current?.click();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <ImageIcon className="w-4 h-4 text-orange-500" />
+                      Add image
+                    </span>
+                    {!entitlement.hasPremiumAccess && <Lock className="w-3.5 h-3.5 text-slate-400" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!entitlement.hasPremiumAccess) {
+                        setAttachOpen(false);
+                        setUploadError(
+                          'Cloud camera attachments require Tonygists Keep Premium or Verified Admin access.'
+                        );
+                        return;
+                      }
+                      cameraInputRef.current?.click();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Camera className="w-4 h-4 text-purple-600" />
+                      Take photo
+                    </span>
+                    {!entitlement.hasPremiumAccess && <Lock className="w-3.5 h-3.5 text-slate-400" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      setDrawingOpen(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <PenTool className="w-4 h-4 text-orange-500" />
+                    Drawing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      if (!entitlement.hasPremiumAccess) {
+                        setUploadError(
+                          'Cloud audio recordings require Tonygists Keep Premium or Verified Admin access.'
+                        );
+                        return;
+                      }
+                      setAudioOpen(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Mic className="w-4 h-4 text-purple-600" />
+                      Recording
+                    </span>
+                    {!entitlement.hasPremiumAccess && <Lock className="w-3.5 h-3.5 text-slate-400" />}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Toggle Checklist */}
+            <button
+              type="button"
+              onClick={handleToggleChecklistMode}
+              title={isListMode ? 'Convert to text note' : 'Add checkboxes'}
+              className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
+                isListMode ? 'text-purple-700 dark:text-purple-300' : ''
+              }`}
+            >
+              <CheckSquare className="w-5 h-5" />
+            </button>
+
+            {/* Add Label */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setLabelOpen((v) => !v);
+                  setColorOpen(false);
+                  setAttachOpen(false);
+                }}
+                title="Add label"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <Tag className="w-5 h-5" />
+              </button>
+              {labelOpen && (
+                <div className="absolute left-0 bottom-full mb-2 w-56 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-2 z-50 max-h-60 overflow-y-auto">
+                  <div className="px-2 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    Label note
+                  </div>
+                  {allLabels.map((lbl) => {
+                    const checked = note.labels.includes(lbl);
+                    return (
+                      <button
+                        key={lbl}
+                        type="button"
+                        onClick={() => handleToggleLabel(lbl)}
+                        className="w-full px-2.5 py-2 rounded-lg text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <span className="truncate">{lbl}</span>
+                        {checked && <Check className="w-4 h-4 text-purple-600 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Background Colour */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setColorOpen((v) => !v);
+                  setLabelOpen(false);
+                  setAttachOpen(false);
+                }}
+                title="Background colour"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <Palette className="w-5 h-5" />
+              </button>
+              {colorOpen && (
+                <div className="absolute left-0 bottom-full mb-2 p-3 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl grid grid-cols-6 gap-2 z-50 w-64">
+                  {KEEP_COLORS.map((c) => (
+                    <button
+                      key={c.hex}
+                      type="button"
+                      title={c.name}
+                      onClick={() => {
+                        onPatchNote(note.id, { color: c.hex }, true);
+                        setColorOpen(false);
+                      }}
+                      className={`w-8 h-8 rounded-full border transition-transform hover:scale-110 ${
+                        normalizedColor === c.hex
+                          ? 'ring-2 ring-purple-600 border-purple-600'
+                          : 'border-slate-300 dark:border-slate-600'
+                      }`}
+                      style={{ backgroundColor: c.swatch }}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1">
+            {note.isInTrash ? (
+              <>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await onPatchNote(note.id, { isInTrash: false }, true);
+                    onClose();
+                  }}
+                  className="px-3 py-2 rounded-xl text-xs font-semibold hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteForever(note);
+                    onClose();
+                  }}
+                  className="px-3 py-2 rounded-xl text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Delete forever
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  await onPatchNote(note.id, { isInTrash: true, isPinned: false }, true);
+                  onClose();
+                }}
+                title="Delete note"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-red-100 dark:hover:bg-red-950/50 text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400"
+              >
+                <Trash2 className="w-5 h-5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Hidden file & camera inputs */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(e) => handleImageFiles(e.target.files)}
+        />
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={(e) => handleImageFiles(e.target.files)}
+        />
+      </div>
+
+      {/* Image Lightbox */}
+      {lightboxUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
+          onClick={() => setLightboxUrl(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="absolute top-4 right-4 p-2 rounded-full bg-white/10 text-white hover:bg-white/20"
+          >
+            <X className="w-6 h-6" />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="Full preview"
+            referrerPolicy="no-referrer"
+            className="max-w-full max-h-full rounded-xl object-contain"
+          />
+        </div>
+      )}
+
+      {/* Drawing Studio */}
+      <DrawingCanvasModal
+        isOpen={drawingOpen}
+        onClose={() => setDrawingOpen(false)}
+        onSaveDrawing={handleSaveDrawing}
+      />
+
+      {/* Audio Recorder */}
+      <AudioRecorderModal
+        isOpen={audioOpen}
+        onClose={() => setAudioOpen(false)}
+        onSaveAudio={handleSaveAudio}
+      />
+
+      {/* Share Modal */}
+      <ShareNoteModal
+        note={note}
+        shareInfo={shareInfo}
+        isOpen={shareOpen}
+        onClose={() => setShareOpen(false)}
+        onShareUpdated={onShareUpdated}
+      />
+    </div>
+  );
+};
