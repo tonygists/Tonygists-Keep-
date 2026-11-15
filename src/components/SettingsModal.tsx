@@ -6,7 +6,6 @@ import {
   HardDrive,
   LogOut,
   ShieldCheck,
-  Smartphone,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,7 +33,6 @@ interface SettingsModalProps {
     >
   ) => Promise<void>;
   onSignOut: () => void;
-  onOpenAdminApk?: () => void;
 }
 
 const RETENTION_OPTIONS = [
@@ -55,7 +53,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   storageBytes,
   onUpdatePreferences,
   onSignOut,
-  onOpenAdminApk,
 }) => {
   if (!isOpen) return null;
 
@@ -275,34 +272,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
           </section>
-
-          {/* Admin APK Management */}
-          {(user.email === 'tonygists@gmail.com' || entitlement.tier === 'admin') && (
-            <section className="space-y-3">
-              <h3 className="text-xs font-semibold text-orange-600 dark:text-orange-400">
-                Admin: Android App &amp; APK Management
-              </h3>
-              <div className="rounded-xl border border-orange-200 dark:border-orange-900/60 p-4 bg-orange-50/50 dark:bg-orange-950/20 flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm font-semibold text-slate-900 dark:text-white">Tonygists Keep APK Releases &amp; Uploads</div>
-                  <div className="text-xs text-slate-600 dark:text-slate-300">
-                    Upload new Android APK files, update version release notes, and view download analytics.
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenAdminApk?.();
-                  }}
-                  className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-95 text-white text-xs font-semibold flex items-center gap-2 shrink-0 shadow-md shadow-orange-500/20"
-                >
-                  <Smartphone className="w-4 h-4" />
-                  <span>Manage APK / Upload</span>
-                </button>
-              </div>
-            </section>
-          )}
         </div>
       </div>
     </div>

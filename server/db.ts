@@ -26,15 +26,9 @@ export function runMigrations() {
     // Ignore inspection error
   }
 
-  const migrationsDir = path.resolve(process.cwd(), 'migrations');
-  const files = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith('.sql'))
-    .sort();
-  for (const file of files) {
-    const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-    db.exec(sql);
-  }
+  const migrationPath = path.resolve(process.cwd(), 'migrations', '0001_initial.sql');
+  const sql = fs.readFileSync(migrationPath, 'utf8');
+  db.exec(sql);
 }
 
 runMigrations();

@@ -45,24 +45,3 @@ CREATE TABLE IF NOT EXISTS shared_notes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_shared_notes_token ON shared_notes(share_token);
-
-CREATE TABLE IF NOT EXISTS apk_releases (
-  id TEXT PRIMARY KEY,
-  app_name TEXT NOT NULL DEFAULT 'Tonygists Keep',
-  version TEXT NOT NULL DEFAULT '1.0.0',
-  version_code INTEGER NOT NULL DEFAULT 1,
-  file_size INTEGER NOT NULL DEFAULT 0,
-  release_date TEXT NOT NULL,
-  release_notes TEXT NOT NULL DEFAULT '',
-  source_type TEXT NOT NULL DEFAULT 'url', -- 'url' or 'upload'
-  download_url TEXT NOT NULL DEFAULT '',
-  button_text TEXT NOT NULL DEFAULT 'Download Tonygists Keep for Android',
-  is_active INTEGER NOT NULL DEFAULT 1,
-  storage_key TEXT NOT NULL DEFAULT '',
-  filename TEXT NOT NULL DEFAULT '',
-  downloads_count INTEGER NOT NULL DEFAULT 0,
-  downloads_today INTEGER NOT NULL DEFAULT 0,
-  downloads_week INTEGER NOT NULL DEFAULT 0,
-  downloads_month INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
-);

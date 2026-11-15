@@ -1,15 +1,4 @@
-import type {
-  ConflictRecord,
-  EligibilityResult,
-  GoogleConnectionStatus,
-  ImportHistoryRecord,
-  ImportInspectionSummary,
-  Note,
-  ShareInfo,
-  SyncDirection,
-  SyncLogRecord,
-  UserPreferences,
-} from '../types';
+import type { Note, ShareInfo, UserPreferences } from '../types';
 import { getFirebaseIdToken } from './firebase';
 
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
