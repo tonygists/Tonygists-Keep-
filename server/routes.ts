@@ -10,7 +10,7 @@ import {
   type FirebaseAuthedRequest,
 } from './auth';
 import { generateToken, signMediaKey, verifyMediaSignature } from './crypto';
-import { db, getOrCreateUserPreferences, UPLOADS_DIR } from './db';
+import { db, getOrCreateUserPreferences, UPLOADS_DIR, PROMOS_DIR } from './db';
 
 export function createApiRouter() {
   const router = express.Router();
@@ -884,6 +884,189 @@ export function createApiRouter() {
   };
   router.delete('/admin/apk', requireFirebaseAuth, requireAdmin, handleDeleteAdminApk);
   router.delete('/admin/android-app', requireFirebaseAuth, requireAdmin, handleDeleteAdminApk);
+
+  // ==========================================
+  // HOMEPAGE PROMOTIONS / APP PROMOTION SYSTEM
+  // ==========================================
+  function getLatestPromotionRow() {
+    let row = db.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").get() as any;
+    if (!row) {
+      const now = Date.now();
+      db.prepare(`
+        INSERT OR IGNORE INTO homepage_promotions (id, title, description, button_text, download_url, banner_image_url, badge_text, is_active, clicks_count, updated_by, updated_at)
+        VALUES ('active', 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!', 'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.', 'DOWNLOAD NOW', 'https://appstore.tonygists.name.ng/app/keep', '', 'OFFICIAL ANDROID APP', 1, 0, 'tonygists@gmail.com', ?)
+      `).run(now);
+      row = db.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").get() as any;
+    }
+    return row;
+  }
+
+  function formatPromotion(row: any) {
+    if (!row) return null;
+    return {
+      id: row.id || 'active',
+      title: row.title || 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!',
+      description: row.description || 'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.',
+      buttonText: row.button_text || 'DOWNLOAD NOW',
+      downloadUrl: row.download_url || 'https://appstore.tonygists.name.ng/app/keep',
+      bannerImageUrl: row.banner_image_url || '',
+      badgeText: row.badge_text || 'OFFICIAL ANDROID APP',
+      isActive: Boolean(row.is_active),
+      clicksCount: Number(row.clicks_count) || 0,
+      updatedBy: row.updated_by || '',
+      updatedAt: Number(row.updated_at) || Date.now(),
+    };
+  }
+
+  router.get('/public/promotion', (_req, res) => {
+    const row = getLatestPromotionRow();
+    const promo = formatPromotion(row);
+    if (!promo || !promo.isActive) {
+      res.json({ promotion: null, active: false, config: promo });
+      return;
+    }
+    res.json({ promotion: promo, active: true, config: promo });
+  });
+
+  router.get('/admin/promotion', requireFirebaseAuth, requireAdmin, (_req, res) => {
+    const row = getLatestPromotionRow();
+    res.json({ promotion: formatPromotion(row) });
+  });
+
+  const handleSavePromotion = (req: express.Request, res: express.Response) => {
+    const body = req.body || {};
+    const title = String(body.title || 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!').trim().slice(0, 200);
+    const description = String(
+      body.description ||
+        'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.'
+    )
+      .trim()
+      .slice(0, 2000);
+    const buttonText = String(body.buttonText || 'DOWNLOAD NOW').trim().slice(0, 100);
+    const rawDownloadUrl = String(body.downloadUrl || 'https://appstore.tonygists.name.ng/app/keep').trim();
+    const bannerImageUrl = String(body.bannerImageUrl || '').trim();
+    const badgeText = String(body.badgeText || 'OFFICIAL ANDROID APP').trim().slice(0, 100);
+    const isActive = body.isActive !== false && body.isActive !== 0 && body.isActive !== 'false';
+
+    let validUrl = rawDownloadUrl;
+    if (!validUrl) {
+      validUrl = 'https://appstore.tonygists.name.ng/app/keep';
+    } else {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(validUrl);
+      } catch {
+        res.status(400).json({ error: 'Please enter a valid download URL (e.g. https://...)' });
+        return;
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        res.status(400).json({ error: 'Download URL must start with https:// or http://' });
+        return;
+      }
+    }
+
+    const now = Date.now();
+    const existing = getLatestPromotionRow();
+    const adminEmail = (req as any).firebaseUser?.email || 'tonygists@gmail.com';
+
+    if (existing) {
+      db.prepare(`
+        UPDATE homepage_promotions
+        SET title = ?, description = ?, button_text = ?, download_url = ?, banner_image_url = ?, badge_text = ?, is_active = ?, updated_by = ?, updated_at = ?
+        WHERE id = 'active'
+      `).run(
+        title,
+        description,
+        buttonText,
+        validUrl,
+        bannerImageUrl,
+        badgeText,
+        isActive ? 1 : 0,
+        adminEmail,
+        now
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO homepage_promotions (id, title, description, button_text, download_url, banner_image_url, badge_text, is_active, clicks_count, updated_by, updated_at)
+        VALUES ('active', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `).run(
+        title,
+        description,
+        buttonText,
+        validUrl,
+        bannerImageUrl,
+        badgeText,
+        isActive ? 1 : 0,
+        adminEmail,
+        now
+      );
+    }
+
+    const updatedRow = getLatestPromotionRow();
+    res.json({ ok: true, promotion: formatPromotion(updatedRow) });
+  };
+
+  router.post('/admin/promotion', requireFirebaseAuth, requireAdmin, handleSavePromotion);
+  router.put('/admin/promotion', requireFirebaseAuth, requireAdmin, handleSavePromotion);
+  router.patch('/admin/promotion', requireFirebaseAuth, requireAdmin, handleSavePromotion);
+
+  router.post('/admin/promotion/upload', requireFirebaseAuth, requireAdmin, (req: FirebaseAuthedRequest, res) => {
+    const { base64Data, filename } = req.body || {};
+    if (!base64Data) {
+      res.status(400).json({ error: 'base64Data is required' });
+      return;
+    }
+    const cleanB64 = String(base64Data).includes(',')
+      ? String(base64Data).split(',')[1]
+      : String(base64Data);
+    const buffer = Buffer.from(cleanB64, 'base64');
+    if (buffer.byteLength === 0) {
+      res.status(400).json({ error: 'Uploaded image file is empty' });
+      return;
+    }
+    if (buffer.byteLength > 15 * 1024 * 1024) {
+      res.status(413).json({ error: 'Image exceeds 15 MB limit' });
+      return;
+    }
+
+    const safeFilename = path.basename(String(filename || 'promo-banner.png')).slice(0, 100);
+    const ext = path.extname(safeFilename).replace(/^\./, '').toLowerCase() || 'png';
+    const storedName = `promo_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.${ext}`;
+    fs.writeFileSync(path.join(PROMOS_DIR, storedName), buffer);
+
+    const imageUrl = `/api/promotions/image/${encodeURIComponent(storedName)}`;
+    res.json({ ok: true, imageUrl });
+  });
+
+  router.get('/promotions/image/:filename', (req, res) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    const filePath = path.join(PROMOS_DIR, filename);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Promotion image not found' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.jpg' || ext === '.jpeg'
+            ? 'image/jpeg'
+            : ext === '.gif'
+              ? 'image/gif'
+              : 'application/octet-stream';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  router.get('/promotions/click', (_req, res) => {
+    const row = getLatestPromotionRow();
+    db.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run();
+    const targetUrl = row?.download_url || 'https://appstore.tonygists.name.ng/app/keep';
+    res.redirect(targetUrl);
+  });
 
   return router;
 }

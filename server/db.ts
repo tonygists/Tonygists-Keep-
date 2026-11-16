@@ -5,11 +5,13 @@ import path from 'path';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const APKS_DIR = path.join(DATA_DIR, 'apks');
+export const PROMOS_DIR = path.join(DATA_DIR, 'promos');
 const DB_PATH = path.join(DATA_DIR, 'tonygists-keep.db');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 if (!fs.existsSync(APKS_DIR)) fs.mkdirSync(APKS_DIR, { recursive: true });
+if (!fs.existsSync(PROMOS_DIR)) fs.mkdirSync(PROMOS_DIR, { recursive: true });
 
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');

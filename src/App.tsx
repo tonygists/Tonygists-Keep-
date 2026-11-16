@@ -10,11 +10,12 @@ import {
 } from 'lucide-react';
 import { AboutKeepModal } from './components/AboutKeepModal';
 import { AdminApkManagerModal } from './components/AdminApkManagerModal';
+import { AdminPromotionModal } from './components/AdminPromotionModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
-import { PromoPosterModal } from './components/PromoPosterModal';
+import { PromotionalBanner } from './components/PromotionalBanner';
 import { SettingsModal } from './components/SettingsModal';
 import { SharedNoteView } from './components/SharedNoteView';
 import { SideDrawer } from './components/SideDrawer';
@@ -100,7 +101,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [adminApkOpen, setAdminApkOpen] = useState(false);
-  const [promoPosterOpen, setPromoPosterOpen] = useState(false);
+  const [adminPromoOpen, setAdminPromoOpen] = useState(false);
+  const [promoRefreshKey, setPromoRefreshKey] = useState(0);
   const [hasActiveApk, setHasActiveApk] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -774,10 +776,10 @@ export default function App() {
         onOpenEditLabels={() => setEditLabelsOpen(true)}
         isAdmin={userInfo.email.toLowerCase() === 'tonygists@gmail.com'}
         onOpenAdminApk={() => setAdminApkOpen(true)}
+        onOpenAdminPromotions={() => setAdminPromoOpen(true)}
         hasActiveApk={hasActiveApk}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
-        onOpenPromoPoster={() => setPromoPosterOpen(true)}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -833,6 +835,14 @@ export default function App() {
         />
 
         <main className="flex-1 px-3 sm:px-6 pb-24 pt-2 max-w-7xl w-full mx-auto space-y-6">
+          {/* Dynamic Promotional Announcement Banner for TonyGists Keep Android App */}
+          {activeSection === 'notes' && !searchQuery && typeFilter === 'all' && (
+            <PromotionalBanner
+              refreshKey={promoRefreshKey}
+              className="max-w-5xl mx-auto"
+            />
+          )}
+
           {/* Desktop Quick Capture Bar */}
           {activeSection !== 'trash' && activeSection !== 'archive' && (
             <div className="hidden sm:flex max-w-xl mx-auto items-center justify-between rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-800 shadow-xs px-4 py-2.5">
@@ -1084,6 +1094,7 @@ export default function App() {
         storageBytes={storageBytes}
         isAdmin={userInfo.email.toLowerCase() === 'tonygists@gmail.com'}
         onOpenAdminApk={() => setAdminApkOpen(true)}
+        onOpenAdminPromotions={() => setAdminPromoOpen(true)}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
       />
@@ -1094,6 +1105,7 @@ export default function App() {
           isOpen={adminApkOpen}
           onClose={() => setAdminApkOpen(false)}
           userEmail={userInfo.email}
+          onOpenPromotionManager={() => setAdminPromoOpen(true)}
           onConfigUpdated={() => {
             api
               .getPublicApk()
@@ -1103,11 +1115,22 @@ export default function App() {
         />
       )}
 
+      {/* Admin Homepage Promotions & Announcement Management Modal */}
+      {userInfo.email.toLowerCase() === 'tonygists@gmail.com' && (
+        <AdminPromotionModal
+          isOpen={adminPromoOpen}
+          onClose={() => setAdminPromoOpen(false)}
+          userEmail={userInfo.email}
+          onOpenApkManager={() => setAdminApkOpen(true)}
+          onPromotionUpdated={() => {
+            setPromoRefreshKey((k) => k + 1);
+            showToast('Homepage promotion updated successfully!');
+          }}
+        />
+      )}
+
       {/* About Modal */}
       <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />
-
-      {/* Android App Promo Poster Modal */}
-      <PromoPosterModal isOpen={promoPosterOpen} onClose={() => setPromoPosterOpen(false)} />
 
       {/* Subtle Toast Banner */}
       {toastMessage && (

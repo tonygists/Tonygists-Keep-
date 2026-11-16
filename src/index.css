@@ -6,6 +6,8 @@
     --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-poppins: 'Poppins', system-ui, -apple-system, sans-serif;
+    --font-montserrat: 'Montserrat', system-ui, -apple-system, sans-serif;
   }
 
   body {
@@ -19,6 +21,14 @@
 
   .font-mono {
     font-family: var(--font-mono);
+  }
+
+  .font-poppins {
+    font-family: var(--font-poppins);
+  }
+
+  .font-montserrat {
+    font-family: var(--font-montserrat);
   }
 }
 

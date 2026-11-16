@@ -17,6 +17,7 @@ interface AdminApkManagerModalProps {
   onClose: () => void;
   userEmail: string;
   onConfigUpdated?: () => void;
+  onOpenPromotionManager?: () => void;
 }
 
 interface ApkReleaseState {
@@ -44,6 +45,7 @@ export const AdminApkManagerModal: React.FC<AdminApkManagerModalProps> = ({
   onClose,
   userEmail,
   onConfigUpdated,
+  onOpenPromotionManager,
 }) => {
   const [release, setRelease] = useState<ApkReleaseState | null>(null);
   const [hasLoaded, setHasLoaded] = useState(false);
@@ -245,14 +247,28 @@ export const AdminApkManagerModal: React.FC<AdminApkManagerModalProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close modal"
-            className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            {onOpenPromotionManager && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenPromotionManager();
+                }}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-300 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-xs font-semibold text-amber-800 dark:text-amber-300 transition"
+              >
+                <span>Homepage Promotions</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close modal"
+              className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Content */}

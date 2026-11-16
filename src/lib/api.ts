@@ -2,6 +2,7 @@ import type {
   AdminAndroidAppConfig,
   AndroidAppRelease,
   AndroidDownloadAnalytics,
+  HomepagePromotion,
   Note,
   PublicAndroidAppConfig,
   ShareInfo,
@@ -453,6 +454,52 @@ export const api = {
   deleteAdminAndroidApp() {
     return apiFetch<{ ok: boolean }>('/api/admin/apk', {
       method: 'DELETE',
+    });
+  },
+
+  // ==========================================
+  // HOMEPAGE PROMOTIONS / ANNOUNCEMENT SYSTEM
+  // ==========================================
+  async getPublicPromotion() {
+    const res = await fetch('/api/public/promotion', { cache: 'no-store' });
+    if (!res.ok) return { promotion: null, active: false };
+    return res.json() as Promise<{
+      promotion: HomepagePromotion | null;
+      active: boolean;
+      config?: HomepagePromotion | null;
+    }>;
+  },
+
+  getAdminPromotion() {
+    return apiFetch<{
+      promotion: HomepagePromotion;
+    }>('/api/admin/promotion', { cache: 'no-store' });
+  },
+
+  saveAdminPromotion(payload: {
+    title: string;
+    description: string;
+    buttonText: string;
+    downloadUrl: string;
+    bannerImageUrl?: string;
+    badgeText?: string;
+    isActive: boolean;
+  }) {
+    return apiFetch<{ ok: boolean; promotion: HomepagePromotion }>('/api/admin/promotion', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async uploadPromotionImage(file: File) {
+    const base64Data = await readFileAsDataUrl(file);
+    return apiFetch<{ ok: boolean; imageUrl: string }>('/api/admin/promotion/upload', {
+      method: 'POST',
+      body: JSON.stringify({
+        base64Data,
+        filename: file.name,
+        mimeType: file.type || 'image/png',
+      }),
     });
   },
 };

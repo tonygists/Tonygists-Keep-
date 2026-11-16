@@ -535,6 +535,72 @@ export default {
       return new Response(r2Obj.body, { status, headers });
     }
 
+    // ---------- PUBLIC HOMEPAGE PROMOTIONS & REDIRECT ----------
+    if (pathname === '/api/public/promotion' && request.method === 'GET') {
+      let row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>();
+      if (!row) {
+        const now = Date.now();
+        await env.DB.prepare(`
+          INSERT OR IGNORE INTO homepage_promotions (id, title, description, button_text, download_url, banner_image_url, badge_text, is_active, clicks_count, updated_by, updated_at)
+          VALUES ('active', 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!', 'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.', 'DOWNLOAD NOW', 'https://appstore.tonygists.name.ng/app/keep', '', 'OFFICIAL ANDROID APP', 1, 0, 'tonygists@gmail.com', ?)
+        `).bind(now).run().catch(() => {});
+        row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>().catch(() => null);
+      }
+      const valid = row && Boolean(row.is_active);
+      const promoObj = row
+        ? {
+            id: row.id || 'active',
+            title: row.title || 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!',
+            description:
+              row.description ||
+              'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.',
+            buttonText: row.button_text || 'DOWNLOAD NOW',
+            downloadUrl: row.download_url || 'https://appstore.tonygists.name.ng/app/keep',
+            bannerImageUrl: row.banner_image_url || '',
+            badgeText: row.badge_text || 'OFFICIAL ANDROID APP',
+            isActive: Boolean(row.is_active),
+            clicksCount: Number(row.clicks_count) || 0,
+            updatedBy: row.updated_by || '',
+            updatedAt: row.updated_at || Date.now(),
+          }
+        : null;
+
+      if (!valid) {
+        return json({ promotion: null, active: false, config: promoObj }, 200, {
+          'Cache-Control': 'no-store',
+        });
+      }
+      return json(
+        { promotion: promoObj, active: true, config: promoObj },
+        200,
+        { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
+      );
+    }
+
+    if (pathname === '/api/promotions/click' && request.method === 'GET') {
+      const row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>().catch(() => null);
+      await env.DB.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run().catch(() => {});
+      const targetUrl = row?.download_url || 'https://appstore.tonygists.name.ng/app/keep';
+      return new Response(null, {
+        status: 302,
+        headers: { Location: targetUrl, 'Cache-Control': 'no-store' },
+      });
+    }
+
+    if (pathname.startsWith('/api/promotions/image/') && request.method === 'GET') {
+      const filename = pathname.replace('/api/promotions/image/', '').split('/')[0];
+      const key = `promotions/${filename}`;
+      const obj = await env.APK_BUCKET.get(key);
+      if (!obj) return json({ error: 'Promotion image not found' }, 404);
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': filename.endsWith('.png') ? 'image/png' : filename.endsWith('.webp') ? 'image/webp' : 'image/jpeg',
+          'Cache-Control': 'public, max-age=86400, immutable',
+        },
+      });
+    }
+
     // ---------- AUTHENTICATION FOR PROTECTED ROUTES ----------
     let user: FirebaseIdentity | null = null;
     try {
@@ -864,6 +930,129 @@ export default {
           await env.APK_BUCKET.delete(existing.r2_object_key).catch(() => {});
         }
         return json({ ok: true });
+      }
+    }
+
+    // ---------- ADMIN HOMEPAGE PROMOTIONS MANAGEMENT ----------
+    if (pathname.startsWith('/api/admin/promotion')) {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!isAuthorizedAdmin(user)) {
+        return json({ error: 'Administrator access restricted to tonygists@gmail.com' }, 403);
+      }
+
+      if (pathname === '/api/admin/promotion' && request.method === 'GET') {
+        let row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>().catch(() => null);
+        if (!row) {
+          const now = Date.now();
+          await env.DB.prepare(`
+            INSERT OR IGNORE INTO homepage_promotions (id, title, description, button_text, download_url, banner_image_url, badge_text, is_active, clicks_count, updated_by, updated_at)
+            VALUES ('active', 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!', 'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.', 'DOWNLOAD NOW', 'https://appstore.tonygists.name.ng/app/keep', '', 'OFFICIAL ANDROID APP', 1, 0, 'tonygists@gmail.com', ?)
+          `).bind(now).run().catch(() => {});
+          row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>().catch(() => null);
+        }
+        const promoObj = row
+          ? {
+              id: row.id || 'active',
+              title: row.title || 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!',
+              description:
+                row.description ||
+                'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.',
+              buttonText: row.button_text || 'DOWNLOAD NOW',
+              downloadUrl: row.download_url || 'https://appstore.tonygists.name.ng/app/keep',
+              bannerImageUrl: row.banner_image_url || '',
+              badgeText: row.badge_text || 'OFFICIAL ANDROID APP',
+              isActive: Boolean(row.is_active),
+              clicksCount: Number(row.clicks_count) || 0,
+              updatedBy: row.updated_by || '',
+              updatedAt: row.updated_at || Date.now(),
+            }
+          : null;
+        return json({ promotion: promoObj });
+      }
+
+      if (
+        pathname === '/api/admin/promotion' &&
+        (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH')
+      ) {
+        const body = (await request.json().catch(() => ({}))) as any;
+        const title = String(body.title || 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!').trim().slice(0, 200);
+        const description = String(
+          body.description ||
+            'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.'
+        )
+          .trim()
+          .slice(0, 2000);
+        const buttonText = String(body.buttonText || 'DOWNLOAD NOW').trim().slice(0, 100);
+        const rawDownloadUrl = String(body.downloadUrl || 'https://appstore.tonygists.name.ng/app/keep').trim();
+        const bannerImageUrl = String(body.bannerImageUrl || '').trim();
+        const badgeText = String(body.badgeText || 'OFFICIAL ANDROID APP').trim().slice(0, 100);
+        const isActive = body.isActive !== false && body.isActive !== 0 && body.isActive !== 'false';
+
+        let validUrl = rawDownloadUrl;
+        if (!validUrl) {
+          validUrl = 'https://appstore.tonygists.name.ng/app/keep';
+        } else {
+          const check = validateHttpsUrl(validUrl);
+          if (!check.ok) return json({ error: check.error }, 400);
+          validUrl = check.url;
+        }
+
+        const now = Date.now();
+        await env.DB.prepare(`
+          INSERT INTO homepage_promotions (id, title, description, button_text, download_url, banner_image_url, badge_text, is_active, updated_by, updated_at)
+          VALUES ('active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            description = excluded.description,
+            button_text = excluded.button_text,
+            download_url = excluded.download_url,
+            banner_image_url = excluded.banner_image_url,
+            badge_text = excluded.badge_text,
+            is_active = excluded.is_active,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at
+        `)
+          .bind(title, description, buttonText, validUrl, bannerImageUrl, badgeText, isActive ? 1 : 0, user.email, now)
+          .run();
+
+        const updated = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>();
+        const promoObj = {
+          id: updated.id,
+          title: updated.title,
+          description: updated.description,
+          buttonText: updated.button_text,
+          downloadUrl: updated.download_url,
+          bannerImageUrl: updated.banner_image_url,
+          badgeText: updated.badge_text,
+          isActive: Boolean(updated.is_active),
+          clicksCount: Number(updated.clicks_count) || 0,
+          updatedBy: updated.updated_by,
+          updatedAt: updated.updated_at,
+        };
+        return json({ ok: true, promotion: promoObj });
+      }
+
+      if (pathname === '/api/admin/promotion/upload' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as any;
+        if (!body.base64Data) return json({ error: 'base64Data is required' }, 400);
+        const bytes = base64ToUint8Array(String(body.base64Data));
+        if (bytes.byteLength === 0) return json({ error: 'Empty file' }, 400);
+        if (bytes.byteLength > 15 * 1024 * 1024) return json({ error: 'File exceeds 15 MB' }, 413);
+
+        const safeFilename = String(body.filename || 'promo.png')
+          .split('/')
+          .pop()!
+          .replace(/[^a-zA-Z0-9._-]/g, '_');
+        const ext = resolveMimeExtension(String(body.mimeType || 'image/png'));
+        const storedName = `promo_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.${ext}`;
+        const key = `promotions/${storedName}`;
+
+        await env.APK_BUCKET.put(key, bytes, {
+          httpMetadata: { contentType: body.mimeType || 'image/png' },
+        });
+
+        const imageUrl = `/api/promotions/image/${encodeURIComponent(storedName)}`;
+        return json({ ok: true, imageUrl }, 201);
       }
     }
 

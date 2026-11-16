@@ -1,6 +1,7 @@
 import React from 'react';
 import { CheckSquare, Lock, RefreshCw, Smartphone } from 'lucide-react';
 import { AndroidDownloadSection } from './AndroidDownloadSection';
+import { PromotionalBanner } from './PromotionalBanner';
 
 interface SignInViewProps {
   onSignIn: () => void;
@@ -108,6 +109,9 @@ export const SignInView: React.FC<SignInViewProps> = ({
             </div>
           )}
         </section>
+
+        {/* Dynamic Promotional Announcement Banner for TonyGists Keep Android App */}
+        <PromotionalBanner />
 
         {/* Dynamic Android APK Download Section (Immediately below Hero, above Features) */}
         <AndroidDownloadSection refreshKey={androidRefreshKey} />

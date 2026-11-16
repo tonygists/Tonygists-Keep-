@@ -250,3 +250,18 @@ export interface ImportHistoryRecord {
   failedCount: number;
   createdAt: number;
 }
+
+export interface HomepagePromotion {
+  id: string;
+  title: string;
+  description: string;
+  buttonText: string;
+  downloadUrl: string;
+  bannerImageUrl: string;
+  badgeText: string;
+  isActive: boolean;
+  clicksCount: number;
+  updatedBy?: string;
+  updatedAt: number;
+}
+
