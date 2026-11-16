@@ -9,7 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AboutKeepModal } from './components/AboutKeepModal';
-import { ConnectGoogleKeepModal, type KeepModalTab } from './components/ConnectGoogleKeepModal';
+import { AdminAndroidDownloadModal } from './components/AdminAndroidDownloadModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { NoteCard } from './components/NoteCard';
@@ -38,13 +38,10 @@ import {
   subscribeToEntitlement,
   subscribeToNotes,
   updateNoteInFirestore,
-  upsertImportedNotesBatchInFirestore,
 } from './lib/firestoreNotes';
-import { clearInMemoryKeepToken, getInMemoryKeepToken } from './lib/keepAuth';
 import type { SearchNavTarget } from './lib/searchMatch';
 import type {
   EntitlementState,
-  GoogleConnectionStatus,
   NavSection,
   Note,
   NoteType,
@@ -101,11 +98,9 @@ export default function App() {
   const [editLabelsOpen, setEditLabelsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [connectKeepOpen, setConnectKeepOpen] = useState(false);
-  const [connectKeepTab, setConnectKeepTab] = useState<KeepModalTab>('overview');
-  const [keepConnection, setKeepConnection] = useState<GoogleConnectionStatus | null>(null);
-  const [unresolvedConflictsCount, setUnresolvedConflictsCount] = useState(0);
-  const [mappedNotesCount, setMappedNotesCount] = useState(0);
+  const [adminAndroidOpen, setAdminAndroidOpen] = useState(false);
+  const [androidRefreshKey, setAndroidRefreshKey] = useState(0);
+  const [androidDownloadEndpoint, setAndroidDownloadEndpoint] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Sync & connectivity state
@@ -116,8 +111,29 @@ export default function App() {
 
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
   const pendingPatchesRef = useRef<Map<string, Partial<Note>>>(new Map());
+  const draftNoteIdsRef = useRef<Set<string>>(new Set());
+  const creatingPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const notesRef = useRef<Note[]>([]);
+  notesRef.current = notes;
   const notifiedRemindersRef = useRef<Set<string>>(new Set());
   const cleanedTrashOnBootRef = useRef(false);
+
+  const isAdmin = Boolean(
+    fbUser?.emailVerified && (fbUser.email || '').trim().toLowerCase() === 'tonygists@gmail.com'
+  );
+
+  useEffect(() => {
+    api
+      .getPublicAndroidApp()
+      .then((res) => {
+        setAndroidDownloadEndpoint(
+          res.active && res.config ? res.config.downloadEndpoint : null
+        );
+      })
+      .catch(() => {
+        setAndroidDownloadEndpoint(null);
+      });
+  }, [androidRefreshKey]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -168,13 +184,9 @@ export default function App() {
       setFbUser(user);
       setAuthLoading(false);
       if (!user) {
-        clearInMemoryKeepToken();
         setNotes([]);
         setPreferences(null);
         setSharesMap({});
-        setKeepConnection(null);
-        setUnresolvedConflictsCount(0);
-        setMappedNotesCount(0);
         setEditingNoteId(null);
         cleanedTrashOnBootRef.current = false;
       }
@@ -191,7 +203,13 @@ export default function App() {
     const unsubNotes = subscribeToNotes(
       fbUser.uid,
       (incoming) => {
-        setNotes(incoming);
+        setNotes((prev) => {
+          // Keep unsaved local drafts in state until they are persisted or discarded
+          const drafts = prev.filter(
+            (n) => draftNoteIdsRef.current.has(n.id) && !incoming.some((i) => i.id === n.id)
+          );
+          return drafts.length > 0 ? [...drafts, ...incoming] : incoming;
+        });
         setLoadingNotes(false);
         setIsSyncing(false);
         setSaveStatus(navigator.onLine ? 'saved' : 'offline');
@@ -241,15 +259,6 @@ export default function App() {
           map[s.noteId] = s;
         }
         setSharesMap(map);
-      })
-      .catch(() => {});
-
-    api
-      .getKeepStatus()
-      .then((res) => {
-        setKeepConnection(res.connection);
-        setUnresolvedConflictsCount(res.unresolvedConflictsCount);
-        setMappedNotesCount(res.mappedNotesCount);
       })
       .catch(() => {});
 
@@ -333,42 +342,7 @@ export default function App() {
     }
   };
 
-  // Foreground Google Keep Auto-Sync Polling (read-only Keep -> App sync; mutations require explicit user confirmation)
-  useEffect(() => {
-    if (!fbUser || !keepConnection?.autoSyncEnabled || keepConnection.eligibilityStatus !== 'eligible') {
-      return;
-    }
-    const freqMs = Math.max(5, keepConnection.syncFrequencyMinutes || 15) * 60_000;
-    const timer = window.setInterval(async () => {
-      const token = getInMemoryKeepToken();
-      if (!token) return;
-      try {
-        const res = await api.syncKeepNow({
-          googleAccessToken: token,
-          direction: 'keep_to_app',
-          confirmMutations: false,
-        });
-        if (res.updatedLocalNotes.length > 0) {
-          await upsertImportedNotesBatchInFirestore(fbUser.uid, res.updatedLocalNotes);
-        }
-        const statusRes = await api.getKeepStatus();
-        setKeepConnection(statusRes.connection);
-        setUnresolvedConflictsCount(statusRes.unresolvedConflictsCount);
-        setMappedNotesCount(statusRes.mappedNotesCount);
-      } catch {
-        // Silent background poll retry on next tick
-      }
-    }, freqMs);
-    return () => window.clearInterval(timer);
-  }, [
-    fbUser,
-    keepConnection?.autoSyncEnabled,
-    keepConnection?.eligibilityStatus,
-    keepConnection?.syncFrequencyMinutes,
-  ]);
-
   const handleSignOut = async () => {
-    clearInMemoryKeepToken();
     await signOutGoogleIdentity();
   };
 
@@ -390,14 +364,28 @@ export default function App() {
     }
   };
 
-  const handleCreateNote = async (type: NoteType) => {
+  const noteHasMeaningfulData = (n: Partial<Note>): boolean => {
+    if (n.title && n.title.trim().length > 0) return true;
+    if (n.content && n.content.trim().length > 0) return true;
+    if (Array.isArray(n.checklist) && n.checklist.some((c) => c.text.trim().length > 0)) {
+      return true;
+    }
+    if (Array.isArray(n.imageUris) && n.imageUris.length > 0) return true;
+    if (Array.isArray(n.drawingUris) && n.drawingUris.length > 0) return true;
+    if (Array.isArray(n.audioUris) && n.audioUris.length > 0) return true;
+    if (Array.isArray(n.labels) && n.labels.length > 0) return true;
+    if (n.reminderTime != null) return true;
+    return false;
+  };
+
+  const handleCreateNote = (type: NoteType) => {
     if (!fbUser) return;
     const noteId = crypto.randomUUID();
     const initialLabels =
       activeSection === 'label' && activeLabel ? [activeLabel] : [];
     const now = Date.now();
 
-    const optimistic: Note = {
+    const draftNote: Note = {
       id: noteId,
       userId: fbUser.uid,
       title: '',
@@ -408,68 +396,82 @@ export default function App() {
       isInTrash: false,
       trashDeletedAt: null,
       labels: initialLabels,
-      checklist:
-        type === 'list' ? [{ id: crypto.randomUUID(), text: '', isChecked: false }] : [],
+      checklist: [],
       imageUris: [],
       drawingUris: [],
       audioUris: [],
       reminderTime: null,
       createdAt: now,
       updatedAt: now,
-      hasPendingWrites: true,
+      isDraft: true,
     };
 
-    setNotes((prev) => [optimistic, ...prev]);
+    draftNoteIdsRef.current.add(noteId);
+    setNotes((prev) => [draftNote, ...prev]);
     setInitialEditorAction(
       type === 'image' || type === 'drawing' || type === 'audio' || type === 'list'
         ? type
         : null
     );
     setEditingNoteId(noteId);
-    setSaveStatus('saving');
-
-    try {
-      await createNoteInFirestore(fbUser.uid, {
-        id: noteId,
-        labels: initialLabels,
-        checklist: optimistic.checklist,
-      });
-      setSaveStatus(navigator.onLine ? 'saved' : 'offline');
-    } catch (err: any) {
-      setSaveStatus('error');
-      showToast(err?.message || 'Could not create note');
-    }
   };
 
   const flushPatch = useCallback(
     async (noteId: string) => {
       if (!fbUser) return;
+      const inFlightCreate = creatingPromisesRef.current.get(noteId);
+      if (inFlightCreate) {
+        await inFlightCreate.catch(() => {});
+      }
+
       const patch = pendingPatchesRef.current.get(noteId);
       if (!patch) return;
       pendingPatchesRef.current.delete(noteId);
+
+      // If this is still a draft note, only create in Firestore once meaningful content exists
+      if (draftNoteIdsRef.current.has(noteId)) {
+        const localNote = notesRef.current.find((n) => n.id === noteId);
+        const mergedNote = { ...(localNote || {}), ...patch };
+        if (!noteHasMeaningfulData(mergedNote)) {
+          return;
+        }
+        draftNoteIdsRef.current.delete(noteId);
+        setSaveStatus('saving');
+        const createPromise = createNoteInFirestore(fbUser.uid, {
+          ...mergedNote,
+          id: noteId,
+        })
+          .then(() => {
+            setNotes((prev) =>
+              prev.map((n) => (n.id === noteId ? { ...n, isDraft: false } : n))
+            );
+            setSaveStatus(navigator.onLine ? 'saved' : 'offline');
+          })
+          .catch((err: any) => {
+            draftNoteIdsRef.current.add(noteId);
+            setSaveStatus('error');
+            showToast(err?.message || 'Failed to save new note');
+            throw err;
+          })
+          .finally(() => {
+            creatingPromisesRef.current.delete(noteId);
+          });
+        creatingPromisesRef.current.set(noteId, createPromise);
+        await createPromise;
+        return;
+      }
 
       setSaveStatus('saving');
       try {
         await updateNoteInFirestore(fbUser.uid, noteId, patch);
         setSaveStatus(navigator.onLine ? 'saved' : 'offline');
-        const currentNote = notes.find((n) => n.id === noteId);
-        if (currentNote && keepConnection?.eligibilityStatus === 'eligible') {
-          const updatedNote = { ...currentNote, ...patch, updatedAt: Date.now() };
-          api
-            .queueLocalSyncChange(updatedNote, updatedNote.isInTrash ? 'delete' : 'upsert')
-            .then((r) =>
-              setKeepConnection((prev) =>
-                prev ? { ...prev, pendingChangesCount: r.pendingChangesCount } : prev
-              )
-            )
-            .catch(() => {});
-        }
       } catch (err: any) {
         setSaveStatus('error');
         showToast(err?.message || 'Failed to sync note update');
+        throw err;
       }
     },
-    [fbUser, showToast, notes, keepConnection?.eligibilityStatus]
+    [fbUser, showToast]
   );
 
   const handlePatchNote = useCallback(
@@ -489,10 +491,14 @@ export default function App() {
         debounceTimersRef.current.delete(noteId);
         await flushPatch(noteId);
       } else {
-        setSaveStatus('saving');
+        const localNote = notesRef.current.find((n) => n.id === noteId);
+        const mergedCandidate = { ...(localNote || {}), ...merged };
+        if (!draftNoteIdsRef.current.has(noteId) || noteHasMeaningfulData(mergedCandidate)) {
+          setSaveStatus('saving');
+        }
         const timer = window.setTimeout(() => {
           debounceTimersRef.current.delete(noteId);
-          flushPatch(noteId);
+          flushPatch(noteId).catch(() => {});
         }, 420);
         debounceTimersRef.current.set(noteId, timer);
       }
@@ -507,7 +513,15 @@ export default function App() {
         window.clearTimeout(timer);
         debounceTimersRef.current.delete(editingNoteId);
       }
-      await flushPatch(editingNoteId);
+      await flushPatch(editingNoteId).catch(() => {});
+
+      if (draftNoteIdsRef.current.has(editingNoteId)) {
+        const closedId = editingNoteId;
+        draftNoteIdsRef.current.delete(closedId);
+        pendingPatchesRef.current.delete(closedId);
+        setNotes((prev) => prev.filter((n) => n.id !== closedId));
+        setSaveStatus('saved');
+      }
     }
     setEditingNoteId(null);
     setInitialEditorAction(null);
@@ -696,6 +710,7 @@ export default function App() {
         onSignIn={handleSignIn}
         isSigningIn={isSigningIn}
         error={authError}
+        androidRefreshKey={androidRefreshKey}
       />
     );
   }
@@ -830,13 +845,11 @@ export default function App() {
           setSelectedIds(new Set());
         }}
         onOpenEditLabels={() => setEditLabelsOpen(true)}
-        onOpenConnectKeep={() => {
-          setConnectKeepTab('overview');
-          setConnectKeepOpen(true);
-        }}
-        unresolvedConflictsCount={unresolvedConflictsCount}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
+        isAdmin={isAdmin}
+        onOpenAdminAndroid={() => setAdminAndroidOpen(true)}
+        androidDownloadEndpoint={androidDownloadEndpoint}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1141,62 +1154,20 @@ export default function App() {
         entitlement={entitlement}
         notes={notes}
         storageBytes={storageBytes}
-        keepConnection={keepConnection}
-        unresolvedConflictsCount={unresolvedConflictsCount}
-        onOpenConnectKeep={(tab = 'overview') => {
-          setConnectKeepTab(tab);
-          setConnectKeepOpen(true);
-        }}
-        onSyncKeepNow={() => {
-          setSettingsOpen(false);
-          setConnectKeepTab('overview');
-          setConnectKeepOpen(true);
-        }}
+        isAdmin={isAdmin}
+        onOpenAdminAndroid={() => setAdminAndroidOpen(true)}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
       />
 
-      {/* Connect Google Keep, Takeout Import, Two-Way Sync & Conflicts Modal */}
-      <ConnectGoogleKeepModal
-        isOpen={connectKeepOpen}
-        initialTab={connectKeepTab}
-        onClose={() => setConnectKeepOpen(false)}
-        userEmail={userInfo.email}
-        connection={keepConnection}
-        unresolvedConflictsCount={unresolvedConflictsCount}
-        mappedNotesCount={mappedNotesCount}
-        onConnectionUpdated={(conn, conflictsCount) => {
-          setKeepConnection(conn);
-          if (conflictsCount !== undefined) {
-            setUnresolvedConflictsCount(conflictsCount);
-          }
-          api
-            .getKeepStatus()
-            .then((s) => {
-              setKeepConnection(s.connection);
-              setUnresolvedConflictsCount(s.unresolvedConflictsCount);
-              setMappedNotesCount(s.mappedNotesCount);
-            })
-            .catch(() => {});
-        }}
-        onNotesImportedOrUpdated={async (importedNotes) => {
-          await upsertImportedNotesBatchInFirestore(fbUser.uid, importedNotes);
-          const labelsFromImports = importedNotes.flatMap((n) => n.labels || []);
-          if (labelsFromImports.length > 0) {
-            const mergedLabels = Array.from(
-              new Set([...(preferences?.customLabels || DEFAULT_LABELS), ...labelsFromImports])
-            );
-            await handleUpdatePreferences({ customLabels: mergedLabels });
-          }
-          const s = await api.getKeepStatus().catch(() => null);
-          if (s) {
-            setKeepConnection(s.connection);
-            setUnresolvedConflictsCount(s.unresolvedConflictsCount);
-            setMappedNotesCount(s.mappedNotesCount);
-          }
-        }}
-        onToast={showToast}
-      />
+      {/* Admin Android App Download Management (Strictly restricted to verified tonygists@gmail.com) */}
+      {isAdmin && (
+        <AdminAndroidDownloadModal
+          isOpen={adminAndroidOpen}
+          onClose={() => setAdminAndroidOpen(false)}
+          onConfigUpdated={() => setAndroidRefreshKey((k) => k + 1)}
+        />
+      )}
 
       {/* About Modal */}
       <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />

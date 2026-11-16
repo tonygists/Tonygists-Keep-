@@ -85,6 +85,39 @@ export async function requireFirebaseAuth(
   }
 }
 
+export const ADMIN_EMAIL = 'tonygists@gmail.com';
+
+export function isAuthorizedAdmin(user?: FirebaseUserIdentity | null): boolean {
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email.trim().toLowerCase() === ADMIN_EMAIL
+  );
+}
+
+export async function requireAdminAuth(
+  req: FirebaseAuthedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  try {
+    const user = await verifyFirebaseIdToken(token);
+    req.firebaseUser = user;
+    if (!isAuthorizedAdmin(user)) {
+      res.status(403).json({ error: 'Administrator access restricted to tonygists@gmail.com' });
+      return;
+    }
+    next();
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Invalid or expired Firebase token' });
+  }
+}
+
 export async function optionalFirebaseAuth(
   req: FirebaseAuthedRequest,
   _res: Response,

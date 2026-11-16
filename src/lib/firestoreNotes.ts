@@ -268,7 +268,7 @@ export async function createNoteInFirestore(
   };
 
   try {
-    await setDoc(docRef, payload);
+    await setDoc(docRef, payload, { merge: true });
     return noteId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -442,56 +442,6 @@ export async function addLabelToNotesInFirestore(
   }
   try {
     await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function upsertImportedNotesBatchInFirestore(
-  uid: string,
-  notes: Note[]
-): Promise<void> {
-  if (notes.length === 0) return;
-  const path = `users/${uid}/notes`;
-  const CHUNK_SIZE = 350;
-  try {
-    for (let i = 0; i < notes.length; i += CHUNK_SIZE) {
-      const slice = notes.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      for (const n of slice) {
-        const ref = doc(db, 'users', uid, 'notes', n.id);
-        batch.set(
-          ref,
-          {
-            userId: uid,
-            title: String(n.title || '').slice(0, 5000),
-            content: String(n.content || '').slice(0, 200000),
-            color: normalizeHexColor(n.color).slice(0, 32),
-            isPinned: Boolean(n.isPinned),
-            pinned: Boolean(n.isPinned),
-            isArchived: Boolean(n.isArchived),
-            archived: Boolean(n.isArchived),
-            isInTrash: Boolean(n.isInTrash),
-            inTrash: Boolean(n.isInTrash),
-            trashDeletedAt: n.trashDeletedAt ? Timestamp.fromMillis(n.trashDeletedAt) : null,
-            labels: (n.labels || []).slice(0, 50),
-            checklist: (n.checklist || []).slice(0, 500).map((c) => ({
-              id: String(c.id),
-              text: String(c.text || ''),
-              isChecked: Boolean(c.isChecked),
-            })),
-            imageUris: (n.imageUris || []).slice(0, 50),
-            drawingUris: (n.drawingUris || []).slice(0, 50),
-            audioUris: (n.audioUris || []).slice(0, 50),
-            reminderTime: n.reminderTime ?? null,
-            createdAt: Timestamp.fromMillis(n.createdAt || Date.now()),
-            updatedAt: Timestamp.fromMillis(n.updatedAt || Date.now()),
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

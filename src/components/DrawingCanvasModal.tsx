@@ -44,9 +44,11 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
   const [history, setHistory] = useState<ImageData[]>([]);
   const [redoStack, setRedoStack] = useState<ImageData[]>([]);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
+    setSaveError(null);
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -159,40 +161,43 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
 
   const handleSave = async () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || saving) return;
+    setSaveError(null);
     setSaving(true);
     try {
       const dataUrl = canvas.toDataURL('image/png');
       await onSaveDrawing(dataUrl);
       onClose();
+    } catch (err: any) {
+      setSaveError(err?.message || 'Failed to save drawing. Please try again.');
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex flex-col">
+    <div className="fixed inset-0 h-[100dvh] z-50 bg-slate-950/80 backdrop-blur-xs flex flex-col">
       {/* Top Bar */}
-      <div className="flex items-center justify-between px-4 py-3 bg-white dark:bg-[#1C1E26] border-b border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between px-3 sm:px-4 py-2.5 sm:py-3 bg-white dark:bg-[#1C1E26] border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
           <button
             type="button"
             onClick={onClose}
             aria-label="Discard drawing"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
-          <h2 className="font-display font-semibold text-base">Drawing pad</h2>
+          <h2 className="font-display font-semibold text-sm sm:text-base truncate">Drawing pad</h2>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
             onClick={handleUndo}
             disabled={history.length <= 1}
             title="Undo"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+            className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
           >
             <Undo2 className="w-4 h-4" />
           </button>
@@ -201,7 +206,7 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
             onClick={handleRedo}
             disabled={redoStack.length === 0}
             title="Redo"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+            className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
           >
             <Redo2 className="w-4 h-4" />
           </button>
@@ -209,7 +214,7 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
             type="button"
             onClick={handleClear}
             title="Clear canvas"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-red-600 dark:text-red-400"
+            className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-red-600 dark:text-red-400"
           >
             <Trash2 className="w-4 h-4" />
           </button>
@@ -217,7 +222,7 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
             type="button"
             onClick={handleSave}
             disabled={saving}
-            className="ml-2 px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-sm font-semibold flex items-center gap-1.5 disabled:opacity-60"
+            className="ml-1 sm:ml-2 px-3.5 sm:px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 disabled:opacity-60"
           >
             <Check className="w-4 h-4" />
             <span>{saving ? 'Saving...' : 'Save'}</span>
@@ -225,20 +230,29 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
         </div>
       </div>
 
+      {saveError && (
+        <div className="bg-red-50 dark:bg-red-950/90 border-b border-red-200 dark:border-red-900 px-4 py-2 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2 shrink-0">
+          <span>{saveError}</span>
+          <button type="button" onClick={() => setSaveError(null)}>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Canvas Area */}
-      <div className="flex-1 flex items-center justify-center p-3 sm:p-6 overflow-hidden">
+      <div className="flex-1 min-h-0 flex items-center justify-center p-2 sm:p-6 overflow-hidden">
         <canvas
           ref={canvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishStroke}
           onPointerCancel={finishStroke}
-          className="max-w-full max-h-full rounded-2xl bg-white shadow-2xl border border-slate-200 touch-none cursor-crosshair"
+          className="max-w-full max-h-full rounded-xl sm:rounded-2xl bg-white shadow-2xl border border-slate-200 touch-none cursor-crosshair"
         />
       </div>
 
       {/* Bottom Tool Controls */}
-      <div className="bg-white dark:bg-[#1C1E26] border-t border-slate-200 dark:border-slate-800 px-4 py-3 flex flex-wrap items-center justify-center gap-4">
+      <div className="bg-white dark:bg-[#1C1E26] border-t border-slate-200 dark:border-slate-800 px-3 sm:px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] flex flex-wrap items-center justify-center gap-2.5 sm:gap-4 shrink-0">
         <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
           <button
             type="button"
