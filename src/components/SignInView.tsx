@@ -7,6 +7,7 @@ interface SignInViewProps {
   isSigningIn: boolean;
   error: string | null;
   androidRefreshKey?: number;
+  onOpenAbout?: () => void;
 }
 
 export const SignInView: React.FC<SignInViewProps> = ({
@@ -14,6 +15,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
   isSigningIn,
   error,
   androidRefreshKey = 0,
+  onOpenAbout,
 }) => {
   return (
     <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-6 sm:px-8 sm:py-8">
@@ -29,9 +31,20 @@ export const SignInView: React.FC<SignInViewProps> = ({
             Tonygists Keep
           </span>
         </div>
-        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-          Android &amp; Web Cloud Companion
-        </span>
+        <div className="flex items-center gap-3">
+          {onOpenAbout && (
+            <button
+              type="button"
+              onClick={onOpenAbout}
+              className="text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-orange-600 dark:hover:text-orange-400 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors"
+            >
+              About Tonygists Keep
+            </button>
+          )}
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400 hidden sm:inline">
+            Android &amp; Web Cloud Companion
+          </span>
+        </div>
       </header>
 
       <main className="max-w-5xl w-full mx-auto my-8 sm:my-10 space-y-8 sm:space-y-10">
@@ -113,7 +126,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
                 Built for fast capture
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Unified cloud database with Tonygists Keep Android
+                Unified cloud workspace with Tonygists Keep Android
               </p>
             </div>
           </div>
@@ -126,7 +139,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
                   One account, two platforms
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Notes created on your Android phone appear instantly on the web and vice versa.
+                  Notes created on your Android phone appear automatically on the web and vice versa.
                 </p>
               </div>
             </div>
@@ -134,10 +147,10 @@ export const SignInView: React.FC<SignInViewProps> = ({
               <RefreshCw className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Real-time cloud sync &amp; offline cache
+                  Two-way cloud sync &amp; offline cache
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Automatic cloud saving with local offline caching when connectivity drops.
+                  Automatic cloud saving with local offline caching and queued uploads when connectivity drops.
                 </p>
               </div>
             </div>
@@ -145,10 +158,10 @@ export const SignInView: React.FC<SignInViewProps> = ({
               <CheckSquare className="w-5 h-5 text-orange-500 shrink-0 mt-0.5" />
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  All 5 note formats
+                  Notes, checklists &amp; attachments
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Text notes, checklists, photos, canvas drawings, and audio memos.
+                  Text notes, checklists, bullet lists, photos, canvas drawings, and audio memos.
                 </p>
               </div>
             </div>
@@ -156,10 +169,10 @@ export const SignInView: React.FC<SignInViewProps> = ({
               <Lock className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Strict account isolation
+                  Secure User Data Isolation &amp; Cloud Synchronization
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Protected by Firebase Authentication and Firestore user-ownership rules.
+                  Keep personal notes and attachments protected through user-specific access controls.
                 </p>
               </div>
             </div>
@@ -169,7 +182,18 @@ export const SignInView: React.FC<SignInViewProps> = ({
 
       <footer className="max-w-5xl w-full mx-auto text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 pt-4">
         <span>Tonygists Keep · Tony G Media and Tech Hub</span>
-        <span>Cloud-synchronized notes, lists, and reminders</span>
+        <div className="flex items-center gap-4">
+          {onOpenAbout && (
+            <button
+              type="button"
+              onClick={onOpenAbout}
+              className="hover:text-orange-600 dark:hover:text-orange-400 font-medium underline-offset-2 hover:underline"
+            >
+              About Tonygists Keep
+            </button>
+          )}
+          <span>Cloud-synchronized notes, lists, and reminders</span>
+        </div>
       </footer>
     </div>
   );

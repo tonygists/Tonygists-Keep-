@@ -19,6 +19,7 @@ import {
   Image as ImageIcon,
   Languages,
   List,
+  Loader2,
   Mic,
   Palette,
   Paperclip,
@@ -26,6 +27,7 @@ import {
   Pin,
   Plus,
   RotateCcw,
+  RotateCw,
   Search,
   Share2,
   Smartphone,
@@ -38,10 +40,17 @@ import {
   api,
   blobToBase64,
   compressImageFile,
+  createImageThumbnail,
   isCloudHttpUri,
 } from '../lib/api';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
 import { resolveWebMediaUrl } from '../lib/mediaCache';
+import {
+  enqueuePendingUpload,
+  getPendingUploadsForNote,
+  removePendingUpload,
+  updatePendingUploadStatus,
+} from '../lib/offlineAttachments';
 import {
   findNoteOccurrences,
   splitTextWithHighlights,
@@ -51,6 +60,7 @@ import type {
   ChecklistItem,
   EntitlementState,
   Note,
+  PendingUploadRecord,
   SaveStatus,
   ShareInfo,
 } from '../types';
@@ -134,6 +144,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [translating, setTranslating] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
+  const [pendingUploads, setPendingUploads] = useState<PendingUploadRecord[]>([]);
 
   // Reminder draft fields
   const defaultRemDate = useMemo(() => {
@@ -227,6 +239,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setIsEditingTitle(true);
       setIsEditingBody(true);
     }
+
+    let cancelled = false;
+    getPendingUploadsForNote(note.id).then((list) => {
+      if (!cancelled) setPendingUploads(list);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [note.id, searchTarget, isSearchActive, initialAction]);
 
   // Sync incoming remote updates from Android/another tab when not actively editing that field
@@ -473,29 +493,120 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     }
   };
 
+  const uploadSinglePendingRecord = async (record: PendingUploadRecord): Promise<string | null> => {
+    await updatePendingUploadStatus(record.id, 'uploading');
+    setPendingUploads((prev) =>
+      prev.map((p) => (p.id === record.id ? { ...p, status: 'uploading', error: undefined } : p))
+    );
+    try {
+      const res = await api.uploadMedia({
+        attachmentId: record.id,
+        noteId: record.noteId,
+        kind: record.kind,
+        filename: record.filename,
+        mimeType: record.mimeType,
+        base64Data: record.base64Data,
+        thumbnailBase64: record.thumbnailBase64,
+        width: record.width ?? null,
+        height: record.height ?? null,
+        sourcePlatform: 'web',
+      });
+      await removePendingUpload(record.id);
+      setPendingUploads((prev) => prev.filter((p) => p.id !== record.id));
+      return res.url;
+    } catch (err: any) {
+      const offline = !navigator.onLine;
+      const nextStatus: PendingUploadRecord['status'] = offline ? 'pending' : 'failed';
+      const errMsg = offline ? 'Offline — queued for upload' : err?.message || 'Upload failed';
+      await updatePendingUploadStatus(record.id, nextStatus, errMsg);
+      setPendingUploads((prev) =>
+        prev.map((p) => (p.id === record.id ? { ...p, status: nextStatus, error: errMsg } : p))
+      );
+      return null;
+    }
+  };
+
+  const handleRetryPendingUpload = async (record: PendingUploadRecord) => {
+    setUploadError(null);
+    setUploading(true);
+    setUploadStatusText('Uploading image...');
+    try {
+      const uploadedUrl = await uploadSinglePendingRecord(record);
+      if (uploadedUrl) {
+        const field =
+          record.kind === 'drawing'
+            ? 'drawingUris'
+            : record.kind === 'audio'
+              ? 'audioUris'
+              : 'imageUris';
+        const existing = note[field];
+        if (!existing.includes(uploadedUrl)) {
+          await onPatchNote(note.id, { [field]: [...existing, uploadedUrl] }, true);
+        }
+        setUploadStatusText('Image synced.');
+        window.setTimeout(() => setUploadStatusText(null), 3000);
+      }
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDiscardPendingUpload = async (recordId: string) => {
+    await removePendingUpload(recordId);
+    setPendingUploads((prev) => prev.filter((p) => p.id !== recordId));
+  };
+
   const handleImageFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setUploadError(null);
     setUploading(true);
+    setUploadStatusText('Uploading image...');
     try {
       const nextUris = [...note.imageUris];
+      let anySynced = false;
       for (const file of Array.from(files)) {
         if (file.size === 0) continue;
         const compressed = await compressImageFile(file);
-        const res = await api.uploadMedia({
+        const attachmentId = crypto.randomUUID();
+        const record: PendingUploadRecord = {
+          id: attachmentId,
           noteId: note.id,
           kind: 'image',
           filename: file.name || 'photo.jpg',
           mimeType: compressed.mimeType,
           base64Data: compressed.base64,
-        });
-        nextUris.push(res.url);
+          thumbnailBase64: compressed.thumbnailBase64,
+          width: compressed.width,
+          height: compressed.height,
+          status: navigator.onLine ? 'uploading' : 'pending',
+          createdAt: Date.now(),
+        };
+        await enqueuePendingUpload(record);
+        setPendingUploads((prev) => [...prev, record]);
+
+        if (!navigator.onLine) {
+          setUploadStatusText('Pending upload.');
+          continue;
+        }
+
+        const uploadedUrl = await uploadSinglePendingRecord(record);
+        if (uploadedUrl) {
+          nextUris.push(uploadedUrl);
+          anySynced = true;
+        } else {
+          setUploadError('Upload failed – Tap to retry on the pending image below.');
+        }
       }
       if (nextUris.length !== note.imageUris.length) {
         await onPatchNote(note.id, { imageUris: nextUris }, true);
       }
+      if (anySynced) {
+        setUploadStatusText('Image synced.');
+        window.setTimeout(() => setUploadStatusText(null), 3000);
+      }
     } catch (err: any) {
       setUploadError(err?.message || 'Failed to upload image');
+      setUploadStatusText(null);
     } finally {
       setUploading(false);
       setAttachOpen(false);
@@ -505,22 +616,33 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const handleSaveDrawing = async (dataUrl: string) => {
     setUploadError(null);
     setUploading(true);
+    setUploadStatusText('Uploading image...');
     try {
+      const thumbInfo = await createImageThumbnail(dataUrl);
+      const attachmentId = crypto.randomUUID();
       const res = await api.uploadMedia({
+        attachmentId,
         noteId: note.id,
         kind: 'drawing',
         filename: `drawing-${Date.now()}.png`,
         mimeType: 'image/png',
         base64Data: dataUrl,
+        thumbnailBase64: thumbInfo.thumbnailBase64,
+        width: thumbInfo.width,
+        height: thumbInfo.height,
+        sourcePlatform: 'web',
       });
       await onPatchNote(
         note.id,
         { drawingUris: [...note.drawingUris, res.url] },
         true
       );
+      setUploadStatusText('Image synced.');
+      window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
       const msg = err?.message || 'Failed to save drawing';
       setUploadError(msg);
+      setUploadStatusText(null);
       throw new Error(msg);
     } finally {
       setUploading(false);
@@ -535,6 +657,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   ) => {
     setUploadError(null);
     setUploading(true);
+    setUploadStatusText('Uploading attachment...');
     try {
       const base64Data = await blobToBase64(blob);
       const ext = mimeType.includes('mp4')
@@ -547,20 +670,25 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               ? 'wav'
               : 'webm';
       const res = await api.uploadMedia({
+        attachmentId: crypto.randomUUID(),
         noteId: note.id,
         kind: 'audio',
         filename: customFilename || `voice-memo-${Date.now()}.${ext}`,
         mimeType: mimeType || 'audio/webm',
         base64Data,
+        sourcePlatform: 'web',
       });
       await onPatchNote(
         note.id,
         { audioUris: [...note.audioUris, res.url] },
         true
       );
+      setUploadStatusText('Attachment synced.');
+      window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
       const msg = err?.message || 'Failed to save audio recording';
       setUploadError(msg);
+      setUploadStatusText(null);
       throw new Error(msg);
     } finally {
       setUploading(false);
@@ -571,6 +699,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if (!files || files.length === 0) return;
     setUploadError(null);
     setUploading(true);
+    setUploadStatusText('Uploading attachment...');
     try {
       const nextUris = [...note.audioUris];
       for (const file of Array.from(files)) {
@@ -580,19 +709,24 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         }
         const base64Data = await blobToBase64(file);
         const res = await api.uploadMedia({
+          attachmentId: crypto.randomUUID(),
           noteId: note.id,
           kind: 'audio',
           filename: file.name || `audio-${Date.now()}.mp3`,
           mimeType: file.type || 'audio/mpeg',
           base64Data,
+          sourcePlatform: 'web',
         });
         nextUris.push(res.url);
       }
       if (nextUris.length !== note.audioUris.length) {
         await onPatchNote(note.id, { audioUris: nextUris }, true);
+        setUploadStatusText('Attachment synced.');
+        window.setTimeout(() => setUploadStatusText(null), 3000);
       }
     } catch (err: any) {
       setUploadError(err?.message || 'Failed to upload audio file');
+      setUploadStatusText(null);
     } finally {
       setUploading(false);
       setAttachOpen(false);
@@ -606,8 +740,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     try {
       const next = note[field].filter((u) => u !== uri);
       await onPatchNote(note.id, { [field]: next }, true);
-      if (uri.includes('/api/media/')) {
-        await api.deleteMedia(uri).catch(() => {});
+      if (uri.includes('/api/media/') || uri.includes('/api/attachments/')) {
+        await api.deleteMedia(uri, note.id).catch(() => {});
       }
     } catch (err: any) {
       setUploadError(err?.message || 'Failed to remove attachment');
@@ -701,15 +835,17 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
               {translating
                 ? 'Translating...'
-                : uploading
-                  ? 'Uploading attachment...'
-                  : saveStatus === 'saving' || note.hasPendingWrites
-                    ? 'Syncing...'
-                    : saveStatus === 'offline'
-                      ? 'Offline (cached)'
-                      : saveStatus === 'error'
-                        ? 'Save error'
-                        : 'Synced'}
+                : uploadStatusText
+                  ? uploadStatusText
+                  : uploading
+                    ? 'Uploading image...'
+                    : saveStatus === 'saving' || note.hasPendingWrites
+                      ? 'Syncing...'
+                      : saveStatus === 'offline'
+                        ? 'Offline (cached)'
+                        : saveStatus === 'error'
+                          ? 'Save error'
+                          : 'Synced'}
             </span>
           </div>
 
@@ -925,7 +1061,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           )}
 
           {/* Attached Images & Drawings */}
-          {visualMedia.length > 0 && (
+          {(visualMedia.length > 0 || pendingUploads.filter((p) => p.kind !== 'audio').length > 0) && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {visualMedia.map(({ field, uri }, idx) => {
                 const isCloud = isCloudHttpUri(uri);
@@ -951,10 +1087,12 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         <Smartphone className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
                         <div className="min-w-0">
                           <div className="font-semibold">
-                            {field === 'drawingUris' ? 'Android drawing' : 'Android image'}
+                            {field === 'drawingUris'
+                              ? 'Pending Android drawing sync'
+                              : 'Pending Android image sync'}
                           </div>
-                          <div className="text-[11px] opacity-80 truncate">
-                            Stored locally on your Android phone
+                          <div className="text-[11px] opacity-80">
+                            Sync pending from the Android device to cloud storage
                           </div>
                         </div>
                       </div>
@@ -982,6 +1120,52 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </div>
                 );
               })}
+
+              {pendingUploads
+                .filter((p) => p.kind !== 'audio')
+                .map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="group relative rounded-xl overflow-hidden bg-black/5 dark:bg-white/5 border border-amber-300 dark:border-amber-700/60"
+                  >
+                    <img
+                      src={rec.base64Data}
+                      alt={rec.filename}
+                      className="w-full max-h-64 object-cover opacity-75"
+                    />
+                    <div className="absolute inset-x-0 bottom-0 bg-black/75 text-white px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                      <span className="flex items-center gap-1.5 truncate">
+                        {rec.status === 'uploading' && (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>Uploading image...</span>
+                          </>
+                        )}
+                        {rec.status === 'pending' && <span>Pending upload.</span>}
+                        {rec.status === 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryPendingUpload(rec)}
+                            className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-semibold underline"
+                          >
+                            <RotateCw className="w-3.5 h-3.5 shrink-0" />
+                            Upload failed – Tap to retry.
+                          </button>
+                        )}
+                      </span>
+                      {rec.status !== 'uploading' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDiscardPendingUpload(rec.id)}
+                          title="Cancel queued upload"
+                          className="p-1 rounded-full hover:bg-white/20 shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
             </div>
           )}
 
@@ -998,7 +1182,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       <Mic className="w-4 h-4 text-orange-500 shrink-0" />
                       <span className="text-xs font-medium truncate">
-                        {isCloud ? `Audio note ${idx + 1}` : 'Android device recording'}
+                        {isCloud ? `Audio note ${idx + 1}` : 'Pending Android recording sync'}
                       </span>
                     </div>
                     {isCloud ? (
@@ -1006,7 +1190,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     ) : (
                       <span className="flex-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                         <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                        Stored locally on Android phone
+                        Pending cloud upload from Android device
                       </span>
                     )}
                     <div className="flex items-center gap-1 shrink-0 self-end sm:self-auto">

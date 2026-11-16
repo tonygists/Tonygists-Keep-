@@ -31,6 +31,53 @@ export interface ShareInfo {
   updatedAt: number;
 }
 
+export type AttachmentSyncStatus = 'uploading' | 'synced' | 'pending' | 'failed';
+
+export interface AttachmentMetadata {
+  id: string;
+  userId: string;
+  noteId: string;
+  kind: 'image' | 'drawing' | 'audio';
+  originalFilename: string;
+  r2ObjectKey: string;
+  mimeType: string;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  syncStatus: AttachmentSyncStatus;
+  sourcePlatform: 'android' | 'web';
+  isInTrash: boolean;
+  url: string;
+  thumbnailUrl: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PendingUploadRecord {
+  id: string;
+  noteId: string;
+  kind: 'image' | 'drawing' | 'audio';
+  filename: string;
+  mimeType: string;
+  base64Data: string;
+  thumbnailBase64?: string;
+  width?: number | null;
+  height?: number | null;
+  status: 'pending' | 'uploading' | 'failed';
+  error?: string;
+  createdAt: number;
+}
+
+export interface CleanupAuditResult {
+  auditId: string;
+  noteId: string;
+  expectedCount: number;
+  deletedCount: number;
+  failedCount: number;
+  verifiedClean: boolean;
+  failures: Array<{ r2ObjectKey: string; error: string }>;
+}
+
 /**
  * Mirrors com.example.model.Note in the Tonygists Keep Android application.
  */
@@ -52,6 +99,7 @@ export interface Note {
   reminderTime: number | null; // epoch ms
   createdAt: number;
   updatedAt: number;
+  sourcePlatform?: 'android' | 'web';
   hasPendingWrites?: boolean;
   isDraft?: boolean;
 }
@@ -130,4 +178,75 @@ export interface AndroidDownloadAnalytics {
   fileSizeBytes: number;
   lastUploadAt: number | null;
   statusLabel: string;
+}
+
+export type SyncDirection = 'both' | 'keep_to_app' | 'app_to_keep';
+
+export interface GoogleConnectionStatus {
+  connected: boolean;
+  googleEmail?: string;
+  eligibilityStatus: 'eligible' | 'ineligible' | 'ineligible_personal' | 'unknown';
+  eligibilityReason?: string;
+  autoSyncEnabled: boolean;
+  syncFrequencyMinutes: number;
+  syncDirection: SyncDirection;
+  pendingChangesCount: number;
+  lastSyncAt?: number | null;
+  lastSyncedAt?: number | null;
+  lastError?: string | null;
+}
+
+export interface ImportInspectionItem {
+  externalName: string;
+  title: string;
+  previewText: string;
+  isChecklist: boolean;
+  checklistCount: number;
+  attachmentCount: number;
+  alreadyImported: boolean;
+}
+
+export interface ImportInspectionSummary {
+  totalFound: number;
+  textNotes: number;
+  checklistNotes: number;
+  attachmentsCount: number;
+  alreadyImportedCount: number;
+  items: ImportInspectionItem[];
+}
+
+export interface ConflictRecord {
+  id: string;
+  title: string;
+  externalKeepName: string;
+  status: 'unresolved' | 'resolved';
+  resolutionNote?: string;
+  localUpdatedAt: number;
+  remoteUpdatedAt: number;
+  localSnapshot: { title?: string; content?: string; checklist?: ChecklistItem[] };
+  remoteSnapshot: { title?: string; content?: string; checklist?: ChecklistItem[] };
+}
+
+export interface SyncLogRecord {
+  id: string;
+  action: string;
+  direction: string;
+  status: 'success' | 'partial' | 'failed';
+  notesProcessed: number;
+  notesImported: number;
+  notesPushed: number;
+  conflictsDetected: number;
+  details?: { error?: string };
+  startedAt: number;
+}
+
+export interface ImportHistoryRecord {
+  id: string;
+  source: string;
+  filename: string;
+  totalFound: number;
+  importedCount: number;
+  skippedDuplicates: number;
+  failedCount: number;
+  createdAt: number;
 }

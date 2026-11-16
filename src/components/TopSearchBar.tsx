@@ -4,6 +4,7 @@ import {
   CheckSquare,
   Filter,
   Image as ImageIcon,
+  Info,
   LayoutGrid,
   List as ListIcon,
   LogOut,
@@ -42,6 +43,7 @@ interface TopSearchBarProps {
   themeMode: UserPreferences['theme'];
   onCycleTheme: () => void;
   onOpenSettings: () => void;
+  onOpenAbout?: () => void;
   onSignOut: () => void;
   selectedCount: number;
   onClearSelection: () => void;
@@ -67,6 +69,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
   themeMode,
   onCycleTheme,
   onOpenSettings,
+  onOpenAbout,
   onSignOut,
   selectedCount,
   onClearSelection,
@@ -375,6 +378,20 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
                     <Settings className="w-4 h-4 text-slate-500" />
                     Settings
                   </button>
+
+                  {onOpenAbout && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountOpen(false);
+                        onOpenAbout();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    >
+                      <Info className="w-4 h-4 text-orange-500" />
+                      About Tonygists Keep
+                    </button>
+                  )}
 
                   <button
                     type="button"

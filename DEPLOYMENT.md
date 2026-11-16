@@ -23,9 +23,10 @@ The project includes `wrangler.toml`, `worker/index.ts`, and SQL migrations in `
    npx wrangler d1 migrations apply tonygists-keep-db --remote
    ```
    This applies:
-   - `migrations/0001_initial.sql`: user preferences, media index, and shared notes.
+   - `migrations/0001_initial.sql`: user preferences, legacy media index, and shared notes.
    - `migrations/0002_android_downloads.sql`: Android APK configuration, release history, and deduplicated download analytics events.
-4. **Set Worker Secrets** (optional / recommended):
+   - `migrations/0003_attachments_sync_cleanup.sql`: two-way `cloud_notes`, rich `note_attachments` metadata (`users/{userId}/notes/{noteId}/attachments/{attachmentId}`), durable `r2_cleanup_queue`, and `r2_cleanup_audit` verification logs.
+4. **Set Worker Secrets** (recommended):
    ```bash
    npx wrangler secret put GEMINI_API_KEY
    npx wrangler secret put MEDIA_SIGNING_SECRET
@@ -34,6 +35,7 @@ The project includes `wrangler.toml`, `worker/index.ts`, and SQL migrations in `
    ```bash
    npm run build && npx wrangler deploy
    ```
+   Cloudflare Cron (`*/5 * * * *`) automatically retries and verifies any deferred R2 attachment deletions in `r2_cleanup_queue`.
 
 ## 3. Administrator Android Download Management
 - Protected server-side by verified Firebase ID Token matching `tonygists@gmail.com`.

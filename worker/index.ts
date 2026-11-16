@@ -19,6 +19,7 @@ interface R2ObjectBody {
 }
 
 interface R2Bucket {
+  head(key: string): Promise<{ size: number } | null>;
   get(key: string, options?: { range?: { offset?: number; length?: number } }): Promise<R2ObjectBody | null>;
   put(key: string, value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null, options?: { httpMetadata?: { contentType?: string; contentDisposition?: string } }): Promise<any>;
   delete(keys: string | string[]): Promise<void>;
@@ -219,6 +220,183 @@ async function recordDownload(request: Request, db: D1Database, cfg: any, bytesS
   } catch {
     // Non-fatal analytics failure
   }
+}
+
+function resolveMimeExtension(mimeType: string): string {
+  const lower = String(mimeType || '').toLowerCase();
+  if (lower === 'image/png') return 'png';
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/gif') return 'gif';
+  if (lower === 'image/svg+xml') return 'svg';
+  if (lower.includes('webm')) return 'webm';
+  if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'm4a';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('wav')) return 'wav';
+  return 'bin';
+}
+
+interface WorkerCleanupTarget {
+  attachmentId: string;
+  r2ObjectKey: string;
+  thumbnailR2Key?: string;
+}
+
+async function deleteR2ObjectAndVerify(bucket: R2Bucket, key: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!key) return { ok: true };
+  try {
+    await bucket.delete(key);
+    const stillExists = await bucket.head(key);
+    if (stillExists) {
+      return { ok: false, error: `R2 verification failed: ${key} still exists after delete` };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || `Failed to delete R2 object ${key}` };
+  }
+}
+
+async function enqueueAndExecuteWorkerCleanup(
+  env: Env,
+  uid: string,
+  noteId: string,
+  targets: WorkerCleanupTarget[],
+  reason: 'note_deleted' | 'attachment_deleted' | 'trash_emptied' | 'trash_expired'
+) {
+  const now = Date.now();
+  const auditId = crypto.randomUUID();
+  if (targets.length === 0) {
+    await env.DB.prepare(
+      `INSERT INTO r2_cleanup_audit (id, user_id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, details_json, created_at)
+       VALUES (?, ?, ?, ?, 0, 0, 0, 1, '{}', ?)`
+    )
+      .bind(auditId, uid, noteId, reason, now)
+      .run();
+    return { auditId, noteId, expectedCount: 0, deletedCount: 0, failedCount: 0, verifiedClean: true, failures: [] as any[] };
+  }
+
+  const entries = targets.map((t) => ({ queueId: crypto.randomUUID(), ...t }));
+  await env.DB.batch(
+    entries.map((item) =>
+      env.DB.prepare(
+        `INSERT INTO r2_cleanup_queue (id, user_id, note_id, attachment_id, r2_object_key, thumbnail_r2_key, reason, status, attempts, last_error, next_retry_at, verified_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, NULL, ?, ?)`
+      ).bind(
+        item.queueId,
+        uid,
+        noteId,
+        item.attachmentId || '',
+        item.r2ObjectKey,
+        item.thumbnailR2Key || '',
+        reason,
+        now,
+        now,
+        now
+      )
+    )
+  );
+
+  let deletedCount = 0;
+  let failedCount = 0;
+  const failures: Array<{ r2ObjectKey: string; error: string }> = [];
+
+  for (const item of entries) {
+    const mainRes = await deleteR2ObjectAndVerify(env.APK_BUCKET, item.r2ObjectKey);
+    const thumbRes = item.thumbnailR2Key
+      ? await deleteR2ObjectAndVerify(env.APK_BUCKET, item.thumbnailR2Key)
+      : ({ ok: true } as const);
+
+    const stepTime = Date.now();
+    if (mainRes.ok && thumbRes.ok) {
+      deletedCount += 1;
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = '', verified_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(stepTime, stepTime, item.queueId),
+        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR r2_object_key = ?) AND user_id = ?`).bind(
+          item.attachmentId || '__none__',
+          item.r2ObjectKey,
+          uid
+        ),
+        env.DB.prepare(`DELETE FROM media_objects WHERE storage_key = ? AND uid = ?`).bind(item.r2ObjectKey, uid),
+      ]);
+    } else {
+      failedCount += 1;
+      const errMsg = !mainRes.ok ? mainRes.error : !thumbRes.ok ? thumbRes.error : 'R2 deletion error';
+      failures.push({ r2ObjectKey: item.r2ObjectKey, error: errMsg });
+      await env.DB.prepare(
+        `UPDATE r2_cleanup_queue SET status = 'retrying', attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(errMsg, stepTime + 30_000, stepTime, item.queueId)
+        .run();
+    }
+  }
+
+  const verifiedClean = failedCount === 0;
+  await env.DB.prepare(
+    `INSERT INTO r2_cleanup_audit (id, user_id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, details_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(auditId, uid, noteId, reason, targets.length, deletedCount, failedCount, verifiedClean ? 1 : 0, JSON.stringify({ failures }), Date.now())
+    .run();
+
+  return { auditId, noteId, expectedCount: targets.length, deletedCount, failedCount, verifiedClean, failures };
+}
+
+async function processWorkerCleanupQueue(env: Env, uid?: string, forceNow = false) {
+  const now = Date.now();
+  const stmt = uid
+    ? env.DB.prepare(
+        `SELECT * FROM r2_cleanup_queue WHERE user_id = ? AND status IN ('pending', 'retrying') ${
+          forceNow ? '' : 'AND next_retry_at <= ?'
+        } ORDER BY next_retry_at ASC LIMIT 50`
+      ).bind(...(forceNow ? [uid] : [uid, now]))
+    : env.DB.prepare(
+        `SELECT * FROM r2_cleanup_queue WHERE status IN ('pending', 'retrying') ${
+          forceNow ? '' : 'AND next_retry_at <= ?'
+        } ORDER BY next_retry_at ASC LIMIT 50`
+      ).bind(...(forceNow ? [] : [now]));
+
+  const rows = (await stmt.all<any>()).results || [];
+  let verifiedDeleted = 0;
+  let stillFailing = 0;
+
+  for (const row of rows) {
+    const mainRes = await deleteR2ObjectAndVerify(env.APK_BUCKET, row.r2_object_key);
+    const thumbRes = row.thumbnail_r2_key
+      ? await deleteR2ObjectAndVerify(env.APK_BUCKET, row.thumbnail_r2_key)
+      : ({ ok: true } as const);
+    const stepTime = Date.now();
+
+    if (mainRes.ok && thumbRes.ok) {
+      verifiedDeleted += 1;
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = '', verified_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(stepTime, stepTime, row.id),
+        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR r2_object_key = ?) AND user_id = ?`).bind(
+          row.attachment_id || '__none__',
+          row.r2_object_key,
+          row.user_id
+        ),
+        env.DB.prepare(`DELETE FROM media_objects WHERE storage_key = ? AND uid = ?`).bind(row.r2_object_key, row.user_id),
+      ]);
+    } else {
+      stillFailing += 1;
+      const errMsg = !mainRes.ok ? mainRes.error : !thumbRes.ok ? thumbRes.error : 'Retry failed';
+      const nextAttempts = Number(row.attempts || 0) + 1;
+      const backoffMs = Math.min(3600_000, 30_000 * Math.pow(2, Math.min(nextAttempts, 8)));
+      const nextStatus = nextAttempts >= 20 ? 'failed' : 'retrying';
+      await env.DB.prepare(
+        `UPDATE r2_cleanup_queue SET status = ?, attempts = ?, last_error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(nextStatus, nextAttempts, errMsg, stepTime + backoffMs, stepTime, row.id)
+        .run();
+    }
+  }
+
+  return { processed: rows.length, verifiedDeleted, stillFailing };
 }
 
 export default {
@@ -597,74 +775,203 @@ export default {
       }
     }
 
-    // ---------- MEDIA UPLOAD & SERVING (R2 + D1) ----------
-    if (pathname === '/api/media' && request.method === 'POST') {
+    // ---------- ATTACHMENT UPLOAD, METADATA & SERVING (R2 + D1) ----------
+    if ((pathname === '/api/attachments' || pathname === '/api/media') && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
       const body = (await request.json().catch(() => ({}))) as any;
       if (!body.noteId || !body.base64Data || !body.mimeType) {
         return json({ error: 'noteId, mimeType, and base64Data are required' }, 400);
       }
+      const safeNoteId = String(body.noteId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
+      if (!safeNoteId) return json({ error: 'Valid noteId is required' }, 400);
+
       const bytes = base64ToUint8Array(String(body.base64Data));
       if (bytes.byteLength === 0) return json({ error: 'Attachment payload is empty' }, 400);
       if (bytes.byteLength > 20 * 1024 * 1024) return json({ error: 'Attachment exceeds 20 MB limit' }, 413);
 
-      const mediaId = crypto.randomUUID();
-      const mime = String(body.mimeType).toLowerCase();
-      const ext = mime.includes('png')
-        ? 'png'
-        : mime.includes('jpeg') || mime.includes('jpg')
-          ? 'jpg'
-          : mime.includes('webp')
-            ? 'webp'
-            : mime.includes('gif')
-              ? 'gif'
-              : mime.includes('webm')
-                ? 'webm'
-                : mime.includes('mp4') || mime.includes('m4a')
-                  ? 'm4a'
-                  : mime.includes('mpeg') || mime.includes('mp3')
-                    ? 'mp3'
-                    : mime.includes('ogg')
-                      ? 'ogg'
-                      : mime.includes('wav')
-                        ? 'wav'
-                        : 'bin';
+      const attachmentId = body.attachmentId
+        ? String(body.attachmentId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_')
+        : crypto.randomUUID();
 
-      const storedFilename = `${mediaId}.${ext}`;
-      const storageKey = `media/${user.uid}/${storedFilename}`;
-      await env.APK_BUCKET.put(storageKey, bytes, {
+      const existing = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ? AND user_id = ?')
+        .bind(attachmentId, user.uid)
+        .first<any>();
+      if (existing) {
+        const sig = await signMediaKey(env, user.uid, existing.id);
+        const relativeUrl = `/api/attachments/${encodeURIComponent(existing.id)}?sig=${encodeURIComponent(sig)}`;
+        return json({
+          id: existing.id,
+          attachmentId: existing.id,
+          noteId: existing.note_id,
+          url: `${url.origin}${relativeUrl}`,
+          relativeUrl,
+          thumbnailUrl: existing.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
+          r2ObjectKey: existing.r2_object_key,
+          filename: existing.original_filename,
+          mimeType: existing.mime_type,
+          sizeBytes: existing.file_size,
+          width: existing.width ?? null,
+          height: existing.height ?? null,
+          syncStatus: 'synced',
+          createdAt: existing.created_at,
+          updatedAt: existing.updated_at,
+        });
+      }
+
+      const ext = resolveMimeExtension(String(body.mimeType));
+      const r2ObjectKey = `users/${user.uid}/notes/${safeNoteId}/attachments/${attachmentId}.${ext}`;
+      await env.APK_BUCKET.put(r2ObjectKey, bytes, {
         httpMetadata: { contentType: String(body.mimeType) },
       });
+
+      let thumbnailR2Key = '';
+      if (body.thumbnailBase64 && typeof body.thumbnailBase64 === 'string') {
+        try {
+          const thumbBytes = base64ToUint8Array(body.thumbnailBase64);
+          if (thumbBytes.byteLength > 0 && thumbBytes.byteLength <= 2 * 1024 * 1024) {
+            thumbnailR2Key = `users/${user.uid}/notes/${safeNoteId}/attachments/${attachmentId}_thumb.webp`;
+            await env.APK_BUCKET.put(thumbnailR2Key, thumbBytes, {
+              httpMetadata: { contentType: 'image/webp' },
+            });
+          }
+        } catch {
+          thumbnailR2Key = '';
+        }
+      }
+
+      const numWidth = Number.isFinite(Number(body.width)) && Number(body.width) > 0 ? Math.round(Number(body.width)) : null;
+      const numHeight = Number.isFinite(Number(body.height)) && Number(body.height) > 0 ? Math.round(Number(body.height)) : null;
+      const safeKind = ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image';
+      const safePlatform = body.sourcePlatform === 'android' ? 'android' : 'web';
+      const safeFilename = String(body.filename || 'attachment').split('/').pop()!.slice(0, 140);
+      const now = Date.now();
+
       await env.DB.prepare(
-        `INSERT INTO media_objects (id, uid, note_id, kind, filename, mime_type, size_bytes, storage_key, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO note_attachments
+          (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
       )
         .bind(
-          mediaId,
+          attachmentId,
           user.uid,
-          String(body.noteId),
-          ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image',
-          String(body.filename || 'attachment').slice(0, 140),
+          safeNoteId,
+          safeKind,
+          safeFilename,
+          r2ObjectKey,
+          thumbnailR2Key,
           String(body.mimeType),
           bytes.byteLength,
-          storageKey,
-          Date.now()
+          numWidth,
+          numHeight,
+          safePlatform,
+          now,
+          now
         )
         .run();
 
-      const sig = await signMediaKey(env, user.uid, storedFilename);
-      const relativeUrl = `/api/media/${encodeURIComponent(user.uid)}/${encodeURIComponent(storedFilename)}?sig=${encodeURIComponent(sig)}`;
+      const sig = await signMediaKey(env, user.uid, attachmentId);
+      const relativeUrl = `/api/attachments/${encodeURIComponent(attachmentId)}?sig=${encodeURIComponent(sig)}`;
       return json(
         {
-          id: mediaId,
+          id: attachmentId,
+          attachmentId,
+          noteId: safeNoteId,
           url: `${url.origin}${relativeUrl}`,
           relativeUrl,
-          filename: String(body.filename || 'attachment'),
+          thumbnailUrl: thumbnailR2Key ? `${relativeUrl}&thumb=1` : '',
+          r2ObjectKey,
+          filename: safeFilename,
           mimeType: String(body.mimeType),
           sizeBytes: bytes.byteLength,
+          width: numWidth,
+          height: numHeight,
+          syncStatus: 'synced',
+          createdAt: now,
+          updatedAt: now,
         },
         201
       );
+    }
+
+    if (pathname === '/api/attachments' && request.method === 'GET') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const noteId = url.searchParams.get('noteId');
+      const res = noteId
+        ? await env.DB.prepare('SELECT * FROM note_attachments WHERE user_id = ? AND note_id = ? ORDER BY created_at ASC')
+            .bind(user.uid, noteId)
+            .all<any>()
+        : await env.DB.prepare('SELECT * FROM note_attachments WHERE user_id = ? ORDER BY created_at DESC LIMIT 500')
+            .bind(user.uid)
+            .all<any>();
+
+      const list = [];
+      for (const r of res.results || []) {
+        const sig = await signMediaKey(env, user.uid, r.id);
+        const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+        list.push({
+          id: r.id,
+          userId: r.user_id,
+          noteId: r.note_id,
+          kind: r.kind,
+          originalFilename: r.original_filename,
+          r2ObjectKey: r.r2_object_key,
+          mimeType: r.mime_type,
+          fileSize: r.file_size,
+          width: r.width ?? null,
+          height: r.height ?? null,
+          syncStatus: r.sync_status,
+          sourcePlatform: r.source_platform,
+          isInTrash: Boolean(r.is_in_trash),
+          url: relativeUrl,
+          thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        });
+      }
+      return json({ attachments: list });
+    }
+
+    if (pathname.startsWith('/api/attachments/') && request.method === 'GET') {
+      const attachmentId = decodeURIComponent(pathname.replace('/api/attachments/', '').split('/')[0]);
+      const sig = url.searchParams.get('sig');
+      const wantThumb = url.searchParams.get('thumb') === '1';
+
+      const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attachmentId).first<any>();
+      if (!row) return json({ error: 'Attachment not found' }, 404);
+
+      const isOwner = Boolean(user && user.uid === row.user_id);
+      const isSigned = await verifyMediaSig(env, row.user_id, attachmentId, sig);
+      if (!isOwner && !isSigned) return json({ error: 'Access denied' }, 403);
+
+      const keyToServe = wantThumb && row.thumbnail_r2_key ? row.thumbnail_r2_key : row.r2_object_key;
+      const obj = await env.APK_BUCKET.get(keyToServe);
+      if (!obj) return json({ error: 'Attachment file not found' }, 404);
+
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': wantThumb && row.thumbnail_r2_key ? 'image/webp' : row.mime_type || 'application/octet-stream',
+          'Content-Disposition': `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`,
+          'Cache-Control': 'private, max-age=31536000, immutable',
+        },
+      });
+    }
+
+    if (pathname.startsWith('/api/attachments/') && request.method === 'DELETE') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const attachmentId = decodeURIComponent(pathname.replace('/api/attachments/', '').split('/')[0]);
+      const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attachmentId).first<any>();
+      if (!row) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
+      if (row.user_id !== user.uid) return json({ error: 'Cannot delete attachment owned by another user' }, 403);
+
+      const result = await enqueueAndExecuteWorkerCleanup(
+        env,
+        user.uid,
+        row.note_id,
+        [{ attachmentId: row.id, r2ObjectKey: row.r2_object_key, thumbnailR2Key: row.thumbnail_r2_key || '' }],
+        'attachment_deleted'
+      );
+      return json({ ok: result.verifiedClean, ...result });
     }
 
     if (pathname.startsWith('/api/media/') && request.method === 'GET') {
@@ -686,7 +993,7 @@ export default {
         status: 200,
         headers: {
           'Content-Type': row?.mime_type || 'application/octet-stream',
-          'Cache-Control': 'private, max-age=86400',
+          'Cache-Control': 'private, max-age=31536000, immutable',
         },
       });
     }
@@ -695,19 +1002,314 @@ export default {
       if (!user) return json({ error: 'Authentication required' }, 401);
       const body = (await request.json().catch(() => ({}))) as any;
       const mediaUrl = String(body?.url || '');
+
+      const attMatch = mediaUrl.match(/\/api\/attachments\/([^/?#]+)/);
+      if (attMatch) {
+        const attId = decodeURIComponent(attMatch[1]);
+        const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attId).first<any>();
+        if (!row) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
+        if (row.user_id !== user.uid) return json({ error: 'Cannot delete attachment owned by another user' }, 403);
+        const result = await enqueueAndExecuteWorkerCleanup(
+          env,
+          user.uid,
+          row.note_id,
+          [{ attachmentId: row.id, r2ObjectKey: row.r2_object_key, thumbnailR2Key: row.thumbnail_r2_key || '' }],
+          'attachment_deleted'
+        );
+        return json({ ok: result.verifiedClean, ...result });
+      }
+
       const match = mediaUrl.match(/\/api\/media\/([^/]+)\/([^/?#]+)/);
-      if (!match) return json({ ok: true });
+      if (!match) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
       const uid = decodeURIComponent(match[1]);
       const filename = decodeURIComponent(match[2]).split('/').pop()!;
       if (uid !== user.uid) {
         return json({ error: 'Cannot delete media owned by another user' }, 403);
       }
       const storageKey = `media/${uid}/${filename}`;
-      await env.APK_BUCKET.delete(storageKey).catch(() => {});
-      await env.DB.prepare('DELETE FROM media_objects WHERE storage_key = ? AND uid = ?')
-        .bind(storageKey, user.uid)
-        .run();
-      return json({ ok: true });
+      const result = await enqueueAndExecuteWorkerCleanup(
+        env,
+        user.uid,
+        String(body?.noteId || 'media'),
+        [{ attachmentId: '', r2ObjectKey: storageKey }],
+        'attachment_deleted'
+      );
+      return json({ ok: result.verifiedClean, ...result });
+    }
+
+    // ---------- CLOUD NOTES TWO-WAY SYNC & PERMANENT R2 CLEANUP ----------
+    const collectWorkerTargets = async (uid: string, noteId: string, extraUrls: string[] = []): Promise<WorkerCleanupTarget[]> => {
+      const byKey = new Map<string, WorkerCleanupTarget>();
+      const attRows = (await env.DB.prepare('SELECT id, r2_object_key, thumbnail_r2_key FROM note_attachments WHERE user_id = ? AND note_id = ?')
+        .bind(uid, noteId)
+        .all<any>()).results || [];
+      for (const r of attRows) {
+        if (r.r2_object_key) {
+          byKey.set(r.r2_object_key, { attachmentId: r.id, r2ObjectKey: r.r2_object_key, thumbnailR2Key: r.thumbnail_r2_key || '' });
+        }
+      }
+      const legRows = (await env.DB.prepare('SELECT id, storage_key FROM media_objects WHERE uid = ? AND note_id = ?')
+        .bind(uid, noteId)
+        .all<any>()).results || [];
+      for (const r of legRows) {
+        if (r.storage_key && !byKey.has(r.storage_key)) {
+          byKey.set(r.storage_key, { attachmentId: r.id, r2ObjectKey: r.storage_key });
+        }
+      }
+      for (const u of extraUrls) {
+        const am = String(u).match(/\/api\/attachments\/([^/?#]+)/);
+        if (am) {
+          const row = await env.DB.prepare('SELECT id, r2_object_key, thumbnail_r2_key FROM note_attachments WHERE id = ? AND user_id = ?')
+            .bind(decodeURIComponent(am[1]), uid)
+            .first<any>();
+          if (row?.r2_object_key && !byKey.has(row.r2_object_key)) {
+            byKey.set(row.r2_object_key, { attachmentId: row.id, r2ObjectKey: row.r2_object_key, thumbnailR2Key: row.thumbnail_r2_key || '' });
+          }
+        }
+        const lm = String(u).match(/\/api\/media\/([^/]+)\/([^/?#]+)/);
+        if (lm && decodeURIComponent(lm[1]) === uid) {
+          const key = `media/${uid}/${decodeURIComponent(lm[2]).split('/').pop()!}`;
+          if (!byKey.has(key)) byKey.set(key, { attachmentId: '', r2ObjectKey: key });
+        }
+      }
+      return Array.from(byKey.values());
+    };
+
+    const mapWorkerCloudNote = (r: any) => ({
+      id: r.id,
+      userId: r.user_id,
+      title: r.title || '',
+      content: r.content || '',
+      color: r.color || '#FFFFFF',
+      isPinned: Boolean(r.is_pinned),
+      isArchived: Boolean(r.is_archived),
+      isInTrash: Boolean(r.is_in_trash),
+      trashDeletedAt: r.trash_deleted_at ?? null,
+      labels: JSON.parse(r.labels_json || '[]'),
+      checklist: JSON.parse(r.checklist_json || '[]'),
+      imageUris: JSON.parse(r.image_uris_json || '[]'),
+      drawingUris: JSON.parse(r.drawing_uris_json || '[]'),
+      audioUris: JSON.parse(r.audio_uris_json || '[]'),
+      reminderTime: r.reminder_time ?? null,
+      sourcePlatform: r.source_platform || 'web',
+      version: r.version || 1,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+
+    const upsertWorkerNote = async (uid: string, noteData: any) => {
+      const noteId = String(noteData.id || '');
+      if (!noteId) return null;
+      const existing = await env.DB.prepare('SELECT updated_at, created_at, version FROM cloud_notes WHERE user_id = ? AND id = ?')
+        .bind(uid, noteId)
+        .first<any>();
+      const incomingUpdatedAt = Number(noteData.updatedAt) || Date.now();
+      if (existing && existing.updated_at > incomingUpdatedAt && !noteData.force) {
+        return await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?').bind(uid, noteId).first<any>();
+      }
+      const now = Date.now();
+      const isInTrash = Boolean(noteData.isInTrash);
+      const trashDeletedAt = isInTrash ? Number(noteData.trashDeletedAt) || now : null;
+      const createdAt = Number(noteData.createdAt) || existing?.created_at || now;
+      const version = (existing?.version || 0) + 1;
+
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO cloud_notes
+            (id, user_id, title, content, color, is_pinned, is_archived, is_in_trash, trash_deleted_at, labels_json, checklist_json, image_uris_json, drawing_uris_json, audio_uris_json, reminder_time, source_platform, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, id) DO UPDATE SET
+             title = excluded.title, content = excluded.content, color = excluded.color,
+             is_pinned = excluded.is_pinned, is_archived = excluded.is_archived, is_in_trash = excluded.is_in_trash,
+             trash_deleted_at = excluded.trash_deleted_at, labels_json = excluded.labels_json,
+             checklist_json = excluded.checklist_json, image_uris_json = excluded.image_uris_json,
+             drawing_uris_json = excluded.drawing_uris_json, audio_uris_json = excluded.audio_uris_json,
+             reminder_time = excluded.reminder_time, source_platform = excluded.source_platform,
+             version = excluded.version, updated_at = excluded.updated_at`
+        ).bind(
+          noteId,
+          uid,
+          String(noteData.title || '').slice(0, 5000),
+          String(noteData.content || '').slice(0, 200000),
+          String(noteData.color || '#FFFFFF').slice(0, 32),
+          noteData.isPinned ? 1 : 0,
+          noteData.isArchived ? 1 : 0,
+          isInTrash ? 1 : 0,
+          trashDeletedAt,
+          JSON.stringify(Array.isArray(noteData.labels) ? noteData.labels.map(String) : []),
+          JSON.stringify(Array.isArray(noteData.checklist) ? noteData.checklist : []),
+          JSON.stringify(Array.isArray(noteData.imageUris) ? noteData.imageUris.map(String) : []),
+          JSON.stringify(Array.isArray(noteData.drawingUris) ? noteData.drawingUris.map(String) : []),
+          JSON.stringify(Array.isArray(noteData.audioUris) ? noteData.audioUris.map(String) : []),
+          noteData.reminderTime ?? null,
+          noteData.sourcePlatform === 'android' ? 'android' : 'web',
+          version,
+          createdAt,
+          incomingUpdatedAt
+        ),
+        env.DB.prepare('UPDATE note_attachments SET is_in_trash = ?, updated_at = ? WHERE user_id = ? AND note_id = ?').bind(
+          isInTrash ? 1 : 0,
+          now,
+          uid,
+          noteId
+        ),
+      ]);
+      return await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?').bind(uid, noteId).first<any>();
+    };
+
+    if (pathname === '/api/notes' && request.method === 'GET') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const since = Number(url.searchParams.get('since') || 0) || 0;
+      const rows = since > 0
+        ? await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at DESC').bind(user.uid, since).all<any>()
+        : await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? ORDER BY updated_at DESC').bind(user.uid).all<any>();
+      return json({ notes: (rows.results || []).map(mapWorkerCloudNote), serverTime: Date.now() });
+    }
+
+    if (pathname === '/api/notes/sync' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const body = (await request.json().catch(() => ({}))) as any;
+      if (Array.isArray(body.notes)) {
+        for (const n of body.notes) await upsertWorkerNote(user.uid, n);
+      }
+      const since = Number(body.since || 0) || 0;
+      const rows = since > 0
+        ? await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at DESC').bind(user.uid, since).all<any>()
+        : await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? ORDER BY updated_at DESC').bind(user.uid).all<any>();
+      return json({ notes: (rows.results || []).map(mapWorkerCloudNote), serverTime: Date.now() });
+    }
+
+    if (pathname === '/api/notes/empty-trash' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const body = (await request.json().catch(() => ({}))) as any;
+      const passedNotes: Array<{ noteId: string; attachmentUrls?: string[] }> = Array.isArray(body.notes) ? body.notes : [];
+      const dbTrashed = (await env.DB.prepare('SELECT id FROM cloud_notes WHERE user_id = ? AND is_in_trash = 1').bind(user.uid).all<any>()).results || [];
+
+      const extraMap = new Map<string, string[]>();
+      for (const item of passedNotes) {
+        if (item?.noteId) extraMap.set(String(item.noteId), Array.isArray(item.attachmentUrls) ? item.attachmentUrls.map(String) : []);
+      }
+      for (const r of dbTrashed) {
+        if (!extraMap.has(r.id)) extraMap.set(r.id, []);
+      }
+
+      const reason = body.reason === 'trash_expired' ? 'trash_expired' : 'trash_emptied';
+      const results = [];
+      for (const [noteId, extraUrls] of extraMap.entries()) {
+        const cloudNote = await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?').bind(user.uid, noteId).first<any>();
+        if (cloudNote) {
+          for (const col of ['image_uris_json', 'drawing_uris_json', 'audio_uris_json']) {
+            try {
+              const p = JSON.parse(cloudNote[col] || '[]');
+              if (Array.isArray(p)) extraUrls.push(...p.map(String));
+            } catch {}
+          }
+        }
+        const targets = await collectWorkerTargets(user.uid, noteId, extraUrls);
+        const cleanup = await enqueueAndExecuteWorkerCleanup(env, user.uid, noteId, targets, reason);
+        await env.DB.prepare('DELETE FROM cloud_notes WHERE user_id = ? AND id = ?').bind(user.uid, noteId).run();
+        results.push(cleanup);
+      }
+
+      return json({
+        ok: true,
+        notesDeleted: results.length,
+        totalAttachmentsDeleted: results.reduce((acc, r) => acc + r.deletedCount, 0),
+        totalFailed: results.reduce((acc, r) => acc + r.failedCount, 0),
+        results,
+      });
+    }
+
+    if (pathname.startsWith('/api/notes/')) {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const subParts = pathname.replace('/api/notes/', '').split('/');
+      const noteId = decodeURIComponent(subParts[0]);
+      if (subParts[1] === 'attachments' && request.method === 'GET') {
+        const res = await env.DB.prepare('SELECT * FROM note_attachments WHERE user_id = ? AND note_id = ? ORDER BY created_at ASC')
+          .bind(user.uid, noteId)
+          .all<any>();
+        const list = [];
+        for (const r of res.results || []) {
+          const sig = await signMediaKey(env, user.uid, r.id);
+          const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+          list.push({
+            id: r.id,
+            userId: r.user_id,
+            noteId: r.note_id,
+            kind: r.kind,
+            originalFilename: r.original_filename,
+            r2ObjectKey: r.r2_object_key,
+            mimeType: r.mime_type,
+            fileSize: r.file_size,
+            width: r.width ?? null,
+            height: r.height ?? null,
+            syncStatus: r.sync_status,
+            sourcePlatform: r.source_platform,
+            isInTrash: Boolean(r.is_in_trash),
+            url: relativeUrl,
+            thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+          });
+        }
+        return json({ attachments: list });
+      }
+      if (request.method === 'PUT') {
+        const body = (await request.json().catch(() => ({}))) as any;
+        const saved = await upsertWorkerNote(user.uid, { ...body, id: noteId });
+        if (!saved) return json({ error: 'Valid noteId is required' }, 400);
+        return json({ note: mapWorkerCloudNote(saved) });
+      }
+      if (request.method === 'DELETE') {
+        const body = (await request.json().catch(() => ({}))) as any;
+        const extraUrls: string[] = Array.isArray(body.attachmentUrls) ? body.attachmentUrls.map(String) : [];
+        const cloudNote = await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?').bind(user.uid, noteId).first<any>();
+        if (cloudNote) {
+          for (const col of ['image_uris_json', 'drawing_uris_json', 'audio_uris_json']) {
+            try {
+              const p = JSON.parse(cloudNote[col] || '[]');
+              if (Array.isArray(p)) extraUrls.push(...p.map(String));
+            } catch {}
+          }
+        }
+        const targets = await collectWorkerTargets(user.uid, noteId, extraUrls);
+        const cleanup = await enqueueAndExecuteWorkerCleanup(
+          env,
+          user.uid,
+          noteId,
+          targets,
+          body.reason === 'trash_expired' ? 'trash_expired' : 'note_deleted'
+        );
+        await env.DB.prepare('DELETE FROM cloud_notes WHERE user_id = ? AND id = ?').bind(user.uid, noteId).run();
+        return json({ ok: true, cleanup });
+      }
+    }
+
+    if (pathname === '/api/cleanup/process' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const summary = await processWorkerCleanupQueue(env, user.uid, true);
+      return json({ ok: true, ...summary });
+    }
+
+    if (pathname === '/api/cleanup/status' && request.method === 'GET') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const pending = (
+        await env.DB.prepare(
+          `SELECT id, note_id, attachment_id, r2_object_key, reason, status, attempts, last_error, next_retry_at
+           FROM r2_cleanup_queue WHERE user_id = ? AND status IN ('pending', 'retrying', 'failed') ORDER BY updated_at DESC LIMIT 100`
+        )
+          .bind(user.uid)
+          .all()
+      ).results;
+      const audits = (
+        await env.DB.prepare(
+          `SELECT id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, created_at
+           FROM r2_cleanup_audit WHERE user_id = ? ORDER BY created_at DESC LIMIT 30`
+        )
+          .bind(user.uid)
+          .all()
+      ).results;
+      return json({ pending, audits });
     }
 
     // ---------- NOTE SHARING LINKS ----------
@@ -1016,5 +1618,9 @@ export default {
     }
 
     return json({ error: 'API route not found' }, 404);
+  },
+
+  async scheduled(_event: any, env: Env, ctx: { waitUntil(p: Promise<any>): void }) {
+    ctx.waitUntil(processWorkerCleanupQueue(env));
   },
 };

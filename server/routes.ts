@@ -13,7 +13,47 @@ import {
 import { generateToken, signMediaKey, verifyMediaSignature } from './crypto';
 import { APKS_DIR, db, getOrCreateUserPreferences, UPLOADS_DIR } from './db';
 
+import {
+  collectNoteAttachmentsForCleanup,
+  enqueueAndExecuteR2Cleanup,
+  extractStorageKeyFromUrl,
+  processPendingR2CleanupQueue,
+} from './r2Cleanup';
+
+let cleanupLoopStarted = false;
+
+function ensurePeriodicCleanupLoop() {
+  if (cleanupLoopStarted) return;
+  cleanupLoopStarted = true;
+  const timer = setInterval(() => {
+    try {
+      processPendingR2CleanupQueue();
+    } catch {
+      // Non-fatal background retry error
+    }
+  }, 60_000);
+  if (typeof (timer as any).unref === 'function') {
+    (timer as any).unref();
+  }
+}
+
+function resolveMimeExtension(mimeType: string): string {
+  const lowerMime = String(mimeType || '').toLowerCase();
+  if (lowerMime === 'image/png') return 'png';
+  if (lowerMime === 'image/jpeg' || lowerMime === 'image/jpg') return 'jpg';
+  if (lowerMime === 'image/webp') return 'webp';
+  if (lowerMime === 'image/gif') return 'gif';
+  if (lowerMime === 'image/svg+xml') return 'svg';
+  if (lowerMime.includes('webm')) return 'webm';
+  if (lowerMime.includes('mp4') || lowerMime.includes('m4a') || lowerMime.includes('aac')) return 'm4a';
+  if (lowerMime.includes('mpeg') || lowerMime.includes('mp3')) return 'mp3';
+  if (lowerMime.includes('ogg')) return 'ogg';
+  if (lowerMime.includes('wav')) return 'wav';
+  return 'bin';
+}
+
 export function createApiRouter() {
+  ensurePeriodicCleanupLoop();
   const router = express.Router();
 
   router.get('/health', (_req, res) => {
@@ -30,13 +70,16 @@ export function createApiRouter() {
       name: user.name,
       avatarUrl: user.avatarUrl,
     });
-    const storageRow = db
+    const attRow = db
+      .prepare('SELECT COALESCE(SUM(file_size), 0) AS total FROM note_attachments WHERE user_id = ?')
+      .get(user.uid) as { total: number };
+    const legacyRow = db
       .prepare('SELECT COALESCE(SUM(size_bytes), 0) AS total FROM media_objects WHERE uid = ?')
       .get(user.uid) as { total: number };
 
     res.json({
       preferences: prefs,
-      storageBytes: storageRow?.total || 0,
+      storageBytes: Math.max(attRow?.total || 0, legacyRow?.total || 0),
     });
   });
 
@@ -109,13 +152,31 @@ export function createApiRouter() {
 
   // ==========================================
   // CLOUD ATTACHMENT STORAGE (ANDROID & WEB)
+  // Structured path: users/{userId}/notes/{noteId}/attachments/{attachmentId}.{ext}
   // ==========================================
-  router.post('/media', requireFirebaseAuth, rateLimit(60, 60_000), (req: FirebaseAuthedRequest, res) => {
+  function handleAttachmentUpload(req: FirebaseAuthedRequest, res: express.Response) {
     const user = req.firebaseUser!;
-    const { noteId, kind, filename, mimeType, base64Data } = req.body || {};
+    const {
+      attachmentId: requestedAttachmentId,
+      noteId,
+      kind,
+      filename,
+      mimeType,
+      base64Data,
+      thumbnailBase64,
+      width,
+      height,
+      sourcePlatform,
+    } = req.body || {};
 
     if (!noteId || !base64Data || !mimeType) {
       res.status(400).json({ error: 'noteId, mimeType, and base64Data are required' });
+      return;
+    }
+
+    const safeNoteId = path.basename(String(noteId)).replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (!safeNoteId) {
+      res.status(400).json({ error: 'Valid noteId is required' });
       return;
     }
 
@@ -134,71 +195,239 @@ export function createApiRouter() {
     }
 
     const safeKind = ['image', 'drawing', 'audio'].includes(kind) ? kind : 'image';
-    const mediaId = crypto.randomUUID();
-    const safeFilename = path.basename(String(filename || 'attachment')).slice(0, 140);
-    const lowerMime = String(mimeType).toLowerCase();
-    const ext =
-      lowerMime === 'image/png'
-        ? 'png'
-        : lowerMime === 'image/jpeg' || lowerMime === 'image/jpg'
-          ? 'jpg'
-          : lowerMime === 'image/webp'
-            ? 'webp'
-            : lowerMime === 'image/gif'
-              ? 'gif'
-              : lowerMime === 'image/svg+xml'
-                ? 'svg'
-                : lowerMime.includes('webm')
-                  ? 'webm'
-                  : lowerMime.includes('mp4') || lowerMime.includes('m4a') || lowerMime.includes('aac')
-                    ? 'm4a'
-                    : lowerMime.includes('mpeg') || lowerMime.includes('mp3')
-                      ? 'mp3'
-                      : lowerMime.includes('ogg')
-                        ? 'ogg'
-                        : lowerMime.includes('wav')
-                          ? 'wav'
-                          : 'bin';
+    // Deduplicate if an attachmentId was supplied and already exists for this user + note
+    const attachmentId = requestedAttachmentId
+      ? path.basename(String(requestedAttachmentId)).replace(/[^a-zA-Z0-9._-]/g, '_')
+      : crypto.randomUUID();
 
-    const storedFilename = `${mediaId}.${ext}`;
-    const userDir = path.join(UPLOADS_DIR, user.uid);
-    if (!fs.existsSync(userDir)) fs.mkdirSync(userDir, { recursive: true });
-    const storageKey = `${user.uid}/${storedFilename}`;
-    fs.writeFileSync(path.join(UPLOADS_DIR, storageKey), buffer);
+    const existing = db
+      .prepare('SELECT * FROM note_attachments WHERE id = ? AND user_id = ?')
+      .get(attachmentId, user.uid) as any;
 
-    const now = Date.now();
-    db.prepare(
-      `INSERT INTO media_objects (id, uid, note_id, kind, filename, mime_type, size_bytes, storage_key, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      mediaId,
-      user.uid,
-      String(noteId),
-      safeKind,
-      safeFilename,
-      String(mimeType),
-      buffer.byteLength,
-      storageKey,
-      now
-    );
-
-    const sig = signMediaKey(user.uid, storedFilename);
-    const relativeUrl = `/api/media/${encodeURIComponent(user.uid)}/${encodeURIComponent(storedFilename)}?sig=${encodeURIComponent(sig)}`;
     const reqOrigin = req.get('host') ? `${req.protocol}://${req.get('host')}` : '';
     const configuredAppUrl = process.env.APP_URL?.replace(/\/$/, '');
     const baseOrigin =
       reqOrigin ||
       (configuredAppUrl && !configuredAppUrl.includes('MY_APP_URL') ? configuredAppUrl : '');
+
+    if (existing) {
+      const sig = signMediaKey(user.uid, attachmentId);
+      const relativeUrl = `/api/attachments/${encodeURIComponent(attachmentId)}?sig=${encodeURIComponent(sig)}`;
+      const thumbnailRelativeUrl = existing.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '';
+      res.status(200).json({
+        id: existing.id,
+        attachmentId: existing.id,
+        noteId: existing.note_id,
+        url: baseOrigin ? `${baseOrigin}${relativeUrl}` : relativeUrl,
+        relativeUrl,
+        thumbnailUrl: thumbnailRelativeUrl,
+        r2ObjectKey: existing.r2_object_key,
+        filename: existing.original_filename,
+        mimeType: existing.mime_type,
+        sizeBytes: existing.file_size,
+        width: existing.width ?? null,
+        height: existing.height ?? null,
+        syncStatus: 'synced',
+        createdAt: existing.created_at,
+        updatedAt: existing.updated_at,
+      });
+      return;
+    }
+
+    const safeFilename = path.basename(String(filename || 'attachment')).slice(0, 140);
+    const ext = resolveMimeExtension(String(mimeType));
+    const attachmentDir = path.join(
+      UPLOADS_DIR,
+      'users',
+      user.uid,
+      'notes',
+      safeNoteId,
+      'attachments'
+    );
+    if (!fs.existsSync(attachmentDir)) fs.mkdirSync(attachmentDir, { recursive: true });
+
+    const r2ObjectKey = `users/${user.uid}/notes/${safeNoteId}/attachments/${attachmentId}.${ext}`;
+    fs.writeFileSync(path.join(UPLOADS_DIR, r2ObjectKey), buffer);
+
+    let thumbnailR2Key = '';
+    if (thumbnailBase64 && typeof thumbnailBase64 === 'string') {
+      try {
+        const cleanThumb = thumbnailBase64.includes(',')
+          ? thumbnailBase64.split(',')[1]
+          : thumbnailBase64;
+        const thumbBuf = Buffer.from(cleanThumb, 'base64');
+        if (thumbBuf.byteLength > 0 && thumbBuf.byteLength <= 2 * 1024 * 1024) {
+          thumbnailR2Key = `users/${user.uid}/notes/${safeNoteId}/attachments/${attachmentId}_thumb.webp`;
+          fs.writeFileSync(path.join(UPLOADS_DIR, thumbnailR2Key), thumbBuf);
+        }
+      } catch {
+        thumbnailR2Key = '';
+      }
+    }
+
+    const numWidth = Number.isFinite(Number(width)) && Number(width) > 0 ? Math.round(Number(width)) : null;
+    const numHeight = Number.isFinite(Number(height)) && Number(height) > 0 ? Math.round(Number(height)) : null;
+    const safePlatform = sourcePlatform === 'android' ? 'android' : 'web';
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO note_attachments
+        (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
+    ).run(
+      attachmentId,
+      user.uid,
+      safeNoteId,
+      safeKind,
+      safeFilename,
+      r2ObjectKey,
+      thumbnailR2Key,
+      String(mimeType),
+      buffer.byteLength,
+      numWidth,
+      numHeight,
+      safePlatform,
+      now,
+      now
+    );
+
+    const sig = signMediaKey(user.uid, attachmentId);
+    const relativeUrl = `/api/attachments/${encodeURIComponent(attachmentId)}?sig=${encodeURIComponent(sig)}`;
+    const thumbnailRelativeUrl = thumbnailR2Key ? `${relativeUrl}&thumb=1` : '';
     const url = baseOrigin ? `${baseOrigin}${relativeUrl}` : relativeUrl;
 
     res.status(201).json({
-      id: mediaId,
+      id: attachmentId,
+      attachmentId,
+      noteId: safeNoteId,
       url,
       relativeUrl,
+      thumbnailUrl: thumbnailRelativeUrl,
+      r2ObjectKey,
       filename: safeFilename,
       mimeType: String(mimeType),
       sizeBytes: buffer.byteLength,
+      width: numWidth,
+      height: numHeight,
+      syncStatus: 'synced',
+      createdAt: now,
+      updatedAt: now,
     });
+  }
+
+  router.post('/attachments', requireFirebaseAuth, rateLimit(80, 60_000), handleAttachmentUpload);
+  router.post('/media', requireFirebaseAuth, rateLimit(80, 60_000), handleAttachmentUpload);
+
+  router.get('/attachments', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const noteId = typeof req.query.noteId === 'string' ? req.query.noteId.trim() : '';
+    const rows = noteId
+      ? (db
+          .prepare('SELECT * FROM note_attachments WHERE user_id = ? AND note_id = ? ORDER BY created_at ASC')
+          .all(user.uid, noteId) as any[])
+      : (db
+          .prepare('SELECT * FROM note_attachments WHERE user_id = ? ORDER BY created_at DESC LIMIT 500')
+          .all(user.uid) as any[]);
+
+    res.json({
+      attachments: rows.map((r) => {
+        const sig = signMediaKey(user.uid, r.id);
+        const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+        return {
+          id: r.id,
+          userId: r.user_id,
+          noteId: r.note_id,
+          kind: r.kind,
+          originalFilename: r.original_filename,
+          r2ObjectKey: r.r2_object_key,
+          mimeType: r.mime_type,
+          fileSize: r.file_size,
+          width: r.width ?? null,
+          height: r.height ?? null,
+          syncStatus: r.sync_status,
+          sourcePlatform: r.source_platform,
+          isInTrash: Boolean(r.is_in_trash),
+          url: relativeUrl,
+          thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        };
+      }),
+    });
+  });
+
+  router.get('/notes/:noteId/attachments', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const noteId = String(req.params.noteId || '');
+    const rows = db
+      .prepare('SELECT * FROM note_attachments WHERE user_id = ? AND note_id = ? ORDER BY created_at ASC')
+      .all(user.uid, noteId) as any[];
+
+    res.json({
+      attachments: rows.map((r) => {
+        const sig = signMediaKey(user.uid, r.id);
+        const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+        return {
+          id: r.id,
+          userId: r.user_id,
+          noteId: r.note_id,
+          kind: r.kind,
+          originalFilename: r.original_filename,
+          r2ObjectKey: r.r2_object_key,
+          mimeType: r.mime_type,
+          fileSize: r.file_size,
+          width: r.width ?? null,
+          height: r.height ?? null,
+          syncStatus: r.sync_status,
+          sourcePlatform: r.source_platform,
+          isInTrash: Boolean(r.is_in_trash),
+          url: relativeUrl,
+          thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        };
+      }),
+    });
+  });
+
+  router.get('/attachments/:attachmentId', optionalFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const attachmentId = path.basename(String(req.params.attachmentId || ''));
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+    const wantThumb = req.query.thumb === '1';
+
+    const row = db
+      .prepare('SELECT * FROM note_attachments WHERE id = ?')
+      .get(attachmentId) as any;
+
+    if (!row) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    const isOwner = Boolean(req.firebaseUser && req.firebaseUser.uid === row.user_id);
+    const isSigned = verifyMediaSignature(row.user_id, attachmentId, sig);
+    if (!isOwner && !isSigned) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+
+    const keyToServe = wantThumb && row.thumbnail_r2_key ? row.thumbnail_r2_key : row.r2_object_key;
+    const filePath = path.join(UPLOADS_DIR, keyToServe);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Attachment file not found' });
+      return;
+    }
+
+    res.setHeader(
+      'Content-Type',
+      wantThumb && row.thumbnail_r2_key ? 'image/webp' : row.mime_type || 'application/octet-stream'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`
+    );
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    fs.createReadStream(filePath).pipe(res);
   });
 
   router.get('/media/:uid/:filename', optionalFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
@@ -251,16 +480,79 @@ export function createApiRouter() {
       'Content-Disposition',
       `inline; filename="${encodeURIComponent(mediaRow?.filename || filename)}"`
     );
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
     fs.createReadStream(filePath).pipe(res);
+  });
+
+  router.delete('/attachments/:attachmentId', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const attachmentId = path.basename(String(req.params.attachmentId || ''));
+    const row = db
+      .prepare('SELECT * FROM note_attachments WHERE id = ?')
+      .get(attachmentId) as any;
+
+    if (!row) {
+      res.json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
+      return;
+    }
+    if (row.user_id !== user.uid) {
+      res.status(403).json({ error: 'Cannot delete attachment owned by another user' });
+      return;
+    }
+
+    const result = enqueueAndExecuteR2Cleanup({
+      uid: user.uid,
+      noteId: row.note_id,
+      targets: [
+        {
+          attachmentId: row.id,
+          r2ObjectKey: row.r2_object_key,
+          thumbnailR2Key: row.thumbnail_r2_key || '',
+        },
+      ],
+      reason: 'attachment_deleted',
+    });
+
+    res.json({ ok: result.verifiedClean, ...result });
   });
 
   router.delete('/media', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
     const user = req.firebaseUser!;
     const mediaUrl = String(req.body?.url || '');
+
+    const attMatch = mediaUrl.match(/\/api\/attachments\/([^/?#]+)/);
+    if (attMatch) {
+      const attachmentId = path.basename(decodeURIComponent(attMatch[1]));
+      const row = db
+        .prepare('SELECT * FROM note_attachments WHERE id = ?')
+        .get(attachmentId) as any;
+      if (!row) {
+        res.json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
+        return;
+      }
+      if (row.user_id !== user.uid) {
+        res.status(403).json({ error: 'Cannot delete attachment owned by another user' });
+        return;
+      }
+      const result = enqueueAndExecuteR2Cleanup({
+        uid: user.uid,
+        noteId: row.note_id,
+        targets: [
+          {
+            attachmentId: row.id,
+            r2ObjectKey: row.r2_object_key,
+            thumbnailR2Key: row.thumbnail_r2_key || '',
+          },
+        ],
+        reason: 'attachment_deleted',
+      });
+      res.json({ ok: result.verifiedClean, ...result });
+      return;
+    }
+
     const match = mediaUrl.match(/\/api\/media\/([^/]+)\/([^/?#]+)/);
     if (!match) {
-      res.json({ ok: true });
+      res.json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
       return;
     }
     const uid = decodeURIComponent(match[1]);
@@ -269,17 +561,288 @@ export function createApiRouter() {
       res.status(403).json({ error: 'Cannot delete media owned by another user' });
       return;
     }
-    const storageKey = `${uid}/${filename}`;
-    const filePath = path.join(UPLOADS_DIR, storageKey);
-    if (fs.existsSync(filePath)) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch {
-        // Ignore cleanup failure
+    const storageKey = extractStorageKeyFromUrl(mediaUrl) || `${uid}/${filename}`;
+    const result = enqueueAndExecuteR2Cleanup({
+      uid: user.uid,
+      noteId: String(req.body?.noteId || 'media'),
+      targets: [{ attachmentId: '', r2ObjectKey: storageKey }],
+      reason: 'attachment_deleted',
+    });
+    res.json({ ok: result.verifiedClean, ...result });
+  });
+
+  // ==========================================
+  // D1 CLOUD NOTES TWO-WAY SYNC & PERMANENT R2 CLEANUP
+  // ==========================================
+  function mapCloudNoteRow(r: any) {
+    return {
+      id: r.id,
+      userId: r.user_id,
+      title: r.title || '',
+      content: r.content || '',
+      color: r.color || '#FFFFFF',
+      isPinned: Boolean(r.is_pinned),
+      isArchived: Boolean(r.is_archived),
+      isInTrash: Boolean(r.is_in_trash),
+      trashDeletedAt: r.trash_deleted_at ?? null,
+      labels: JSON.parse(r.labels_json || '[]'),
+      checklist: JSON.parse(r.checklist_json || '[]'),
+      imageUris: JSON.parse(r.image_uris_json || '[]'),
+      drawingUris: JSON.parse(r.drawing_uris_json || '[]'),
+      audioUris: JSON.parse(r.audio_uris_json || '[]'),
+      reminderTime: r.reminder_time ?? null,
+      sourcePlatform: r.source_platform || 'web',
+      version: r.version || 1,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  function upsertCloudNote(uid: string, noteData: any) {
+    const noteId = String(noteData.id || '');
+    if (!noteId) return null;
+    const existing = db
+      .prepare('SELECT updated_at, created_at, version FROM cloud_notes WHERE user_id = ? AND id = ?')
+      .get(uid, noteId) as { updated_at: number; created_at: number; version: number } | undefined;
+
+    const incomingUpdatedAt = Number(noteData.updatedAt) || Date.now();
+    if (existing && existing.updated_at > incomingUpdatedAt && !noteData.force) {
+      return db
+        .prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?')
+        .get(uid, noteId);
+    }
+
+    const now = Date.now();
+    const isInTrash = Boolean(noteData.isInTrash);
+    const trashDeletedAt = isInTrash ? Number(noteData.trashDeletedAt) || now : null;
+    const createdAt = Number(noteData.createdAt) || existing?.created_at || now;
+    const version = (existing?.version || 0) + 1;
+
+    db.prepare(
+      `INSERT INTO cloud_notes
+        (id, user_id, title, content, color, is_pinned, is_archived, is_in_trash, trash_deleted_at, labels_json, checklist_json, image_uris_json, drawing_uris_json, audio_uris_json, reminder_time, source_platform, version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, id) DO UPDATE SET
+         title = excluded.title,
+         content = excluded.content,
+         color = excluded.color,
+         is_pinned = excluded.is_pinned,
+         is_archived = excluded.is_archived,
+         is_in_trash = excluded.is_in_trash,
+         trash_deleted_at = excluded.trash_deleted_at,
+         labels_json = excluded.labels_json,
+         checklist_json = excluded.checklist_json,
+         image_uris_json = excluded.image_uris_json,
+         drawing_uris_json = excluded.drawing_uris_json,
+         audio_uris_json = excluded.audio_uris_json,
+         reminder_time = excluded.reminder_time,
+         source_platform = excluded.source_platform,
+         version = excluded.version,
+         updated_at = excluded.updated_at`
+    ).run(
+      noteId,
+      uid,
+      String(noteData.title || '').slice(0, 5000),
+      String(noteData.content || '').slice(0, 200000),
+      String(noteData.color || '#FFFFFF').slice(0, 32),
+      noteData.isPinned ? 1 : 0,
+      noteData.isArchived ? 1 : 0,
+      isInTrash ? 1 : 0,
+      trashDeletedAt,
+      JSON.stringify(Array.isArray(noteData.labels) ? noteData.labels.map(String) : []),
+      JSON.stringify(Array.isArray(noteData.checklist) ? noteData.checklist : []),
+      JSON.stringify(Array.isArray(noteData.imageUris) ? noteData.imageUris.map(String) : []),
+      JSON.stringify(Array.isArray(noteData.drawingUris) ? noteData.drawingUris.map(String) : []),
+      JSON.stringify(Array.isArray(noteData.audioUris) ? noteData.audioUris.map(String) : []),
+      noteData.reminderTime ?? null,
+      noteData.sourcePlatform === 'android' ? 'android' : 'web',
+      version,
+      createdAt,
+      incomingUpdatedAt
+    );
+
+    // Keep attachment trash state synchronized without deleting R2 objects when moved to Trash
+    db.prepare('UPDATE note_attachments SET is_in_trash = ?, updated_at = ? WHERE user_id = ? AND note_id = ?').run(
+      isInTrash ? 1 : 0,
+      now,
+      uid,
+      noteId
+    );
+
+    return db
+      .prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?')
+      .get(uid, noteId);
+  }
+
+  router.get('/notes', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const since = Number(req.query.since || 0) || 0;
+    const rows = since > 0
+      ? (db
+          .prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at DESC')
+          .all(user.uid, since) as any[])
+      : (db
+          .prepare('SELECT * FROM cloud_notes WHERE user_id = ? ORDER BY updated_at DESC')
+          .all(user.uid) as any[]);
+
+    res.json({
+      notes: rows.map(mapCloudNoteRow),
+      serverTime: Date.now(),
+    });
+  });
+
+  router.put('/notes/:noteId', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const noteId = String(req.params.noteId || '');
+    const saved = upsertCloudNote(user.uid, { ...(req.body || {}), id: noteId });
+    if (!saved) {
+      res.status(400).json({ error: 'Valid noteId is required' });
+      return;
+    }
+    res.json({ note: mapCloudNoteRow(saved) });
+  });
+
+  router.post('/notes/sync', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const { notes: incomingNotes, since } = req.body || {};
+    if (Array.isArray(incomingNotes)) {
+      const tx = db.transaction(() => {
+        for (const n of incomingNotes) {
+          upsertCloudNote(user.uid, n);
+        }
+      });
+      tx();
+    }
+    const sinceTs = Number(since || 0) || 0;
+    const rows = sinceTs > 0
+      ? (db
+          .prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at DESC')
+          .all(user.uid, sinceTs) as any[])
+      : (db
+          .prepare('SELECT * FROM cloud_notes WHERE user_id = ? ORDER BY updated_at DESC')
+          .all(user.uid) as any[]);
+
+    res.json({
+      notes: rows.map(mapCloudNoteRow),
+      serverTime: Date.now(),
+    });
+  });
+
+  router.delete('/notes/:noteId', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const noteId = String(req.params.noteId || '');
+    const body = req.body || {};
+    const extraUrls: string[] = Array.isArray(body.attachmentUrls) ? body.attachmentUrls.map(String) : [];
+
+    // Also inspect any stored cloud_note URIs before deleting the note row
+    const cloudNote = db
+      .prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?')
+      .get(user.uid, noteId) as any;
+    if (cloudNote) {
+      for (const col of ['image_uris_json', 'drawing_uris_json', 'audio_uris_json']) {
+        try {
+          const parsed = JSON.parse(cloudNote[col] || '[]');
+          if (Array.isArray(parsed)) extraUrls.push(...parsed.map(String));
+        } catch {
+          // Ignore parse issue
+        }
       }
     }
-    db.prepare('DELETE FROM media_objects WHERE storage_key = ? AND uid = ?').run(storageKey, user.uid);
-    res.json({ ok: true });
+
+    const targets = collectNoteAttachmentsForCleanup(user.uid, noteId, extraUrls);
+    const cleanup = enqueueAndExecuteR2Cleanup({
+      uid: user.uid,
+      noteId,
+      targets,
+      reason: body.reason === 'trash_expired' ? 'trash_expired' : 'note_deleted',
+    });
+
+    db.prepare('DELETE FROM cloud_notes WHERE user_id = ? AND id = ?').run(user.uid, noteId);
+    res.json({ ok: true, cleanup });
+  });
+
+  router.post('/notes/empty-trash', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const body = req.body || {};
+    const passedNotes: Array<{ noteId: string; attachmentUrls?: string[] }> = Array.isArray(body.notes)
+      ? body.notes
+      : [];
+
+    const dbTrashed = db
+      .prepare('SELECT id FROM cloud_notes WHERE user_id = ? AND is_in_trash = 1')
+      .all(user.uid) as Array<{ id: string }>;
+
+    const extraUrlsMap = new Map<string, string[]>();
+    for (const item of passedNotes) {
+      if (item?.noteId) {
+        extraUrlsMap.set(
+          String(item.noteId),
+          Array.isArray(item.attachmentUrls) ? item.attachmentUrls.map(String) : []
+        );
+      }
+    }
+    for (const row of dbTrashed) {
+      if (!extraUrlsMap.has(row.id)) extraUrlsMap.set(row.id, []);
+    }
+
+    const reason = body.reason === 'trash_expired' ? 'trash_expired' : 'trash_emptied';
+    const results = [];
+
+    for (const [noteId, extraUrls] of extraUrlsMap.entries()) {
+      const cloudNote = db
+        .prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?')
+        .get(user.uid, noteId) as any;
+      if (cloudNote) {
+        for (const col of ['image_uris_json', 'drawing_uris_json', 'audio_uris_json']) {
+          try {
+            const parsed = JSON.parse(cloudNote[col] || '[]');
+            if (Array.isArray(parsed)) extraUrls.push(...parsed.map(String));
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      const targets = collectNoteAttachmentsForCleanup(user.uid, noteId, extraUrls);
+      const cleanup = enqueueAndExecuteR2Cleanup({
+        uid: user.uid,
+        noteId,
+        targets,
+        reason,
+      });
+      db.prepare('DELETE FROM cloud_notes WHERE user_id = ? AND id = ?').run(user.uid, noteId);
+      results.push(cleanup);
+    }
+
+    res.json({
+      ok: true,
+      notesDeleted: results.length,
+      totalAttachmentsDeleted: results.reduce((acc, r) => acc + r.deletedCount, 0),
+      totalFailed: results.reduce((acc, r) => acc + r.failedCount, 0),
+      results,
+    });
+  });
+
+  router.post('/cleanup/process', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const summary = processPendingR2CleanupQueue({ uid: user.uid, forceNow: true });
+    res.json({ ok: true, ...summary });
+  });
+
+  router.get('/cleanup/status', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const pending = db
+      .prepare(
+        `SELECT id, note_id, attachment_id, r2_object_key, reason, status, attempts, last_error, next_retry_at
+         FROM r2_cleanup_queue WHERE user_id = ? AND status IN ('pending', 'retrying', 'failed') ORDER BY updated_at DESC LIMIT 100`
+      )
+      .all(user.uid);
+    const audits = db
+      .prepare(
+        `SELECT id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, created_at
+         FROM r2_cleanup_audit WHERE user_id = ? ORDER BY created_at DESC LIMIT 30`
+      )
+      .all(user.uid);
+    res.json({ pending, audits });
   });
 
   // ==========================================

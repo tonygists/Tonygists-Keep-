@@ -170,6 +170,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               >
                 <ResilientMediaImage
                   uri={uri}
+                  thumb
                   alt={note.title || 'Note attachment'}
                   loading="lazy"
                   className="w-full h-full object-cover"
@@ -325,13 +326,13 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             </div>
           )}
 
-          {/* Android local-device visual media indicator */}
+          {/* Pending unmigrated Android visual media indicator */}
           {localVisualCount > 0 && (
             <div className="rounded-xl bg-black/5 dark:bg-white/10 px-2.5 py-2 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <ImageIcon className="w-3.5 h-3.5 text-purple-600 dark:text-purple-300 shrink-0" />
               <Smartphone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="truncate">
-                {localVisualCount} {localVisualCount === 1 ? 'image' : 'images'} stored on Android device
+                {localVisualCount} {localVisualCount === 1 ? 'image' : 'images'} pending cloud upload from Android
               </span>
             </div>
           )}
@@ -364,7 +365,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               <Mic className="w-3.5 h-3.5 text-orange-500 shrink-0" />
               <Smartphone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="truncate">
-                {localAudioCount} {localAudioCount === 1 ? 'recording' : 'recordings'} on Android device
+                {localAudioCount} {localAudioCount === 1 ? 'recording' : 'recordings'} pending cloud upload from Android
               </span>
             </div>
           )}

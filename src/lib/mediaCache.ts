@@ -1,18 +1,29 @@
 const DB_NAME = 'tonygists_keep_media_v1';
 const STORE_NAME = 'media_blobs';
 
-function normalizeMediaCacheKey(uri: string): string {
-  const match = uri.match(/(\/api\/media\/[^#]+)/);
+export function normalizeMediaCacheKey(uri: string, thumb = false): string {
+  const attMatch = uri.match(/(\/api\/attachments\/[^?#]+)/);
+  if (attMatch) {
+    return thumb || uri.includes('thumb=1') ? `${attMatch[1]}?thumb=1` : attMatch[1];
+  }
+  const match = uri.match(/(\/api\/media\/[^#?]+)/);
   if (match) return match[1];
   return uri;
 }
 
-export function resolveWebMediaUrl(uri: string): string {
+export function resolveWebMediaUrl(uri: string, opts?: { thumb?: boolean }): string {
   if (!uri) return '';
-  // Rewrite cross-origin /api/media/* URLs (e.g. from another preview domain) to current origin
-  const match = uri.match(/^https?:\/\/[^/]+(\/api\/media\/.+)$/);
-  if (match) return match[1];
-  return uri;
+  let resolved = uri;
+  // Rewrite cross-origin /api/media/* or /api/attachments/* URLs (e.g. from another preview domain) to current origin
+  const match = uri.match(/^https?:\/\/[^/]+(\/api\/(?:media|attachments)\/.+)$/);
+  if (match) {
+    resolved = match[1];
+  }
+
+  if (opts?.thumb && resolved.includes('/api/attachments/') && !resolved.includes('thumb=1')) {
+    resolved += resolved.includes('?') ? '&thumb=1' : '?thumb=1';
+  }
+  return resolved;
 }
 
 function openMediaDb(): Promise<IDBDatabase> {
@@ -33,10 +44,10 @@ function openMediaDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function cacheMediaBlob(uri: string, blob: Blob): Promise<void> {
+export async function cacheMediaBlob(uri: string, blob: Blob, thumb = false): Promise<void> {
   try {
     const db = await openMediaDb();
-    const key = normalizeMediaCacheKey(uri);
+    const key = normalizeMediaCacheKey(uri, thumb);
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put({
@@ -54,20 +65,27 @@ export async function cacheMediaBlob(uri: string, blob: Blob): Promise<void> {
   }
 }
 
-export async function cacheMediaDataUrl(uri: string, dataUrl: string): Promise<void> {
+export async function cacheMediaDataUrl(
+  uri: string,
+  dataUrl: string,
+  thumb = false
+): Promise<void> {
   try {
     const res = await fetch(dataUrl);
     const blob = await res.blob();
-    await cacheMediaBlob(uri, blob);
+    await cacheMediaBlob(uri, blob, thumb);
   } catch {
     // Ignore
   }
 }
 
-export async function getCachedMediaObjectUrl(uri: string): Promise<string | null> {
+export async function getCachedMediaObjectUrl(
+  uri: string,
+  thumb = false
+): Promise<string | null> {
   try {
     const db = await openMediaDb();
-    const key = normalizeMediaCacheKey(uri);
+    const key = normalizeMediaCacheKey(uri, thumb);
     const record = await new Promise<any>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(key);

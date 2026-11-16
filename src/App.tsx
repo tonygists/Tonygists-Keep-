@@ -39,6 +39,11 @@ import {
   subscribeToNotes,
   updateNoteInFirestore,
 } from './lib/firestoreNotes';
+import {
+  getAllPendingUploads,
+  removePendingUpload,
+  updatePendingUploadStatus,
+} from './lib/offlineAttachments';
 import type { SearchNavTarget } from './lib/searchMatch';
 import type {
   EntitlementState,
@@ -113,6 +118,9 @@ export default function App() {
   const pendingPatchesRef = useRef<Map<string, Partial<Note>>>(new Map());
   const draftNoteIdsRef = useRef<Set<string>>(new Set());
   const creatingPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const firestoreNotesRef = useRef<Map<string, Note>>(new Map());
+  const d1NotesRef = useRef<Map<string, Note>>(new Map());
+  const deletedNoteIdsRef = useRef<Set<string>>(new Set());
   const notesRef = useRef<Note[]>([]);
   notesRef.current = notes;
   const notifiedRemindersRef = useRef<Set<string>>(new Set());
@@ -160,11 +168,138 @@ export default function App() {
     }
   }, [preferences?.theme]);
 
+  const rebuildMergedNotes = useCallback(() => {
+    setNotes((prev) => {
+      const merged = new Map<string, Note>();
+      const allIds = new Set([
+        ...firestoreNotesRef.current.keys(),
+        ...d1NotesRef.current.keys(),
+      ]);
+
+      for (const id of allIds) {
+        if (deletedNoteIdsRef.current.has(id)) continue;
+        const fsNote = firestoreNotesRef.current.get(id);
+        const d1Note = d1NotesRef.current.get(id);
+        if (fsNote && !d1Note) {
+          merged.set(id, fsNote);
+        } else if (!fsNote && d1Note) {
+          merged.set(id, d1Note);
+        } else if (fsNote && d1Note) {
+          const winner = fsNote.updatedAt >= d1Note.updatedAt ? fsNote : d1Note;
+          merged.set(id, {
+            ...winner,
+            imageUris:
+              winner.imageUris.length > 0
+                ? winner.imageUris
+                : fsNote.imageUris.length > 0
+                  ? fsNote.imageUris
+                  : d1Note.imageUris,
+            drawingUris:
+              winner.drawingUris.length > 0
+                ? winner.drawingUris
+                : fsNote.drawingUris.length > 0
+                  ? fsNote.drawingUris
+                  : d1Note.drawingUris,
+            audioUris:
+              winner.audioUris.length > 0
+                ? winner.audioUris
+                : fsNote.audioUris.length > 0
+                  ? fsNote.audioUris
+                  : d1Note.audioUris,
+          });
+        }
+      }
+
+      for (const n of prev) {
+        if (draftNoteIdsRef.current.has(n.id) && !merged.has(n.id)) {
+          merged.set(n.id, n);
+        }
+      }
+
+      const list = Array.from(merged.values());
+      list.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      });
+      return list;
+    });
+  }, []);
+
+  const syncFromD1Cloud = useCallback(async () => {
+    if (!fbUser || !navigator.onLine) return;
+    try {
+      const res = await api.getCloudNotes();
+      d1NotesRef.current.clear();
+      for (const n of res.notes || []) {
+        if (!deletedNoteIdsRef.current.has(n.id)) {
+          d1NotesRef.current.set(n.id, n);
+        }
+      }
+      rebuildMergedNotes();
+    } catch {
+      // Non-fatal fallback if D1 route is temporarily unavailable
+    }
+  }, [fbUser, rebuildMergedNotes]);
+
+  const flushOfflineAttachmentQueue = useCallback(async () => {
+    if (!fbUser || !navigator.onLine) return;
+    const queue = await getAllPendingUploads();
+    if (queue.length === 0) return;
+
+    for (const rec of queue) {
+      try {
+        await updatePendingUploadStatus(rec.id, 'uploading');
+        const res = await api.uploadMedia({
+          attachmentId: rec.id,
+          noteId: rec.noteId,
+          kind: rec.kind,
+          filename: rec.filename,
+          mimeType: rec.mimeType,
+          base64Data: rec.base64Data,
+          thumbnailBase64: rec.thumbnailBase64,
+          width: rec.width ?? null,
+          height: rec.height ?? null,
+          sourcePlatform: 'web',
+        });
+        await removePendingUpload(rec.id);
+
+        const targetNote = notesRef.current.find((n) => n.id === rec.noteId);
+        if (targetNote) {
+          const field =
+            rec.kind === 'drawing'
+              ? 'drawingUris'
+              : rec.kind === 'audio'
+                ? 'audioUris'
+                : 'imageUris';
+          const currentUris = targetNote[field] || [];
+          if (!currentUris.includes(res.url)) {
+            const updatedUris = [...currentUris, res.url];
+            await updateNoteInFirestore(fbUser.uid, rec.noteId, { [field]: updatedUris }).catch(
+              () => {}
+            );
+            await api
+              .upsertCloudNote({ ...targetNote, [field]: updatedUris, sourcePlatform: 'web' })
+              .catch(() => {});
+          }
+        }
+      } catch (err: any) {
+        await updatePendingUploadStatus(
+          rec.id,
+          navigator.onLine ? 'failed' : 'pending',
+          err?.message || 'Upload retry failed'
+        );
+      }
+    }
+  }, [fbUser]);
+
   // Online/offline listeners
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
       setSaveStatus('saved');
+      flushOfflineAttachmentQueue().catch(() => {});
+      syncFromD1Cloud().catch(() => {});
+      api.processCleanupQueue().catch(() => {});
     };
     const onOffline = () => {
       setIsOnline(false);
@@ -176,7 +311,7 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
+  }, [flushOfflineAttachmentQueue, syncFromD1Cloud]);
 
   // Firebase Auth listener
   useEffect(() => {
@@ -184,6 +319,9 @@ export default function App() {
       setFbUser(user);
       setAuthLoading(false);
       if (!user) {
+        firestoreNotesRef.current.clear();
+        d1NotesRef.current.clear();
+        deletedNoteIdsRef.current.clear();
         setNotes([]);
         setPreferences(null);
         setSharesMap({});
@@ -194,7 +332,7 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Real-time Firestore notes & entitlement subscriptions + companion preferences/shares
+  // Real-time Firestore notes + D1 cloud notes & entitlement subscriptions + companion preferences/shares
   useEffect(() => {
     if (!fbUser) return;
     setLoadingNotes(true);
@@ -203,13 +341,13 @@ export default function App() {
     const unsubNotes = subscribeToNotes(
       fbUser.uid,
       (incoming) => {
-        setNotes((prev) => {
-          // Keep unsaved local drafts in state until they are persisted or discarded
-          const drafts = prev.filter(
-            (n) => draftNoteIdsRef.current.has(n.id) && !incoming.some((i) => i.id === n.id)
-          );
-          return drafts.length > 0 ? [...drafts, ...incoming] : incoming;
-        });
+        firestoreNotesRef.current.clear();
+        for (const n of incoming) {
+          if (!deletedNoteIdsRef.current.has(n.id)) {
+            firestoreNotesRef.current.set(n.id, n);
+          }
+        }
+        rebuildMergedNotes();
         setLoadingNotes(false);
         setIsSyncing(false);
         setSaveStatus(navigator.onLine ? 'saved' : 'offline');
@@ -217,10 +355,23 @@ export default function App() {
       (err) => {
         setLoadingNotes(false);
         setIsSyncing(false);
-        setSaveStatus('error');
-        showToast(err.message || 'Unable to sync notes from Tonygists Keep Cloud.');
+        if (d1NotesRef.current.size === 0) {
+          setSaveStatus('error');
+          showToast(err.message || 'Unable to sync notes from Tonygists Keep Cloud.');
+        }
       }
     );
+
+    // Fetch D1 cloud_notes + flush pending offline uploads + trigger any pending R2 cleanup retries
+    syncFromD1Cloud().finally(() => setLoadingNotes(false));
+    flushOfflineAttachmentQueue().catch(() => {});
+    api.processCleanupQueue().catch(() => {});
+
+    const d1PollInterval = window.setInterval(() => {
+      if (navigator.onLine && document.visibilityState === 'visible') {
+        syncFromD1Cloud().catch(() => {});
+      }
+    }, 15_000);
 
     const unsubEntitlement = subscribeToEntitlement(
       fbUser.uid,
@@ -265,19 +416,36 @@ export default function App() {
     return () => {
       unsubNotes();
       unsubEntitlement();
+      window.clearInterval(d1PollInterval);
     };
-  }, [fbUser, showToast]);
+  }, [fbUser, showToast, rebuildMergedNotes, syncFromD1Cloud, flushOfflineAttachmentQueue]);
 
-  // Automatic Trash expiry enforcement matching Android's trashRetentionPeriod
+  // Automatic Trash expiry enforcement matching Android's trashRetentionPeriod (including R2 cleanup)
   useEffect(() => {
     if (!fbUser || !preferences || notes.length === 0) return;
     if (!cleanedTrashOnBootRef.current || activeSection === 'trash') {
       cleanedTrashOnBootRef.current = true;
+      const snapshotNotes = [...notes];
       cleanupExpiredTrashInFirestore(
         fbUser.uid,
-        notes,
+        snapshotNotes,
         preferences.trashRetentionPeriod
-      ).catch(() => {});
+      )
+        .then((expiredIds) => {
+          if (expiredIds.length > 0) {
+            const payload = expiredIds.map((id) => {
+              const found = snapshotNotes.find((n) => n.id === id);
+              return {
+                noteId: id,
+                attachmentUrls: found
+                  ? [...found.imageUris, ...found.drawingUris, ...found.audioUris]
+                  : [],
+              };
+            });
+            api.emptyTrashPermanently(payload, 'trash_expired').catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
   }, [fbUser, preferences, notes, activeSection]);
 
@@ -445,6 +613,17 @@ export default function App() {
             setNotes((prev) =>
               prev.map((n) => (n.id === noteId ? { ...n, isDraft: false } : n))
             );
+            api
+              .upsertCloudNote({
+                ...mergedNote,
+                id: noteId,
+                updatedAt: Date.now(),
+                sourcePlatform: 'web',
+              })
+              .then((res) => {
+                if (res?.note) d1NotesRef.current.set(noteId, res.note);
+              })
+              .catch(() => {});
             setSaveStatus(navigator.onLine ? 'saved' : 'offline');
           })
           .catch((err: any) => {
@@ -464,6 +643,21 @@ export default function App() {
       setSaveStatus('saving');
       try {
         await updateNoteInFirestore(fbUser.uid, noteId, patch);
+        const currentNote = notesRef.current.find((n) => n.id === noteId);
+        if (currentNote) {
+          api
+            .upsertCloudNote({
+              ...currentNote,
+              ...patch,
+              id: noteId,
+              updatedAt: Date.now(),
+              sourcePlatform: 'web',
+            })
+            .then((res) => {
+              if (res?.note) d1NotesRef.current.set(noteId, res.note);
+            })
+            .catch(() => {});
+        }
         setSaveStatus(navigator.onLine ? 'saved' : 'offline');
       } catch (err: any) {
         setSaveStatus('error');
@@ -534,28 +728,74 @@ export default function App() {
       return;
     }
     try {
-      await deleteNoteForeverInFirestore(fbUser.uid, note.id);
+      deletedNoteIdsRef.current.add(note.id);
+      firestoreNotesRef.current.delete(note.id);
+      d1NotesRef.current.delete(note.id);
+      setNotes((prev) => prev.filter((n) => n.id !== note.id));
+
+      const attachmentUrls = [...note.imageUris, ...note.drawingUris, ...note.audioUris];
+      const [r2Result] = await Promise.all([
+        api.deleteNotePermanently(note.id, attachmentUrls, 'note_deleted').catch(() => null),
+        deleteNoteForeverInFirestore(fbUser.uid, note.id),
+      ]);
+
+      if (r2Result?.cleanup && r2Result.cleanup.failedCount > 0) {
+        showToast('Note deleted; remaining cloud files queued for automatic cleanup retry.');
+      }
     } catch (err: any) {
+      deletedNoteIdsRef.current.delete(note.id);
       showToast(err?.message || 'Failed to delete note');
     }
   };
 
   const handleEmptyTrash = async () => {
     if (!fbUser) return;
-    const trashedIds = notes.filter((n) => n.isInTrash).map((n) => n.id);
+    const trashedNotes = notes.filter((n) => n.isInTrash);
+    const trashedIds = trashedNotes.map((n) => n.id);
     if (trashedIds.length === 0) return;
     if (!window.confirm('Empty Trash? All notes in Trash will be permanently deleted.')) {
       return;
     }
-    await emptyTrashInFirestore(fbUser.uid, trashedIds);
-    showToast('Trash emptied');
+    for (const id of trashedIds) {
+      deletedNoteIdsRef.current.add(id);
+      firestoreNotesRef.current.delete(id);
+      d1NotesRef.current.delete(id);
+    }
+    setNotes((prev) => prev.filter((n) => !n.isInTrash));
+
+    const trashedPayload = trashedNotes.map((n) => ({
+      noteId: n.id,
+      attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+    }));
+
+    const [r2Res] = await Promise.all([
+      api.emptyTrashPermanently(trashedPayload, 'trash_emptied').catch(() => null),
+      emptyTrashInFirestore(fbUser.uid, trashedIds),
+    ]);
+    if (r2Res && r2Res.totalFailed > 0) {
+      showToast('Trash emptied; remaining R2 attachments queued for retry cleanup.');
+    } else {
+      showToast('Trash emptied and cloud attachments removed');
+    }
   };
 
   const handleRestoreAllTrash = async () => {
     if (!fbUser) return;
-    const trashedIds = notes.filter((n) => n.isInTrash).map((n) => n.id);
+    const trashedNotes = notes.filter((n) => n.isInTrash);
+    const trashedIds = trashedNotes.map((n) => n.id);
     if (trashedIds.length === 0) return;
     await restoreAllTrashInFirestore(fbUser.uid, trashedIds);
+    api
+      .syncCloudNotes(
+        trashedNotes.map((n) => ({
+          ...n,
+          isInTrash: false,
+          isPinned: false,
+          trashDeletedAt: null,
+          updatedAt: Date.now(),
+        }))
+      )
+      .catch(() => {});
     showToast('Restored all notes from Trash');
   };
 
@@ -582,12 +822,27 @@ export default function App() {
     const ids = Array.from(selectedIds);
     const anyUnpinned = notes.some((n) => selectedIds.has(n.id) && !n.isPinned);
     await batchUpdateNotesInFirestore(fbUser.uid, ids, { isPinned: anyUnpinned });
+    api
+      .syncCloudNotes(
+        notes
+          .filter((n) => selectedIds.has(n.id))
+          .map((n) => ({ ...n, isPinned: anyUnpinned, updatedAt: Date.now() }))
+      )
+      .catch(() => {});
     setSelectedIds(new Set());
   };
 
   const handleBatchColor = async (hexColor: string) => {
     if (!fbUser || selectedIds.size === 0) return;
-    await batchUpdateNotesInFirestore(fbUser.uid, Array.from(selectedIds), { color: hexColor });
+    const ids = Array.from(selectedIds);
+    await batchUpdateNotesInFirestore(fbUser.uid, ids, { color: hexColor });
+    api
+      .syncCloudNotes(
+        notes
+          .filter((n) => selectedIds.has(n.id))
+          .map((n) => ({ ...n, color: hexColor, updatedAt: Date.now() }))
+      )
+      .catch(() => {});
     setSelectedIds(new Set());
   };
 
@@ -598,6 +853,18 @@ export default function App() {
       isArchived: targetArchived,
       isPinned: false,
     });
+    api
+      .syncCloudNotes(
+        notes
+          .filter((n) => selectedIds.has(n.id))
+          .map((n) => ({
+            ...n,
+            isArchived: targetArchived,
+            isPinned: false,
+            updatedAt: Date.now(),
+          }))
+      )
+      .catch(() => {});
     setSelectedIds(new Set());
   };
 
@@ -606,12 +873,41 @@ export default function App() {
     const ids = Array.from(selectedIds);
     if (activeSection === 'trash') {
       if (!window.confirm(`Permanently delete ${ids.length} selected notes?`)) return;
-      await batchDeleteNotesForeverInFirestore(fbUser.uid, ids);
+      const targetNotes = notes.filter((n) => selectedIds.has(n.id));
+      for (const id of ids) {
+        deletedNoteIdsRef.current.add(id);
+        firestoreNotesRef.current.delete(id);
+        d1NotesRef.current.delete(id);
+      }
+      setNotes((prev) => prev.filter((n) => !selectedIds.has(n.id)));
+
+      const payload = targetNotes.map((n) => ({
+        noteId: n.id,
+        attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+      }));
+      await Promise.all([
+        api.emptyTrashPermanently(payload, 'note_deleted').catch(() => null),
+        batchDeleteNotesForeverInFirestore(fbUser.uid, ids),
+      ]);
     } else {
       await batchUpdateNotesInFirestore(fbUser.uid, ids, {
         isInTrash: true,
         isPinned: false,
       });
+      const now = Date.now();
+      api
+        .syncCloudNotes(
+          notes
+            .filter((n) => selectedIds.has(n.id))
+            .map((n) => ({
+              ...n,
+              isInTrash: true,
+              isPinned: false,
+              trashDeletedAt: now,
+              updatedAt: now,
+            }))
+        )
+        .catch(() => {});
     }
     setSelectedIds(new Set());
   };
@@ -706,12 +1002,16 @@ export default function App() {
 
   if (!fbUser) {
     return (
-      <SignInView
-        onSignIn={handleSignIn}
-        isSigningIn={isSigningIn}
-        error={authError}
-        androidRefreshKey={androidRefreshKey}
-      />
+      <>
+        <SignInView
+          onSignIn={handleSignIn}
+          isSigningIn={isSigningIn}
+          error={authError}
+          androidRefreshKey={androidRefreshKey}
+          onOpenAbout={() => setAboutOpen(true)}
+        />
+        <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />
+      </>
     );
   }
 
@@ -868,22 +1168,26 @@ export default function App() {
           onOpenDrawer={() => setDrawerOpen(true)}
           onSyncNow={() => {
             setIsSyncing(true);
-            api
-              .getMyShares()
-              .then((res) => {
-                const map: Record<string, ShareInfo> = {};
-                for (const s of res.shares) map[s.noteId] = s;
-                setSharesMap(map);
-              })
-              .catch(() => {})
-              .finally(() => {
-                setTimeout(() => setIsSyncing(false), 500);
-                showToast(
-                  isOnline
-                    ? 'Synced with Tonygists Keep Cloud'
-                    : 'Offline — changes queued locally'
-                );
-              });
+            Promise.all([
+              syncFromD1Cloud(),
+              flushOfflineAttachmentQueue(),
+              api.processCleanupQueue().catch(() => null),
+              api
+                .getMyShares()
+                .then((res) => {
+                  const map: Record<string, ShareInfo> = {};
+                  for (const s of res.shares) map[s.noteId] = s;
+                  setSharesMap(map);
+                })
+                .catch(() => {}),
+            ]).finally(() => {
+              setTimeout(() => setIsSyncing(false), 500);
+              showToast(
+                isOnline
+                  ? 'Synced with Tonygists Keep Cloud'
+                  : 'Offline — changes queued locally'
+              );
+            });
           }}
           isSyncing={isSyncing}
           saveStatus={saveStatus}
@@ -895,6 +1199,7 @@ export default function App() {
             handleUpdatePreferences({ theme: next });
           }}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenAbout={() => setAboutOpen(true)}
           onSignOut={handleSignOut}
           selectedCount={selectedIds.size}
           onClearSelection={() => setSelectedIds(new Set())}

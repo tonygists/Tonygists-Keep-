@@ -206,7 +206,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             className={navBtnClass(false)}
           >
             <Info className="w-5 h-5 shrink-0" />
-            <span>About Keep</span>
+            <span>About Tonygists Keep</span>
           </button>
 
           <button

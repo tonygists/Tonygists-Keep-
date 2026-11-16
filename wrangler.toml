@@ -22,3 +22,7 @@ migrations_dir = "migrations"
 [[r2_buckets]]
 binding = "APK_BUCKET"
 bucket_name = "tonygists-keep-storage"
+
+# Automatic retry cron for any failed/partial R2 attachment deletions
+[triggers]
+crons = ["*/5 * * * *"]
