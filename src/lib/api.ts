@@ -1,41 +1,133 @@
 import type {
-  ConflictRecord,
-  EligibilityResult,
-  GoogleConnectionStatus,
-  ImportHistoryRecord,
-  ImportInspectionSummary,
+  AdminAndroidAppConfig,
+  AndroidAppRelease,
+  AndroidDownloadAnalytics,
   Note,
+  PublicAndroidAppConfig,
   ShareInfo,
-  SyncDirection,
-  SyncLogRecord,
   UserPreferences,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
 
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = await getFirebaseIdToken();
-  const headers: Record<string, string> = {
-    ...(options.headers as Record<string, string>),
+  const execute = async (forceRefresh: boolean) => {
+    const token = await getFirebaseIdToken(forceRefresh);
+    const headers: Record<string, string> = {
+      ...(options.headers as Record<string, string>),
+    };
+    if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    return fetch(path, {
+      ...options,
+      headers,
+    });
   };
-  if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
-    headers['Content-Type'] = 'application/json';
-  }
-  if (token && !headers['Authorization']) {
-    headers['Authorization'] = `Bearer ${token}`;
+
+  let res = await execute(false);
+  if (res.status === 401) {
+    const refreshedToken = await getFirebaseIdToken(true);
+    if (refreshedToken) {
+      res = await execute(true);
+    }
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-  });
-  const data = await res.json().catch(() => ({}));
+  const rawText = await res.text().catch(() => '');
+  let data: any = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
+
   if (!res.ok) {
-    const err: any = new Error(data.error || `Request failed (${res.status})`);
+    const fallbackText =
+      rawText && !rawText.trim().startsWith('<')
+        ? rawText.slice(0, 200)
+        : res.status === 413
+          ? 'File payload is too large for upload'
+          : `Request failed (${res.status})`;
+    const err: any = new Error(data.error || fallbackText);
     err.status = res.status;
     err.data = data;
     throw err;
   }
   return data as T;
+}
+
+function mapServerApkToAdmin(release: any): {
+  config: AdminAndroidAppConfig | null;
+  analytics: AndroidDownloadAnalytics;
+  releases: AndroidAppRelease[];
+} {
+  if (!release) {
+    return {
+      config: null,
+      analytics: {
+        totalDownloads: 0,
+        downloadsToday: 0,
+        downloadsThisWeek: 0,
+        downloadsThisMonth: 0,
+        activeVersion: null,
+        fileSizeBytes: 0,
+        lastUploadAt: null,
+        statusLabel: 'Not configured',
+      },
+      releases: [],
+    };
+  }
+
+  const downloadSource: 'url' | 'apk' = release.sourceType === 'upload' ? 'apk' : 'url';
+  const config: AdminAndroidAppConfig = {
+    appName: release.appName || 'Tonygists Keep',
+    appVersion: release.version || '1.0.0',
+    versionCode: Number(release.versionCode) || 1,
+    fileSizeBytes: Number(release.fileSize) || 0,
+    releaseDate: release.releaseDate || '',
+    releaseNotes: release.releaseNotes || '',
+    downloadSource,
+    downloadUrl: release.downloadUrl || '',
+    apkFilename: release.filename || '',
+    hasUploadedApk: Boolean(release.hasUploadedFile),
+    buttonText: release.buttonText || 'Download Tonygists Keep for Android',
+    isActive: Boolean(release.isActive),
+    uploadedAt: release.updatedAt || null,
+    updatedAt: release.updatedAt || Date.now(),
+  };
+
+  const analytics: AndroidDownloadAnalytics = {
+    totalDownloads: Number(release.downloadsCount) || 0,
+    downloadsToday: Number(release.downloadsToday) || 0,
+    downloadsThisWeek: Number(release.downloadsWeek) || 0,
+    downloadsThisMonth: Number(release.downloadsMonth) || 0,
+    activeVersion: release.isActive ? release.version || null : null,
+    fileSizeBytes: Number(release.fileSize) || 0,
+    lastUploadAt: release.updatedAt || null,
+    statusLabel: release.isActive ? 'Active on Homepage' : 'Hidden / Inactive',
+  };
+
+  const releases: AndroidAppRelease[] = [
+    {
+      id: 'latest',
+      appVersion: config.appVersion,
+      versionCode: config.versionCode,
+      fileSizeBytes: config.fileSizeBytes,
+      downloadSource,
+      apkFilename: config.apkFilename,
+      downloadUrl: config.downloadUrl,
+      releaseNotes: config.releaseNotes,
+      isActive: config.isActive,
+      createdAt: config.updatedAt,
+    },
+  ];
+
+  return { config, analytics, releases };
 }
 
 export const api = {
@@ -58,15 +150,21 @@ export const api = {
   },
 
   uploadMedia(payload: {
+    attachmentId?: string;
     noteId: string;
     kind: 'image' | 'drawing' | 'audio';
     filename: string;
     mimeType: string;
     base64Data: string;
+    thumbnailBase64?: string;
+    width?: number | null;
+    height?: number | null;
+    sourcePlatform?: 'android' | 'web';
   }) {
     return apiFetch<{
       id: string;
       url: string;
+      thumbnailUrl?: string;
       filename: string;
       mimeType: string;
       sizeBytes: number;
@@ -76,10 +174,10 @@ export const api = {
     });
   },
 
-  deleteMedia(url: string) {
+  deleteMedia(url: string, noteId?: string) {
     return apiFetch<{ ok: boolean }>('/api/media', {
       method: 'DELETE',
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, noteId }),
     });
   },
 
@@ -160,6 +258,33 @@ export const api = {
     }>;
   },
 
+  async getPublicAndroidApp(): Promise<{
+    active: boolean;
+    config: PublicAndroidAppConfig | null;
+  }> {
+    const res = await this.getPublicApk();
+    const rel = res.release;
+    if (!rel || !rel.isActive) {
+      return { active: false, config: null };
+    }
+    return {
+      active: true,
+      config: {
+        appName: rel.appName || 'Tonygists Keep',
+        appVersion: rel.version || '1.0.0',
+        versionCode: Number(rel.versionCode) || 1,
+        fileSizeBytes: Number(rel.fileSize) || 0,
+        releaseDate: rel.releaseDate || '',
+        releaseNotes: rel.releaseNotes || '',
+        downloadSource: rel.sourceType === 'upload' ? 'apk' : 'url',
+        downloadEndpoint:
+          rel.sourceType === 'url' && rel.downloadUrl ? rel.downloadUrl : '/api/download/apk',
+        buttonText: rel.buttonText || 'Download Tonygists Keep for Android',
+        updatedAt: Date.now(),
+      },
+    };
+  },
+
   getAdminApk() {
     return apiFetch<{
       release: {
@@ -184,6 +309,11 @@ export const api = {
     }>('/api/admin/apk', { cache: 'no-store' });
   },
 
+  async getAdminAndroidApp() {
+    const res = await this.getAdminApk();
+    return mapServerApkToAdmin(res.release);
+  },
+
   saveAdminApk(payload: {
     appName: string;
     version: string;
@@ -195,11 +325,39 @@ export const api = {
     buttonText: string;
     isActive: boolean;
     filename?: string;
+    fileSize?: number;
   }) {
     return apiFetch<{ ok: boolean; releaseId: string; release: any }>('/api/admin/apk', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  async saveAdminAndroidApp(payload: {
+    appName: string;
+    appVersion: string;
+    versionCode: number;
+    fileSizeBytes: number;
+    releaseDate: string;
+    releaseNotes: string;
+    downloadSource: 'url' | 'apk';
+    downloadUrl: string;
+    buttonText: string;
+    isActive: boolean;
+  }) {
+    const res = await this.saveAdminApk({
+      appName: payload.appName,
+      version: payload.appVersion,
+      versionCode: payload.versionCode,
+      releaseDate: payload.releaseDate,
+      releaseNotes: payload.releaseNotes,
+      sourceType: payload.downloadSource === 'apk' ? 'upload' : 'url',
+      downloadUrl: payload.downloadUrl,
+      buttonText: payload.buttonText,
+      isActive: payload.isActive,
+      fileSize: payload.fileSizeBytes,
+    });
+    return mapServerApkToAdmin(res.release);
   },
 
   async uploadAdminApk(
@@ -255,41 +413,220 @@ export const api = {
       xhr.send(file);
     });
   },
+
+  async uploadAdminAndroidApk(
+    file: File,
+    metadata: {
+      appName: string;
+      appVersion: string;
+      versionCode: number;
+      releaseDate: string;
+      releaseNotes: string;
+      buttonText: string;
+      isActive: boolean;
+    },
+    onProgress?: (loaded: number, total: number, percent: number) => void
+  ) {
+    const res = await this.uploadAdminApk(
+      file,
+      {
+        appName: metadata.appName,
+        version: metadata.appVersion,
+        versionCode: metadata.versionCode,
+        releaseDate: metadata.releaseDate,
+        releaseNotes: metadata.releaseNotes,
+        buttonText: metadata.buttonText,
+        isActive: metadata.isActive,
+      },
+      onProgress
+    );
+    const mapped = mapServerApkToAdmin(res.release);
+    if (!mapped.config) {
+      throw new Error('APK upload completed without configuration metadata');
+    }
+    return {
+      config: mapped.config,
+      analytics: mapped.analytics,
+    };
+  },
+
+  deleteAdminAndroidApp() {
+    return apiFetch<{ ok: boolean }>('/api/admin/apk', {
+      method: 'DELETE',
+    });
+  },
 };
+
+function encodeCanvasImage(
+  canvas: HTMLCanvasElement,
+  preferredMime: string,
+  quality: number
+): { dataUrl: string; mimeType: string } {
+  const tryWebp = canvas.toDataURL('image/webp', quality);
+  if (preferredMime !== 'image/jpeg' && tryWebp.startsWith('data:image/webp')) {
+    return { dataUrl: tryWebp, mimeType: 'image/webp' };
+  }
+  const jpeg = canvas.toDataURL('image/jpeg', quality);
+  return { dataUrl: jpeg, mimeType: 'image/jpeg' };
+}
+
+export async function createImageThumbnail(
+  dataUrl: string,
+  maxWidth = 480,
+  quality = 0.78
+): Promise<{ thumbnailBase64: string; width: number; height: number }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onerror = () => {
+      resolve({ thumbnailBase64: dataUrl, width: 0, height: 0 });
+    };
+    img.onload = () => {
+      const origW = img.naturalWidth || img.width || 0;
+      const origH = img.naturalHeight || img.height || 0;
+      if (!origW || !origH) {
+        resolve({ thumbnailBase64: dataUrl, width: 0, height: 0 });
+        return;
+      }
+
+      let thumbW = origW;
+      let thumbH = origH;
+      if (thumbW > maxWidth) {
+        thumbH = Math.max(1, Math.round((thumbH * maxWidth) / thumbW));
+        thumbW = maxWidth;
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = thumbW;
+      canvas.height = thumbH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve({ thumbnailBase64: dataUrl, width: origW, height: origH });
+        return;
+      }
+      ctx.drawImage(img, 0, 0, thumbW, thumbH);
+      const encoded = encodeCanvasImage(canvas, 'image/webp', quality);
+      resolve({
+        thumbnailBase64: encoded.dataUrl,
+        width: origW,
+        height: origH,
+      });
+    };
+    img.src = dataUrl;
+  });
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read image file'));
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(file);
+  });
+}
 
 export async function compressImageFile(
   file: File,
   maxWidth = 1600,
   quality = 0.84
-): Promise<{ base64: string; mimeType: string; width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read image file'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Invalid image format'));
-      img.onload = () => {
-        let { width, height } = img;
-        if (width > maxWidth) {
-          height = Math.round((height * maxWidth) / width);
-          width = maxWidth;
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas unavailable'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        const outMime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-        const dataUrl = canvas.toDataURL(outMime, quality);
-        resolve({ base64: dataUrl, mimeType: outMime, width, height });
-      };
-      img.src = String(reader.result);
+): Promise<{
+  base64: string;
+  thumbnailBase64: string;
+  mimeType: string;
+  width: number;
+  height: number;
+}> {
+  if (file.size > 20 * 1024 * 1024) {
+    throw new Error(`${file.name || 'Image'} exceeds the 20 MB upload limit.`);
+  }
+
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const rawMime = file.type || 'image/jpeg';
+
+  // Preserve SVG or GIF directly if small enough
+  if (rawMime === 'image/svg+xml' || rawMime === 'image/gif') {
+    const thumb = await createImageThumbnail(rawDataUrl);
+    return {
+      base64: rawDataUrl,
+      thumbnailBase64: thumb.thumbnailBase64,
+      mimeType: rawMime,
+      width: thumb.width,
+      height: thumb.height,
     };
-    reader.readAsDataURL(file);
+  }
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onerror = () => {
+      // Fallback for formats the browser cannot decode onto Canvas (e.g. HEIC)
+      if (rawDataUrl.startsWith('data:')) {
+        resolve({
+          base64: rawDataUrl,
+          thumbnailBase64: rawDataUrl,
+          mimeType: rawMime,
+          width: 0,
+          height: 0,
+        });
+      } else {
+        reject(new Error('Unsupported or unreadable image format'));
+      }
+    };
+    img.onload = () => {
+      let width = img.naturalWidth || img.width;
+      let height = img.naturalHeight || img.height;
+      if (width > maxWidth) {
+        height = Math.max(1, Math.round((height * maxWidth) / width));
+        width = maxWidth;
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve({
+          base64: rawDataUrl,
+          thumbnailBase64: rawDataUrl,
+          mimeType: rawMime,
+          width,
+          height,
+        });
+        return;
+      }
+
+      ctx.drawImage(img, 0, 0, width, height);
+      // Use WebP (with JPEG fallback) instead of lossless PNG so high-DPI screenshots stay compact
+      const preferred = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
+      let encoded = encodeCanvasImage(canvas, preferred, quality);
+      if (encoded.dataUrl.length > 5_000_000) {
+        encoded = encodeCanvasImage(canvas, preferred, 0.7);
+      }
+
+      // Generate compact 480px thumbnail
+      let thumbW = width;
+      let thumbH = height;
+      if (thumbW > 480) {
+        thumbH = Math.max(1, Math.round((thumbH * 480) / thumbW));
+        thumbW = 480;
+      }
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = thumbW;
+      thumbCanvas.height = thumbH;
+      const thumbCtx = thumbCanvas.getContext('2d');
+      let thumbnailBase64 = encoded.dataUrl;
+      if (thumbCtx) {
+        thumbCtx.drawImage(canvas, 0, 0, thumbW, thumbH);
+        thumbnailBase64 = encodeCanvasImage(thumbCanvas, 'image/webp', 0.76).dataUrl;
+      }
+
+      resolve({
+        base64: encoded.dataUrl,
+        thumbnailBase64,
+        mimeType: encoded.mimeType,
+        width,
+        height,
+      });
+    };
+    img.src = rawDataUrl;
   });
 }
 

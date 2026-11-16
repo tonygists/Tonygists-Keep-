@@ -361,8 +361,7 @@ export default function App() {
       isInTrash: false,
       trashDeletedAt: null,
       labels: initialLabels,
-      checklist:
-        type === 'list' ? [{ id: crypto.randomUUID(), text: '', isChecked: false }] : [],
+      checklist: [],
       imageUris: [],
       drawingUris: [],
       audioUris: [],

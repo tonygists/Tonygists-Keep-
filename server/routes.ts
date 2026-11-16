@@ -135,22 +135,38 @@ export function createApiRouter() {
     const safeKind = ['image', 'drawing', 'audio'].includes(kind) ? kind : 'image';
     const mediaId = crypto.randomUUID();
     const safeFilename = path.basename(String(filename || 'attachment')).slice(0, 140);
+    const normalizedMime = String(mimeType).split(';')[0].trim().toLowerCase();
+    const nameExt = path.extname(safeFilename).replace(/^\./, '').toLowerCase();
     const ext =
-      mimeType === 'image/png'
+      normalizedMime === 'image/png'
         ? 'png'
-        : mimeType === 'image/jpeg'
+        : normalizedMime === 'image/jpeg' || normalizedMime === 'image/jpg'
           ? 'jpg'
-          : mimeType === 'image/webp'
+          : normalizedMime === 'image/webp'
             ? 'webp'
-            : mimeType.includes('webm')
-              ? 'webm'
-              : mimeType.includes('mp4') || mimeType.includes('m4a')
-                ? 'm4a'
-                : mimeType.includes('ogg')
-                  ? 'ogg'
-                  : mimeType.includes('wav')
-                    ? 'wav'
-                    : 'bin';
+            : normalizedMime === 'image/gif'
+              ? 'gif'
+              : normalizedMime === 'image/svg+xml'
+                ? 'svg'
+                : normalizedMime.includes('heic') || normalizedMime.includes('heif')
+                  ? 'heic'
+                  : normalizedMime.includes('mpeg') || normalizedMime.includes('mp3')
+                    ? 'mp3'
+                    : normalizedMime.includes('webm')
+                      ? 'webm'
+                      : normalizedMime.includes('mp4') || normalizedMime.includes('m4a') || normalizedMime.includes('aac')
+                        ? 'm4a'
+                        : normalizedMime.includes('ogg')
+                          ? 'ogg'
+                          : normalizedMime.includes('wav')
+                            ? 'wav'
+                            : normalizedMime.includes('flac')
+                              ? 'flac'
+                              : /^[a-z0-9]{2,5}$/.test(nameExt)
+                                ? nameExt
+                                : safeKind === 'audio'
+                                  ? 'mp3'
+                                  : 'png';
 
     const storedFilename = `${mediaId}.${ext}`;
     const userDir = path.join(UPLOADS_DIR, user.uid);
@@ -168,7 +184,7 @@ export function createApiRouter() {
       String(noteId),
       safeKind,
       safeFilename,
-      String(mimeType),
+      normalizedMime || String(mimeType),
       buffer.byteLength,
       storageKey,
       now
@@ -186,8 +202,9 @@ export function createApiRouter() {
     res.status(201).json({
       id: mediaId,
       url,
+      thumbnailUrl: url,
       filename: safeFilename,
-      mimeType: String(mimeType),
+      mimeType: normalizedMime || String(mimeType),
       sizeBytes: buffer.byteLength,
     });
   });
@@ -219,13 +236,25 @@ export function createApiRouter() {
       mediaRow?.mime_type ||
       (filename.endsWith('.png')
         ? 'image/png'
-        : filename.endsWith('.jpg')
+        : filename.endsWith('.jpg') || filename.endsWith('.jpeg')
           ? 'image/jpeg'
-          : filename.endsWith('.webm')
-            ? 'audio/webm'
-            : filename.endsWith('.m4a')
-              ? 'audio/mp4'
-              : 'application/octet-stream');
+          : filename.endsWith('.webp')
+            ? 'image/webp'
+            : filename.endsWith('.gif')
+              ? 'image/gif'
+              : filename.endsWith('.svg')
+                ? 'image/svg+xml'
+                : filename.endsWith('.mp3')
+                  ? 'audio/mpeg'
+                  : filename.endsWith('.webm')
+                    ? 'audio/webm'
+                    : filename.endsWith('.m4a')
+                      ? 'audio/mp4'
+                      : filename.endsWith('.ogg')
+                        ? 'audio/ogg'
+                        : filename.endsWith('.wav')
+                          ? 'audio/wav'
+                          : 'application/octet-stream');
 
     res.setHeader('Content-Type', mimeType);
     res.setHeader(
@@ -846,6 +875,15 @@ export function createApiRouter() {
 
   router.get('/download/apk', handleDownloadApk);
   router.get('/android-app/download', handleDownloadApk);
+
+  const handleDeleteAdminApk = (_req: express.Request, res: express.Response) => {
+    db.prepare("UPDATE apk_releases SET is_active = 0, download_url = '', storage_key = '', updated_at = ?").run(
+      Date.now()
+    );
+    res.json({ ok: true });
+  };
+  router.delete('/admin/apk', requireFirebaseAuth, requireAdmin, handleDeleteAdminApk);
+  router.delete('/admin/android-app', requireFirebaseAuth, requireAdmin, handleDeleteAdminApk);
 
   return router;
 }

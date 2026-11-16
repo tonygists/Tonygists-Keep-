@@ -78,7 +78,11 @@ export const DrawingCanvasModal: React.FC<DrawingCanvasModalProps> = ({
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext('2d');
     if (!canvas || !ctx) return;
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore pointer capture errors on unsupported devices/synthetic events
+    }
     const pt = getPoint(e);
 
     ctx.beginPath();

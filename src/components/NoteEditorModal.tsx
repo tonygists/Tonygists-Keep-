@@ -44,7 +44,7 @@ import {
   isCloudHttpUri,
 } from '../lib/api';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
-import { resolveWebMediaUrl } from '../lib/mediaCache';
+import { cacheMediaDataUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 import {
   enqueuePendingUpload,
   getPendingUploadsForNote,
@@ -166,7 +166,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const titleInputRef = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLTextAreaElement>(null);
   const newItemInputRef = useRef<HTMLInputElement>(null);
+  const checklistContainerRef = useRef<HTMLDivElement>(null);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const hasAutoTriggeredImageRef = useRef(false);
+  const noteRef = useRef(note);
+  noteRef.current = note;
 
   // Compute live search occurrences aligned 1:1 with rendered fields
   const liveNote = useMemo(
@@ -225,6 +229,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setChecklist(note.checklist);
     setIsListMode(initialAction === 'list' || note.checklist.length > 0);
     setEditingChecklistId(null);
+    setDrawingOpen(initialAction === 'drawing');
+    setAudioOpen(initialAction === 'audio');
+    hasAutoTriggeredImageRef.current = false;
 
     if (isSearchActive) {
       const targetIdx =
@@ -257,20 +264,28 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if (document.activeElement !== contentRef.current) {
       setContent(note.content);
     }
-    setChecklist(note.checklist);
+    const isEditingChecklist = Boolean(
+      checklistContainerRef.current &&
+        document.activeElement &&
+        checklistContainerRef.current.contains(document.activeElement)
+    );
+    if (!isEditingChecklist) {
+      setChecklist(note.checklist);
+    }
     if (note.checklist.length > 0) setIsListMode(true);
   }, [note.id, note.updatedAt, note.title, note.content, note.checklist]);
 
   useEffect(() => {
-    if (initialAction === 'image') {
-      const t = window.setTimeout(() => fileInputRef.current?.click(), 120);
-      return () => window.clearTimeout(t);
+    if (initialAction === 'image' && !hasAutoTriggeredImageRef.current) {
+      hasAutoTriggeredImageRef.current = true;
+      fileInputRef.current?.click();
+      return;
     }
     if (initialAction === 'list') {
-      const t = window.setTimeout(() => newItemInputRef.current?.focus(), 140);
-      return () => window.clearTimeout(t);
+      const raf = requestAnimationFrame(() => newItemInputRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
     }
-  }, [initialAction]);
+  }, [initialAction, note.id]);
 
   const handleRequestClose = useCallback(async () => {
     const pendingText = newItemText.trim();
@@ -478,6 +493,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setChecklist(items);
       onPatchNote(note.id, { checklist: items, content: checklist.length > 0 ? content : '' }, true);
       if (checklist.length === 0) setContent('');
+      requestAnimationFrame(() => newItemInputRef.current?.focus());
     } else {
       setIsListMode(false);
       setIsEditingBody(true);
@@ -493,7 +509,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     }
   };
 
-  const uploadSinglePendingRecord = async (record: PendingUploadRecord): Promise<string | null> => {
+  const uploadSinglePendingRecord = async (
+    record: PendingUploadRecord
+  ): Promise<{ url: string | null; error: string | null }> => {
     await updatePendingUploadStatus(record.id, 'uploading');
     setPendingUploads((prev) =>
       prev.map((p) => (p.id === record.id ? { ...p, status: 'uploading', error: undefined } : p))
@@ -511,27 +529,39 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         height: record.height ?? null,
         sourcePlatform: 'web',
       });
+      await cacheMediaDataUrl(res.url, record.base64Data);
+      if (record.thumbnailBase64) {
+        await cacheMediaDataUrl(res.url, record.thumbnailBase64, true);
+      }
       await removePendingUpload(record.id);
       setPendingUploads((prev) => prev.filter((p) => p.id !== record.id));
-      return res.url;
+      return { url: res.url, error: null };
     } catch (err: any) {
       const offline = !navigator.onLine;
       const nextStatus: PendingUploadRecord['status'] = offline ? 'pending' : 'failed';
-      const errMsg = offline ? 'Offline — queued for upload' : err?.message || 'Upload failed';
+      const errMsg = offline
+        ? 'Offline — queued for upload'
+        : err?.message || 'Upload failed';
       await updatePendingUploadStatus(record.id, nextStatus, errMsg);
       setPendingUploads((prev) =>
         prev.map((p) => (p.id === record.id ? { ...p, status: nextStatus, error: errMsg } : p))
       );
-      return null;
+      return { url: null, error: errMsg };
     }
   };
 
   const handleRetryPendingUpload = async (record: PendingUploadRecord) => {
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading image...');
+    setUploadStatusText(
+      record.kind === 'audio'
+        ? 'Uploading audio...'
+        : record.kind === 'drawing'
+          ? 'Uploading drawing...'
+          : 'Uploading image...'
+    );
     try {
-      const uploadedUrl = await uploadSinglePendingRecord(record);
+      const { url: uploadedUrl, error } = await uploadSinglePendingRecord(record);
       if (uploadedUrl) {
         const field =
           record.kind === 'drawing'
@@ -539,12 +569,21 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             : record.kind === 'audio'
               ? 'audioUris'
               : 'imageUris';
-        const existing = note[field];
+        const existing = noteRef.current[field];
         if (!existing.includes(uploadedUrl)) {
           await onPatchNote(note.id, { [field]: [...existing, uploadedUrl] }, true);
         }
-        setUploadStatusText('Image synced.');
+        setUploadStatusText(
+          record.kind === 'audio'
+            ? 'Audio synced.'
+            : record.kind === 'drawing'
+              ? 'Drawing synced.'
+              : 'Image synced.'
+        );
         window.setTimeout(() => setUploadStatusText(null), 3000);
+      } else {
+        setUploadError(error || 'Upload failed – Tap to retry.');
+        setUploadStatusText(null);
       }
     } finally {
       setUploading(false);
@@ -562,8 +601,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setUploading(true);
     setUploadStatusText('Uploading image...');
     try {
-      const nextUris = [...note.imageUris];
+      const nextUris = [...noteRef.current.imageUris];
       let anySynced = false;
+      let anyFailedError: string | null = null;
       for (const file of Array.from(files)) {
         if (file.size === 0) continue;
         const compressed = await compressImageFile(file);
@@ -589,18 +629,21 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           continue;
         }
 
-        const uploadedUrl = await uploadSinglePendingRecord(record);
+        const { url: uploadedUrl, error } = await uploadSinglePendingRecord(record);
         if (uploadedUrl) {
           nextUris.push(uploadedUrl);
           anySynced = true;
         } else {
-          setUploadError('Upload failed – Tap to retry on the pending image below.');
+          anyFailedError = error || 'Upload failed – Tap to retry.';
         }
       }
-      if (nextUris.length !== note.imageUris.length) {
+      if (nextUris.length !== noteRef.current.imageUris.length) {
         await onPatchNote(note.id, { imageUris: nextUris }, true);
       }
-      if (anySynced) {
+      if (anyFailedError) {
+        setUploadError(anyFailedError);
+        setUploadStatusText(null);
+      } else if (anySynced) {
         setUploadStatusText('Image synced.');
         window.setTimeout(() => setUploadStatusText(null), 3000);
       }
@@ -616,10 +659,31 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const handleSaveDrawing = async (dataUrl: string) => {
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading image...');
+    setUploadStatusText('Uploading drawing...');
     try {
       const thumbInfo = await createImageThumbnail(dataUrl);
       const attachmentId = crypto.randomUUID();
+
+      if (!navigator.onLine) {
+        const record: PendingUploadRecord = {
+          id: attachmentId,
+          noteId: note.id,
+          kind: 'drawing',
+          filename: `drawing-${Date.now()}.png`,
+          mimeType: 'image/png',
+          base64Data: dataUrl,
+          thumbnailBase64: thumbInfo.thumbnailBase64,
+          width: thumbInfo.width,
+          height: thumbInfo.height,
+          status: 'pending',
+          createdAt: Date.now(),
+        };
+        await enqueuePendingUpload(record);
+        setPendingUploads((prev) => [...prev, record]);
+        setUploadStatusText('Drawing queued for upload.');
+        return;
+      }
+
       const res = await api.uploadMedia({
         attachmentId,
         noteId: note.id,
@@ -632,12 +696,16 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         height: thumbInfo.height,
         sourcePlatform: 'web',
       });
+      await cacheMediaDataUrl(res.url, dataUrl);
+      if (thumbInfo.thumbnailBase64) {
+        await cacheMediaDataUrl(res.url, thumbInfo.thumbnailBase64, true);
+      }
       await onPatchNote(
         note.id,
-        { drawingUris: [...note.drawingUris, res.url] },
+        { drawingUris: [...noteRef.current.drawingUris, res.url] },
         true
       );
-      setUploadStatusText('Image synced.');
+      setUploadStatusText('Drawing synced.');
       window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
       const msg = err?.message || 'Failed to save drawing';
@@ -657,7 +725,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   ) => {
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading attachment...');
+    setUploadStatusText('Uploading audio...');
     try {
       const base64Data = await blobToBase64(blob);
       const ext = mimeType.includes('mp4')
@@ -669,21 +737,42 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             : mimeType.includes('wav')
               ? 'wav'
               : 'webm';
+      const filename = customFilename || `voice-memo-${Date.now()}.${ext}`;
+      const attachmentId = crypto.randomUUID();
+
+      if (!navigator.onLine) {
+        const record: PendingUploadRecord = {
+          id: attachmentId,
+          noteId: note.id,
+          kind: 'audio',
+          filename,
+          mimeType: mimeType || 'audio/webm',
+          base64Data,
+          status: 'pending',
+          createdAt: Date.now(),
+        };
+        await enqueuePendingUpload(record);
+        setPendingUploads((prev) => [...prev, record]);
+        setUploadStatusText('Audio queued for upload.');
+        return;
+      }
+
       const res = await api.uploadMedia({
-        attachmentId: crypto.randomUUID(),
+        attachmentId,
         noteId: note.id,
         kind: 'audio',
-        filename: customFilename || `voice-memo-${Date.now()}.${ext}`,
+        filename,
         mimeType: mimeType || 'audio/webm',
         base64Data,
         sourcePlatform: 'web',
       });
+      await cacheMediaDataUrl(res.url, base64Data);
       await onPatchNote(
         note.id,
-        { audioUris: [...note.audioUris, res.url] },
+        { audioUris: [...noteRef.current.audioUris, res.url] },
         true
       );
-      setUploadStatusText('Attachment synced.');
+      setUploadStatusText('Audio synced.');
       window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
       const msg = err?.message || 'Failed to save audio recording';
@@ -699,29 +788,52 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if (!files || files.length === 0) return;
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading attachment...');
+    setUploadStatusText('Uploading audio...');
     try {
-      const nextUris = [...note.audioUris];
+      const nextUris = [...noteRef.current.audioUris];
+      let anySynced = false;
+      let anyFailedError: string | null = null;
       for (const file of Array.from(files)) {
         if (file.size === 0) continue;
         if (file.size > 20 * 1024 * 1024) {
           throw new Error(`${file.name} exceeds the 20 MB audio upload limit.`);
         }
         const base64Data = await blobToBase64(file);
-        const res = await api.uploadMedia({
-          attachmentId: crypto.randomUUID(),
+        const attachmentId = crypto.randomUUID();
+        const record: PendingUploadRecord = {
+          id: attachmentId,
           noteId: note.id,
           kind: 'audio',
           filename: file.name || `audio-${Date.now()}.mp3`,
           mimeType: file.type || 'audio/mpeg',
           base64Data,
-          sourcePlatform: 'web',
-        });
-        nextUris.push(res.url);
+          status: navigator.onLine ? 'uploading' : 'pending',
+          createdAt: Date.now(),
+        };
+        await enqueuePendingUpload(record);
+        setPendingUploads((prev) => [...prev, record]);
+
+        if (!navigator.onLine) {
+          setUploadStatusText('Audio queued for upload.');
+          continue;
+        }
+
+        const { url: uploadedUrl, error } = await uploadSinglePendingRecord(record);
+        if (uploadedUrl) {
+          nextUris.push(uploadedUrl);
+          anySynced = true;
+        } else {
+          anyFailedError = error || 'Audio upload failed – Tap to retry.';
+        }
       }
-      if (nextUris.length !== note.audioUris.length) {
+      if (nextUris.length !== noteRef.current.audioUris.length) {
         await onPatchNote(note.id, { audioUris: nextUris }, true);
-        setUploadStatusText('Attachment synced.');
+      }
+      if (anyFailedError) {
+        setUploadError(anyFailedError);
+        setUploadStatusText(null);
+      } else if (anySynced) {
+        setUploadStatusText('Audio synced.');
         window.setTimeout(() => setUploadStatusText(null), 3000);
       }
     } catch (err: any) {
@@ -738,7 +850,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     uri: string
   ) => {
     try {
-      const next = note[field].filter((u) => u !== uri);
+      const next = noteRef.current[field].filter((u) => u !== uri);
       await onPatchNote(note.id, { [field]: next }, true);
       if (uri.includes('/api/media/') || uri.includes('/api/attachments/')) {
         await api.deleteMedia(uri, note.id).catch(() => {});
@@ -1060,6 +1172,36 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             </div>
           )}
 
+          {/* Quick Image Picker Prompt when opening via + Image and no image is attached yet */}
+          {initialAction === 'image' &&
+            visualMedia.length === 0 &&
+            pendingUploads.filter((p) => p.kind !== 'audio').length === 0 && (
+              <div className="rounded-2xl border border-dashed border-orange-300 dark:border-orange-700/70 bg-orange-50/60 dark:bg-orange-950/20 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200">
+                  <ImageIcon className="w-4 h-4 text-orange-500 shrink-0" />
+                  <span>Select an image or take a photo to attach</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    Choose image
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 hover:bg-black/5 dark:hover:bg-white/10 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    Camera
+                  </button>
+                </div>
+              </div>
+            )}
+
           {/* Attached Images & Drawings */}
           {(visualMedia.length > 0 || pendingUploads.filter((p) => p.kind !== 'audio').length > 0) && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1133,26 +1275,33 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       alt={rec.filename}
                       className="w-full max-h-64 object-cover opacity-75"
                     />
-                    <div className="absolute inset-x-0 bottom-0 bg-black/75 text-white px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                      <span className="flex items-center gap-1.5 truncate">
+                    <div className="absolute inset-x-0 bottom-0 bg-black/80 text-white px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0 flex-1">
                         {rec.status === 'uploading' && (
-                          <>
+                          <span className="flex items-center gap-1.5 truncate">
                             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            <span>Uploading image...</span>
-                          </>
+                            <span>
+                              {rec.kind === 'drawing' ? 'Uploading drawing...' : 'Uploading image...'}
+                            </span>
+                          </span>
                         )}
                         {rec.status === 'pending' && <span>Pending upload.</span>}
                         {rec.status === 'failed' && (
-                          <button
-                            type="button"
-                            onClick={() => handleRetryPendingUpload(rec)}
-                            className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-semibold underline"
-                          >
-                            <RotateCw className="w-3.5 h-3.5 shrink-0" />
-                            Upload failed – Tap to retry.
-                          </button>
+                          <div className="space-y-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handleRetryPendingUpload(rec)}
+                              className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-semibold underline"
+                            >
+                              <RotateCw className="w-3.5 h-3.5 shrink-0" />
+                              Upload failed – Tap to retry.
+                            </button>
+                            {rec.error && (
+                              <p className="text-[11px] text-red-200 truncate">{rec.error}</p>
+                            )}
+                          </div>
                         )}
-                      </span>
+                      </div>
                       {rec.status !== 'uploading' && (
                         <button
                           type="button"
@@ -1170,7 +1319,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           )}
 
           {/* Audio Attachments */}
-          {note.audioUris.length > 0 && (
+          {(note.audioUris.length > 0 || pendingUploads.some((p) => p.kind === 'audio')) && (
             <div className="space-y-2">
               {note.audioUris.map((uri, idx) => {
                 const isCloud = isCloudHttpUri(uri);
@@ -1216,6 +1365,51 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </div>
                 );
               })}
+
+              {pendingUploads
+                .filter((p) => p.kind === 'audio')
+                .map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/60 p-3 flex items-center justify-between gap-2.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-medium truncate flex items-center gap-1.5">
+                        <Mic className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+                        <span className="truncate">{rec.filename}</span>
+                      </div>
+                      {rec.status === 'uploading' && (
+                        <span className="text-slate-600 dark:text-slate-300 flex items-center gap-1">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Uploading audio...
+                        </span>
+                      )}
+                      {rec.status === 'pending' && (
+                        <span className="text-slate-600 dark:text-slate-300">Pending upload.</span>
+                      )}
+                      {rec.status === 'failed' && (
+                        <button
+                          type="button"
+                          onClick={() => handleRetryPendingUpload(rec)}
+                          className="inline-flex items-center gap-1 text-orange-600 dark:text-orange-400 font-semibold underline"
+                        >
+                          <RotateCw className="w-3 h-3 shrink-0" />
+                          Upload failed – Tap to retry.{rec.error ? ` (${rec.error})` : ''}
+                        </button>
+                      )}
+                    </div>
+                    {rec.status !== 'uploading' && (
+                      <button
+                        type="button"
+                        onClick={() => handleDiscardPendingUpload(rec.id)}
+                        title="Cancel queued upload"
+                        className="p-1.5 rounded-full hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
             </div>
           )}
 
@@ -1334,7 +1528,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               )}
             </div>
           ) : (
-            <div className="space-y-2">
+            <div ref={checklistContainerRef} className="space-y-2">
               {uncheckedItems.map((item) => {
                 const idx = checklist.findIndex((c) => c.id === item.id);
                 const isEditingItem = !isSearchActive || editingChecklistId === item.id;
@@ -1351,13 +1545,44 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     {isEditingItem ? (
                       <input
                         type="text"
+                        data-checklist-id={item.id}
                         value={item.text}
+                        placeholder="List item"
                         autoFocus={isSearchActive && editingChecklistId === item.id}
                         onBlur={() => {
                           if (isSearchActive) setEditingChecklistId(null);
                         }}
                         onChange={(e) => handleUpdateItemText(item.id, e.target.value)}
-                        className="flex-1 bg-transparent text-sm sm:text-base focus:outline-none"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const newId = crypto.randomUUID();
+                            const copy = [...checklist];
+                            copy.splice(idx + 1, 0, { id: newId, text: '', isChecked: false });
+                            commitChecklist(copy, true);
+                            requestAnimationFrame(() => {
+                              const nextInput = checklistContainerRef.current?.querySelector<HTMLInputElement>(
+                                `input[data-checklist-id="${newId}"]`
+                              );
+                              nextInput?.focus();
+                            });
+                          } else if (e.key === 'Backspace' && item.text === '') {
+                            e.preventDefault();
+                            const prevUnchecked = uncheckedItems[uncheckedItems.findIndex((u) => u.id === item.id) - 1];
+                            handleDeleteItem(item.id);
+                            requestAnimationFrame(() => {
+                              if (prevUnchecked) {
+                                const prevInput = checklistContainerRef.current?.querySelector<HTMLInputElement>(
+                                  `input[data-checklist-id="${prevUnchecked.id}"]`
+                                );
+                                prevInput?.focus();
+                              } else {
+                                newItemInputRef.current?.focus();
+                              }
+                            });
+                          }
+                        }}
+                        className="flex-1 bg-transparent text-sm sm:text-base placeholder:text-slate-400 focus:outline-none"
                       />
                     ) : (
                       <button
@@ -1544,6 +1769,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setAttachOpen(false);
                       fileInputRef.current?.click();
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1554,6 +1780,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setAttachOpen(false);
                       cameraInputRef.current?.click();
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1586,6 +1813,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setAttachOpen(false);
                       audioFileInputRef.current?.click();
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"

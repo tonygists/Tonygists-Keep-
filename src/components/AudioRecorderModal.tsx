@@ -259,8 +259,16 @@ export const AudioRecorderModal: React.FC<AudioRecorderModalProps> = ({
   };
 
   const stopRecording = () => {
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
+    const rec = recorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      if (rec.state === 'recording') {
+        try {
+          rec.requestData();
+        } catch {
+          // Ignore if requestData is unsupported
+        }
+      }
+      rec.stop();
     }
   };
 
