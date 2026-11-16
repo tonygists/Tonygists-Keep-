@@ -22,7 +22,7 @@ export const AndroidDownloadCard: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/public/apk')
+    fetch('/api/public/apk', { cache: 'no-store' })
       .then((r) => r.json())
       .then((data) => {
         if (!active) return;

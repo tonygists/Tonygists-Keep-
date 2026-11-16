@@ -505,81 +505,97 @@ export function createApiRouter() {
   const APK_STORAGE_DIR = path.join(path.resolve(process.cwd(), 'data'), 'apks');
   if (!fs.existsSync(APK_STORAGE_DIR)) fs.mkdirSync(APK_STORAGE_DIR, { recursive: true });
 
-  router.get('/public/apk', (_req, res) => {
+  function getLatestApkRow() {
+    return db
+      .prepare('SELECT * FROM apk_releases ORDER BY updated_at DESC LIMIT 1')
+      .get() as any;
+  }
+
+  function formatPublicApk(row: any) {
+    if (!row) return null;
+    return {
+      appName: row.app_name,
+      version: row.version,
+      versionCode: row.version_code,
+      fileSize: row.file_size,
+      releaseDate: row.release_date,
+      releaseNotes: row.release_notes,
+      sourceType: row.source_type,
+      downloadUrl: row.source_type === 'url' ? row.download_url : '/api/download/apk',
+      buttonText: row.button_text,
+      isActive: Boolean(row.is_active),
+      filename: row.filename,
+    };
+  }
+
+  function formatAdminApk(row: any) {
+    if (!row) return null;
+    return {
+      appName: row.app_name,
+      version: row.version,
+      versionCode: row.version_code,
+      fileSize: row.file_size,
+      releaseDate: row.release_date,
+      releaseNotes: row.release_notes,
+      sourceType: row.source_type,
+      downloadUrl: row.download_url,
+      buttonText: row.button_text,
+      isActive: Boolean(row.is_active),
+      filename: row.filename,
+      hasUploadedFile: Boolean(row.storage_key),
+      downloadsCount: row.downloads_count,
+      downloadsToday: row.downloads_today,
+      downloadsWeek: row.downloads_week,
+      downloadsMonth: row.downloads_month,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  const handleGetPublicApk = (_req: express.Request, res: express.Response) => {
     const row = db
       .prepare('SELECT * FROM apk_releases WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1')
       .get() as any;
     if (!row) {
-      res.json({ release: null });
+      res.json({ release: null, active: false, config: null });
       return;
     }
-    res.json({
-      release: {
-        appName: row.app_name,
-        version: row.version,
-        versionCode: row.version_code,
-        fileSize: row.file_size,
-        releaseDate: row.release_date,
-        releaseNotes: row.release_notes,
-        sourceType: row.source_type,
-        downloadUrl: row.source_type === 'url' ? row.download_url : '/api/download/apk',
-        buttonText: row.button_text,
-        isActive: Boolean(row.is_active),
-        filename: row.filename,
-      },
-    });
-  });
+    const release = formatPublicApk(row);
+    res.json({ release, active: Boolean(row.is_active), config: release });
+  };
 
-  router.get('/admin/apk', requireFirebaseAuth, requireAdmin, (_req, res) => {
-    const row = db
-      .prepare('SELECT * FROM apk_releases ORDER BY updated_at DESC LIMIT 1')
-      .get() as any;
-    if (!row) {
-      res.json({ release: null });
-      return;
-    }
-    res.json({
-      release: {
-        appName: row.app_name,
-        version: row.version,
-        versionCode: row.version_code,
-        fileSize: row.file_size,
-        releaseDate: row.release_date,
-        releaseNotes: row.release_notes,
-        sourceType: row.source_type,
-        downloadUrl: row.download_url,
-        buttonText: row.button_text,
-        isActive: Boolean(row.is_active),
-        filename: row.filename,
-        downloadsCount: row.downloads_count,
-        downloadsToday: row.downloads_today,
-        downloadsWeek: row.downloads_week,
-        downloadsMonth: row.downloads_month,
-        updatedAt: row.updated_at,
-      },
-    });
-  });
+  router.get('/public/apk', handleGetPublicApk);
+  router.get('/android-app', handleGetPublicApk);
 
-  router.post('/admin/apk', requireFirebaseAuth, requireAdmin, (req, res) => {
-    const {
-      appName,
-      version,
-      versionCode,
-      releaseDate,
-      releaseNotes,
-      sourceType,
-      downloadUrl,
-      buttonText,
-      isActive,
-      apkBase64,
-      filename,
-    } = req.body || {};
+  const handleGetAdminApk = (_req: express.Request, res: express.Response) => {
+    const row = getLatestApkRow();
+    res.json({ release: formatAdminApk(row) });
+  };
 
+  router.get('/admin/apk', requireFirebaseAuth, requireAdmin, handleGetAdminApk);
+  router.get('/admin/android-app', requireFirebaseAuth, requireAdmin, handleGetAdminApk);
+
+  const handleSaveAdminApk = (req: express.Request, res: express.Response) => {
+    const body = req.body || {};
+    const appName = String(body.appName || 'Tonygists Keep').trim();
+    const version = String(body.version || body.appVersion || '1.0.0').trim();
+    const versionCode = Number(body.versionCode) || 1;
+    const releaseDate = String(body.releaseDate || new Date().toISOString().slice(0, 10)).trim();
+    const releaseNotes = String(body.releaseNotes || '');
+    const sourceType: 'url' | 'upload' =
+      (body.sourceType || body.downloadSource) === 'upload' ? 'upload' : 'url';
+    const rawDownloadUrl = String(body.downloadUrl || '').trim();
+    const buttonText = String(body.buttonText || 'Download Tonygists Keep for Android').trim();
+    const isActive = body.isActive !== false;
+    const apkBase64 = body.apkBase64;
+    const filename = body.filename;
+
+    const existing = getLatestApkRow();
     const now = Date.now();
-    const releaseId = crypto.randomUUID();
-    let storageKey = '';
-    let finalFilename = String(filename || 'TonygistsKeep.apk');
-    let fileSize = 0;
+    const releaseId = existing?.id || crypto.randomUUID();
+
+    let storageKey = existing?.storage_key || '';
+    let finalFilename = String(filename || existing?.filename || 'TonygistsKeep.apk');
+    let fileSize = Number(body.fileSize ?? body.fileSizeBytes ?? existing?.file_size ?? 0) || 0;
 
     if (sourceType === 'upload' && apkBase64) {
       const cleanB64 = String(apkBase64).includes(',')
@@ -595,43 +611,203 @@ export function createApiRouter() {
         return;
       }
       fileSize = buffer.byteLength;
-      finalFilename = path.basename(finalFilename).slice(0, 160);
-      storageKey = `${releaseId}_${finalFilename}`;
+      finalFilename = path.basename(finalFilename).slice(0, 160) || 'TonygistsKeep.apk';
+      storageKey = `${Date.now()}_${finalFilename}`;
       fs.writeFileSync(path.join(APK_STORAGE_DIR, storageKey), buffer);
+    } else if (sourceType === 'upload') {
+      if (!storageKey || !fs.existsSync(path.join(APK_STORAGE_DIR, storageKey))) {
+        res.status(400).json({ error: 'Please select and upload an Android .apk file first' });
+        return;
+      }
     } else if (sourceType === 'url') {
-      if (!downloadUrl) {
+      if (!rawDownloadUrl) {
         res.status(400).json({ error: 'Download URL is required when using URL source type' });
         return;
       }
-      fileSize = 14 * 1024 * 1024;
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawDownloadUrl);
+      } catch {
+        res.status(400).json({ error: 'Please enter a valid download URL (e.g. https://...)' });
+        return;
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        res.status(400).json({ error: 'Download URL must start with https:// or http://' });
+        return;
+      }
+      if (!fileSize) {
+        fileSize = 14 * 1024 * 1024;
+      }
     }
 
-    db.prepare('UPDATE apk_releases SET is_active = 0').run();
+    if (existing) {
+      db.prepare('UPDATE apk_releases SET is_active = 0 WHERE id != ?').run(existing.id);
+      db.prepare(
+        `UPDATE apk_releases
+         SET app_name = ?, version = ?, version_code = ?, file_size = ?, release_date = ?, release_notes = ?,
+             source_type = ?, download_url = ?, button_text = ?, is_active = ?, storage_key = ?, filename = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        appName || 'Tonygists Keep',
+        version || '1.0.0',
+        versionCode,
+        fileSize,
+        releaseDate,
+        releaseNotes,
+        sourceType,
+        rawDownloadUrl,
+        buttonText || 'Download Tonygists Keep for Android',
+        isActive ? 1 : 0,
+        storageKey,
+        finalFilename,
+        now,
+        existing.id
+      );
+    } else {
+      db.prepare('UPDATE apk_releases SET is_active = 0').run();
+      db.prepare(
+        `INSERT INTO apk_releases (id, app_name, version, version_code, file_size, release_date, release_notes, source_type, download_url, button_text, is_active, storage_key, filename, downloads_count, downloads_today, downloads_week, downloads_month, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?)`
+      ).run(
+        releaseId,
+        appName || 'Tonygists Keep',
+        version || '1.0.0',
+        versionCode,
+        fileSize,
+        releaseDate,
+        releaseNotes,
+        sourceType,
+        rawDownloadUrl,
+        buttonText || 'Download Tonygists Keep for Android',
+        isActive ? 1 : 0,
+        storageKey,
+        finalFilename,
+        now
+      );
+    }
 
-    db.prepare(
-      `INSERT INTO apk_releases (id, app_name, version, version_code, file_size, release_date, release_notes, source_type, download_url, button_text, is_active, storage_key, filename, downloads_count, downloads_today, downloads_week, downloads_month, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?)`
-    ).run(
-      releaseId,
-      String(appName || 'Tonygists Keep'),
-      String(version || '1.0.0'),
-      Number(versionCode) || 1,
-      fileSize,
-      String(releaseDate || new Date().toISOString().slice(0, 10)),
-      String(releaseNotes || ''),
-      sourceType === 'upload' ? 'upload' : 'url',
-      String(downloadUrl || ''),
-      String(buttonText || 'Download Tonygists Keep for Android'),
-      isActive !== false ? 1 : 0,
-      storageKey,
-      finalFilename,
-      now
-    );
+    const updatedRow = getLatestApkRow();
+    res.json({ ok: true, releaseId, release: formatAdminApk(updatedRow) });
+  };
 
-    res.json({ ok: true, releaseId });
-  });
+  router.post('/admin/apk', requireFirebaseAuth, requireAdmin, handleSaveAdminApk);
+  router.put('/admin/apk', requireFirebaseAuth, requireAdmin, handleSaveAdminApk);
+  router.patch('/admin/apk', requireFirebaseAuth, requireAdmin, handleSaveAdminApk);
+  router.post('/admin/android-app', requireFirebaseAuth, requireAdmin, handleSaveAdminApk);
+  router.put('/admin/android-app', requireFirebaseAuth, requireAdmin, handleSaveAdminApk);
+  router.patch('/admin/android-app', requireFirebaseAuth, requireAdmin, handleSaveAdminApk);
 
-  router.get('/download/apk', (_req, res) => {
+  const handleUploadAdminApk = (req: express.Request, res: express.Response) => {
+    const buffer = req.body as Buffer;
+    if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+      res.status(400).json({ error: 'Uploaded APK binary payload is empty' });
+      return;
+    }
+    if (buffer.byteLength > 100 * 1024 * 1024) {
+      res.status(413).json({ error: 'APK file exceeds 100 MB limit' });
+      return;
+    }
+
+    const decodeHeader = (name: string, fallback = '') => {
+      const val = req.headers[name];
+      if (!val) return fallback;
+      try {
+        return decodeURIComponent(String(val));
+      } catch {
+        return String(val);
+      }
+    };
+
+    const rawName = decodeHeader('x-apk-filename', 'TonygistsKeep.apk');
+    const finalFilename = path.basename(rawName).slice(0, 160) || 'TonygistsKeep.apk';
+    if (!finalFilename.toLowerCase().endsWith('.apk')) {
+      res.status(400).json({ error: 'Only .apk Android package files are allowed' });
+      return;
+    }
+
+    const existing = getLatestApkRow();
+    const now = Date.now();
+    const releaseId = existing?.id || crypto.randomUUID();
+    const storageKey = `${now}_${finalFilename}`;
+    fs.writeFileSync(path.join(APK_STORAGE_DIR, storageKey), buffer);
+
+    const appName = decodeHeader('x-app-name', existing?.app_name || 'Tonygists Keep').trim();
+    const version = decodeHeader('x-app-version', existing?.version || '1.0.0').trim();
+    const versionCode = Number(decodeHeader('x-version-code', String(existing?.version_code || 1))) || 1;
+    const releaseDate = decodeHeader(
+      'x-release-date',
+      existing?.release_date || new Date().toISOString().slice(0, 10)
+    ).trim();
+    const releaseNotes = decodeHeader('x-release-notes', existing?.release_notes || '');
+    const buttonText = decodeHeader(
+      'x-button-text',
+      existing?.button_text || 'Download Tonygists Keep for Android'
+    ).trim();
+    const isActiveHeader = decodeHeader('x-is-active', 'true');
+    const isActive = isActiveHeader !== 'false' && isActiveHeader !== '0';
+
+    if (existing) {
+      db.prepare('UPDATE apk_releases SET is_active = 0 WHERE id != ?').run(existing.id);
+      db.prepare(
+        `UPDATE apk_releases
+         SET app_name = ?, version = ?, version_code = ?, file_size = ?, release_date = ?, release_notes = ?,
+             source_type = 'upload', button_text = ?, is_active = ?, storage_key = ?, filename = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        appName || 'Tonygists Keep',
+        version || '1.0.0',
+        versionCode,
+        buffer.byteLength,
+        releaseDate,
+        releaseNotes,
+        buttonText || 'Download Tonygists Keep for Android',
+        isActive ? 1 : 0,
+        storageKey,
+        finalFilename,
+        now,
+        existing.id
+      );
+    } else {
+      db.prepare('UPDATE apk_releases SET is_active = 0').run();
+      db.prepare(
+        `INSERT INTO apk_releases (id, app_name, version, version_code, file_size, release_date, release_notes, source_type, download_url, button_text, is_active, storage_key, filename, downloads_count, downloads_today, downloads_week, downloads_month, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', '', ?, ?, ?, ?, 0, 0, 0, 0, ?)`
+      ).run(
+        releaseId,
+        appName || 'Tonygists Keep',
+        version || '1.0.0',
+        versionCode,
+        buffer.byteLength,
+        releaseDate,
+        releaseNotes,
+        buttonText || 'Download Tonygists Keep for Android',
+        isActive ? 1 : 0,
+        storageKey,
+        finalFilename,
+        now
+      );
+    }
+
+    const updatedRow = getLatestApkRow();
+    res.json({ ok: true, releaseId, release: formatAdminApk(updatedRow) });
+  };
+
+  router.post(
+    '/admin/apk/upload',
+    requireFirebaseAuth,
+    requireAdmin,
+    express.raw({ type: '*/*', limit: '105mb' }),
+    handleUploadAdminApk
+  );
+  router.post(
+    '/admin/android-app/upload',
+    requireFirebaseAuth,
+    requireAdmin,
+    express.raw({ type: '*/*', limit: '105mb' }),
+    handleUploadAdminApk
+  );
+
+  const handleDownloadApk = (_req: express.Request, res: express.Response) => {
     const row = db
       .prepare('SELECT * FROM apk_releases WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1')
       .get() as any;
@@ -666,7 +842,10 @@ export function createApiRouter() {
     }
 
     res.status(404).json({ error: 'APK download is not properly configured' });
-  });
+  };
+
+  router.get('/download/apk', handleDownloadApk);
+  router.get('/android-app/download', handleDownloadApk);
 
   return router;
 }

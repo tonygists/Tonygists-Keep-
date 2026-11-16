@@ -20,8 +20,11 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 export const firebaseAuth = getAuth(app);
 
-function initDb(): Firestore {
-  const dbId = (firebaseConfig as any).firestoreDatabaseId;
+export const ANDROID_FIRESTORE_DB_ID =
+  (firebaseConfig as any).firestoreDatabaseId ||
+  'ai-studio-android-keep-88f411c5-3b2b-4137-98b5-d4096028e306';
+
+function initFirestoreDb(databaseId?: string): Firestore {
   try {
     return initializeFirestore(
       app,
@@ -30,21 +33,24 @@ function initDb(): Firestore {
           tabManager: persistentMultipleTabManager(),
         }),
       },
-      dbId
+      databaseId
     );
   } catch {
-    return getFirestore(app, dbId);
+    return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
   }
 }
 
-export const db = initDb();
+// Connect to both the Android Keep named Firestore database and the (default) Firestore database
+export const androidDb = initFirestoreDb(ANDROID_FIRESTORE_DB_ID);
+export const defaultDb = initFirestoreDb(undefined);
+export const db = androidDb;
 
-// Validate Firestore connectivity on boot per Firebase integration guidelines
+// Validate Firestore connectivity on boot (non-blocking)
 async function testFirestoreConnection() {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(androidDb, 'test', 'connection'));
   } catch {
-    // Non-blocking connectivity check for preview environment
+    // Non-blocking connectivity check
   }
 }
 testFirestoreConnection();

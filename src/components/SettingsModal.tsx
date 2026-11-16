@@ -1,21 +1,16 @@
 import React from 'react';
 import {
-  AlertTriangle,
   Bell,
   Cloud,
-  CloudCog,
   Download,
-  FileArchive,
   HardDrive,
-  History,
   LogOut,
-  RefreshCw,
   ShieldCheck,
+  Smartphone,
   Trash2,
   X,
 } from 'lucide-react';
-import type { EntitlementState, GoogleConnectionStatus, Note, UserPreferences } from '../types';
-import type { KeepModalTab } from './ConnectGoogleKeepModal';
+import type { EntitlementState, Note, UserPreferences } from '../types';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -30,10 +25,8 @@ interface SettingsModalProps {
   entitlement: EntitlementState;
   notes: Note[];
   storageBytes: number;
-  keepConnection: GoogleConnectionStatus | null;
-  unresolvedConflictsCount: number;
-  onOpenConnectKeep: (tab?: KeepModalTab) => void;
-  onSyncKeepNow: () => void;
+  isAdmin?: boolean;
+  onOpenAdminApk?: () => void;
   onUpdatePreferences: (
     patch: Partial<
       Pick<
@@ -61,10 +54,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   entitlement,
   notes,
   storageBytes,
-  keepConnection,
-  unresolvedConflictsCount,
-  onOpenConnectKeep,
-  onSyncKeepNow,
+  isAdmin,
+  onOpenAdminApk,
   onUpdatePreferences,
   onSignOut,
 }) => {
@@ -246,103 +237,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
-          {/* Google Keep Integration Status Card */}
-          <section className="space-y-3">
-            <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Google Keep Integration &amp; Two-Way Sync
-            </h3>
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-sm">
-                    <CloudCog className="w-4 h-4 text-orange-500" />
-                    <span className="font-semibold">
-                      {keepConnection?.eligibilityStatus === 'eligible'
-                        ? `Connected (${keepConnection.googleEmail})`
-                        : keepConnection?.eligibilityStatus === 'ineligible_personal'
-                          ? `Workspace Required (${keepConnection.googleEmail})`
-                          : 'Not connected'}
-                    </span>
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
-                    <span>
-                      Last sync:{' '}
-                      {keepConnection?.lastSyncAt
-                        ? new Date(keepConnection.lastSyncAt).toLocaleString()
-                        : 'Never'}
-                    </span>
-                    <span>Pending changes: {keepConnection?.pendingChangesCount || 0}</span>
-                    <span>Auto-sync: {keepConnection?.autoSyncEnabled ? 'ON' : 'OFF'}</span>
-                  </div>
-                  {keepConnection?.lastError && (
-                    <div className="text-xs text-amber-600 dark:text-amber-400">
-                      {keepConnection.lastError}
+          {/* Admin Android App Download Management */}
+          {isAdmin && onOpenAdminApk && (
+            <section className="space-y-3">
+              <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Administrator Tools
+              </h3>
+              <div className="rounded-xl border border-orange-200 dark:border-orange-900/50 bg-orange-50/50 dark:bg-orange-950/20 p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0">
+                  <Smartphone className="w-5 h-5 text-orange-500 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold">Android App Download Management</div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      Upload APK packages, configure HTTPS links, and manage homepage download visibility.
                     </div>
-                  )}
+                  </div>
                 </div>
-
-                {unresolvedConflictsCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenConnectKeep('conflicts');
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-orange-500/15 text-orange-700 dark:text-orange-300 text-xs font-semibold flex items-center gap-1.5"
-                  >
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    {unresolvedConflictsCount} Conflict(s)
-                  </button>
-                )}
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     onClose();
-                    onOpenConnectKeep('overview');
+                    onOpenAdminApk();
                   }}
-                  className="px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold flex items-center gap-1.5"
+                  className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold shrink-0"
                 >
-                  <CloudCog className="w-3.5 h-3.5" />
-                  Connect Google Keep
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenConnectKeep('takeout');
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <FileArchive className="w-3.5 h-3.5" />
-                  Import Keep Backup
-                </button>
-                {keepConnection?.eligibilityStatus === 'eligible' && (
-                  <button
-                    type="button"
-                    onClick={onSyncKeepNow}
-                    className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Sync Now
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenConnectKeep('activity');
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <History className="w-3.5 h-3.5" />
-                  Sync Activity
+                  Manage Android APK
                 </button>
               </div>
-            </div>
-          </section>
+            </section>
+          )}
 
           {/* Cloud Synchronization & Backup */}
           <section className="space-y-3">

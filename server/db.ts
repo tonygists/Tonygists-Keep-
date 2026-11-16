@@ -4,10 +4,12 @@ import path from 'path';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+export const APKS_DIR = path.join(DATA_DIR, 'apks');
 const DB_PATH = path.join(DATA_DIR, 'tonygists-keep.db');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+if (!fs.existsSync(APKS_DIR)) fs.mkdirSync(APKS_DIR, { recursive: true });
 
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
@@ -26,11 +28,46 @@ export function runMigrations() {
     // Ignore inspection error
   }
 
+  // Upgrade legacy note_attachments schema (which had storage_key/filename/size_bytes instead of r2_object_key/original_filename/file_size)
+  try {
+    const attCols = db.prepare("PRAGMA table_info('note_attachments')").all() as Array<{ name: string }>;
+    if (attCols.length > 0 && !attCols.some((c) => c.name === 'r2_object_key')) {
+      db.exec(`
+        ALTER TABLE note_attachments RENAME TO _legacy_note_attachments;
+        CREATE TABLE note_attachments (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          note_id TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'image',
+          original_filename TEXT NOT NULL,
+          r2_object_key TEXT NOT NULL,
+          thumbnail_r2_key TEXT NOT NULL DEFAULT '',
+          mime_type TEXT NOT NULL,
+          file_size INTEGER NOT NULL DEFAULT 0,
+          width INTEGER,
+          height INTEGER,
+          sync_status TEXT NOT NULL DEFAULT 'synced',
+          source_platform TEXT NOT NULL DEFAULT 'web',
+          is_in_trash INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO note_attachments (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, sync_status, source_platform, is_in_trash, created_at, updated_at)
+        SELECT id, user_id, note_id, kind, filename, storage_key, '', mime_type, size_bytes, 'synced', 'web', 0, created_at, created_at
+        FROM _legacy_note_attachments;
+        DROP TABLE _legacy_note_attachments;
+      `);
+    }
+  } catch {
+    // Ignore inspection error
+  }
+
   const migrationsDir = path.resolve(process.cwd(), 'migrations');
   const files = fs
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
     .sort();
+
   for (const file of files) {
     const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
     db.exec(sql);

@@ -31,6 +31,53 @@ export interface ShareInfo {
   updatedAt: number;
 }
 
+export type AttachmentSyncStatus = 'uploading' | 'synced' | 'pending' | 'failed';
+
+export interface AttachmentMetadata {
+  id: string;
+  userId: string;
+  noteId: string;
+  kind: 'image' | 'drawing' | 'audio';
+  originalFilename: string;
+  r2ObjectKey: string;
+  mimeType: string;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  syncStatus: AttachmentSyncStatus;
+  sourcePlatform: 'android' | 'web';
+  isInTrash: boolean;
+  url: string;
+  thumbnailUrl: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PendingUploadRecord {
+  id: string;
+  noteId: string;
+  kind: 'image' | 'drawing' | 'audio';
+  filename: string;
+  mimeType: string;
+  base64Data: string;
+  thumbnailBase64?: string;
+  width?: number | null;
+  height?: number | null;
+  status: 'pending' | 'uploading' | 'failed';
+  error?: string;
+  createdAt: number;
+}
+
+export interface CleanupAuditResult {
+  auditId: string;
+  noteId: string;
+  expectedCount: number;
+  deletedCount: number;
+  failedCount: number;
+  verifiedClean: boolean;
+  failures: Array<{ r2ObjectKey: string; error: string }>;
+}
+
 /**
  * Mirrors com.example.model.Note in the Tonygists Keep Android application.
  */
@@ -52,7 +99,9 @@ export interface Note {
   reminderTime: number | null; // epoch ms
   createdAt: number;
   updatedAt: number;
+  sourcePlatform?: 'android' | 'web';
   hasPendingWrites?: boolean;
+  isDraft?: boolean;
 }
 
 export interface UserPreferences {
@@ -77,53 +126,84 @@ export interface EntitlementState {
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'error';
 
-export type EligibilityStatus =
-  | 'disconnected'
-  | 'eligible'
-  | 'ineligible_personal'
-  | 'scope_denied'
-  | 'api_disabled'
-  | 'unauthorized';
+export interface PublicAndroidAppConfig {
+  appName: string;
+  appVersion: string;
+  versionCode: number;
+  fileSizeBytes: number;
+  releaseDate: string;
+  releaseNotes: string;
+  downloadSource: 'url' | 'apk';
+  downloadEndpoint: string;
+  buttonText: string;
+  updatedAt: number;
+}
+
+export interface AdminAndroidAppConfig {
+  appName: string;
+  appVersion: string;
+  versionCode: number;
+  fileSizeBytes: number;
+  releaseDate: string;
+  releaseNotes: string;
+  downloadSource: 'url' | 'apk';
+  downloadUrl: string;
+  apkFilename: string;
+  hasUploadedApk: boolean;
+  buttonText: string;
+  isActive: boolean;
+  uploadedAt: number | null;
+  updatedAt: number;
+}
+
+export interface AndroidAppRelease {
+  id: string;
+  appVersion: string;
+  versionCode: number;
+  fileSizeBytes: number;
+  downloadSource: 'url' | 'apk';
+  apkFilename: string;
+  downloadUrl: string;
+  releaseNotes: string;
+  isActive: boolean;
+  createdAt: number;
+}
+
+export interface AndroidDownloadAnalytics {
+  totalDownloads: number;
+  downloadsToday: number;
+  downloadsThisWeek: number;
+  downloadsThisMonth: number;
+  activeVersion: string | null;
+  fileSizeBytes: number;
+  lastUploadAt: number | null;
+  statusLabel: string;
+}
 
 export type SyncDirection = 'both' | 'keep_to_app' | 'app_to_keep';
 
 export interface GoogleConnectionStatus {
-  id: string;
-  userId: string;
-  googleEmail: string;
-  accountDomain: string;
-  eligibilityStatus: EligibilityStatus;
-  eligibilityReason: string;
-  scopes: string[];
+  connected: boolean;
+  googleEmail?: string;
+  eligibilityStatus: 'eligible' | 'ineligible' | 'ineligible_personal' | 'unknown';
+  eligibilityReason?: string;
   autoSyncEnabled: boolean;
   syncFrequencyMinutes: number;
   syncDirection: SyncDirection;
-  lastSyncAt: number | null;
-  lastError: string;
   pendingChangesCount: number;
-  connectedAt: number;
-  updatedAt: number;
+  lastSyncAt?: number | null;
+  lastSyncedAt?: number | null;
+  lastError?: string | null;
 }
 
-export interface EligibilityResult {
-  eligible: boolean;
-  status: EligibilityStatus;
-  reason: string;
-  googleEmail: string;
-  accountDomain: string;
-  scopes: string[];
-}
-
-export interface InspectionPreviewItem {
+export interface ImportInspectionItem {
   externalName: string;
   title: string;
-  isChecklist: boolean;
   previewText: string;
+  isChecklist: boolean;
   checklistCount: number;
   attachmentCount: number;
   alreadyImported: boolean;
-  localNoteId?: string;
-  updatedAt: number;
 }
 
 export interface ImportInspectionSummary {
@@ -132,57 +212,41 @@ export interface ImportInspectionSummary {
   checklistNotes: number;
   attachmentsCount: number;
   alreadyImportedCount: number;
-  items: InspectionPreviewItem[];
+  items: ImportInspectionItem[];
+}
+
+export interface ConflictRecord {
+  id: string;
+  title: string;
+  externalKeepName: string;
+  status: 'unresolved' | 'resolved';
+  resolutionNote?: string;
+  localUpdatedAt: number;
+  remoteUpdatedAt: number;
+  localSnapshot: { title?: string; content?: string; checklist?: ChecklistItem[] };
+  remoteSnapshot: { title?: string; content?: string; checklist?: ChecklistItem[] };
 }
 
 export interface SyncLogRecord {
   id: string;
-  userId: string;
-  direction: string;
   action: string;
-  status: 'success' | 'partial' | 'error';
+  direction: string;
+  status: 'success' | 'partial' | 'failed';
   notesProcessed: number;
   notesImported: number;
   notesPushed: number;
   conflictsDetected: number;
-  failuresCount: number;
-  details: Record<string, any>;
+  details?: { error?: string };
   startedAt: number;
-  finishedAt: number;
 }
 
 export interface ImportHistoryRecord {
   id: string;
-  userId: string;
-  source: 'google_keep_api' | 'google_takeout';
+  source: string;
   filename: string;
   totalFound: number;
   importedCount: number;
   skippedDuplicates: number;
   failedCount: number;
-  failures: Array<{ externalName: string; title: string; error: string }>;
-  createdAt: number;
-}
-
-export interface ConflictRecord {
-  id: string;
-  userId: string;
-  localNoteId: string;
-  externalKeepName: string;
-  title: string;
-  localSnapshot: Note;
-  remoteSnapshot: {
-    externalName: string;
-    title: string;
-    content: string;
-    checklist: ChecklistItem[];
-    isInTrash: boolean;
-    updatedAt: number;
-  };
-  localUpdatedAt: number;
-  remoteUpdatedAt: number;
-  status: 'unresolved' | 'resolved_local' | 'resolved_keep' | 'resolved_both';
-  resolutionNote: string;
-  resolvedAt: number | null;
   createdAt: number;
 }

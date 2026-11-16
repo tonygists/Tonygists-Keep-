@@ -9,7 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AboutKeepModal } from './components/AboutKeepModal';
-import { ConnectGoogleKeepModal, type KeepModalTab } from './components/ConnectGoogleKeepModal';
+import { AdminApkManagerModal } from './components/AdminApkManagerModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { NoteCard } from './components/NoteCard';
@@ -38,13 +38,10 @@ import {
   subscribeToEntitlement,
   subscribeToNotes,
   updateNoteInFirestore,
-  upsertImportedNotesBatchInFirestore,
 } from './lib/firestoreNotes';
-import { clearInMemoryKeepToken, getInMemoryKeepToken } from './lib/keepAuth';
 import type { SearchNavTarget } from './lib/searchMatch';
 import type {
   EntitlementState,
-  GoogleConnectionStatus,
   NavSection,
   Note,
   NoteType,
@@ -101,11 +98,8 @@ export default function App() {
   const [editLabelsOpen, setEditLabelsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [connectKeepOpen, setConnectKeepOpen] = useState(false);
-  const [connectKeepTab, setConnectKeepTab] = useState<KeepModalTab>('overview');
-  const [keepConnection, setKeepConnection] = useState<GoogleConnectionStatus | null>(null);
-  const [unresolvedConflictsCount, setUnresolvedConflictsCount] = useState(0);
-  const [mappedNotesCount, setMappedNotesCount] = useState(0);
+  const [adminApkOpen, setAdminApkOpen] = useState(false);
+  const [hasActiveApk, setHasActiveApk] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Sync & connectivity state
@@ -168,13 +162,9 @@ export default function App() {
       setFbUser(user);
       setAuthLoading(false);
       if (!user) {
-        clearInMemoryKeepToken();
         setNotes([]);
         setPreferences(null);
         setSharesMap({});
-        setKeepConnection(null);
-        setUnresolvedConflictsCount(0);
-        setMappedNotesCount(0);
         setEditingNoteId(null);
         cleanedTrashOnBootRef.current = false;
       }
@@ -245,11 +235,9 @@ export default function App() {
       .catch(() => {});
 
     api
-      .getKeepStatus()
+      .getPublicApk()
       .then((res) => {
-        setKeepConnection(res.connection);
-        setUnresolvedConflictsCount(res.unresolvedConflictsCount);
-        setMappedNotesCount(res.mappedNotesCount);
+        setHasActiveApk(Boolean(res?.release?.isActive));
       })
       .catch(() => {});
 
@@ -333,42 +321,7 @@ export default function App() {
     }
   };
 
-  // Foreground Google Keep Auto-Sync Polling (read-only Keep -> App sync; mutations require explicit user confirmation)
-  useEffect(() => {
-    if (!fbUser || !keepConnection?.autoSyncEnabled || keepConnection.eligibilityStatus !== 'eligible') {
-      return;
-    }
-    const freqMs = Math.max(5, keepConnection.syncFrequencyMinutes || 15) * 60_000;
-    const timer = window.setInterval(async () => {
-      const token = getInMemoryKeepToken();
-      if (!token) return;
-      try {
-        const res = await api.syncKeepNow({
-          googleAccessToken: token,
-          direction: 'keep_to_app',
-          confirmMutations: false,
-        });
-        if (res.updatedLocalNotes.length > 0) {
-          await upsertImportedNotesBatchInFirestore(fbUser.uid, res.updatedLocalNotes);
-        }
-        const statusRes = await api.getKeepStatus();
-        setKeepConnection(statusRes.connection);
-        setUnresolvedConflictsCount(statusRes.unresolvedConflictsCount);
-        setMappedNotesCount(statusRes.mappedNotesCount);
-      } catch {
-        // Silent background poll retry on next tick
-      }
-    }, freqMs);
-    return () => window.clearInterval(timer);
-  }, [
-    fbUser,
-    keepConnection?.autoSyncEnabled,
-    keepConnection?.eligibilityStatus,
-    keepConnection?.syncFrequencyMinutes,
-  ]);
-
   const handleSignOut = async () => {
-    clearInMemoryKeepToken();
     await signOutGoogleIdentity();
   };
 
@@ -452,24 +405,12 @@ export default function App() {
       try {
         await updateNoteInFirestore(fbUser.uid, noteId, patch);
         setSaveStatus(navigator.onLine ? 'saved' : 'offline');
-        const currentNote = notes.find((n) => n.id === noteId);
-        if (currentNote && keepConnection?.eligibilityStatus === 'eligible') {
-          const updatedNote = { ...currentNote, ...patch, updatedAt: Date.now() };
-          api
-            .queueLocalSyncChange(updatedNote, updatedNote.isInTrash ? 'delete' : 'upsert')
-            .then((r) =>
-              setKeepConnection((prev) =>
-                prev ? { ...prev, pendingChangesCount: r.pendingChangesCount } : prev
-              )
-            )
-            .catch(() => {});
-        }
       } catch (err: any) {
         setSaveStatus('error');
         showToast(err?.message || 'Failed to sync note update');
       }
     },
-    [fbUser, showToast, notes, keepConnection?.eligibilityStatus]
+    [fbUser, showToast]
   );
 
   const handlePatchNote = useCallback(
@@ -830,11 +771,9 @@ export default function App() {
           setSelectedIds(new Set());
         }}
         onOpenEditLabels={() => setEditLabelsOpen(true)}
-        onOpenConnectKeep={() => {
-          setConnectKeepTab('overview');
-          setConnectKeepOpen(true);
-        }}
-        unresolvedConflictsCount={unresolvedConflictsCount}
+        isAdmin={userInfo.email.toLowerCase() === 'tonygists@gmail.com'}
+        onOpenAdminApk={() => setAdminApkOpen(true)}
+        hasActiveApk={hasActiveApk}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -1141,62 +1080,26 @@ export default function App() {
         entitlement={entitlement}
         notes={notes}
         storageBytes={storageBytes}
-        keepConnection={keepConnection}
-        unresolvedConflictsCount={unresolvedConflictsCount}
-        onOpenConnectKeep={(tab = 'overview') => {
-          setConnectKeepTab(tab);
-          setConnectKeepOpen(true);
-        }}
-        onSyncKeepNow={() => {
-          setSettingsOpen(false);
-          setConnectKeepTab('overview');
-          setConnectKeepOpen(true);
-        }}
+        isAdmin={userInfo.email.toLowerCase() === 'tonygists@gmail.com'}
+        onOpenAdminApk={() => setAdminApkOpen(true)}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
       />
 
-      {/* Connect Google Keep, Takeout Import, Two-Way Sync & Conflicts Modal */}
-      <ConnectGoogleKeepModal
-        isOpen={connectKeepOpen}
-        initialTab={connectKeepTab}
-        onClose={() => setConnectKeepOpen(false)}
-        userEmail={userInfo.email}
-        connection={keepConnection}
-        unresolvedConflictsCount={unresolvedConflictsCount}
-        mappedNotesCount={mappedNotesCount}
-        onConnectionUpdated={(conn, conflictsCount) => {
-          setKeepConnection(conn);
-          if (conflictsCount !== undefined) {
-            setUnresolvedConflictsCount(conflictsCount);
-          }
-          api
-            .getKeepStatus()
-            .then((s) => {
-              setKeepConnection(s.connection);
-              setUnresolvedConflictsCount(s.unresolvedConflictsCount);
-              setMappedNotesCount(s.mappedNotesCount);
-            })
-            .catch(() => {});
-        }}
-        onNotesImportedOrUpdated={async (importedNotes) => {
-          await upsertImportedNotesBatchInFirestore(fbUser.uid, importedNotes);
-          const labelsFromImports = importedNotes.flatMap((n) => n.labels || []);
-          if (labelsFromImports.length > 0) {
-            const mergedLabels = Array.from(
-              new Set([...(preferences?.customLabels || DEFAULT_LABELS), ...labelsFromImports])
-            );
-            await handleUpdatePreferences({ customLabels: mergedLabels });
-          }
-          const s = await api.getKeepStatus().catch(() => null);
-          if (s) {
-            setKeepConnection(s.connection);
-            setUnresolvedConflictsCount(s.unresolvedConflictsCount);
-            setMappedNotesCount(s.mappedNotesCount);
-          }
-        }}
-        onToast={showToast}
-      />
+      {/* Admin Android App Download Management Modal */}
+      {userInfo.email.toLowerCase() === 'tonygists@gmail.com' && (
+        <AdminApkManagerModal
+          isOpen={adminApkOpen}
+          onClose={() => setAdminApkOpen(false)}
+          userEmail={userInfo.email}
+          onConfigUpdated={() => {
+            api
+              .getPublicApk()
+              .then((res) => setHasActiveApk(Boolean(res?.release?.isActive)))
+              .catch(() => {});
+          }}
+        />
+      )}
 
       {/* About Modal */}
       <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />

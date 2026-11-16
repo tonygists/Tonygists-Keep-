@@ -2,11 +2,12 @@ import React from 'react';
 import {
   Archive,
   Bell,
-  CloudCog,
+  Download,
   Info,
   Lightbulb,
   Pencil,
   Settings,
+  Smartphone,
   Tag,
   Trash2,
   X,
@@ -21,8 +22,9 @@ interface SideDrawerProps {
   labels: string[];
   onSelectSection: (section: NavSection, labelName?: string) => void;
   onOpenEditLabels: () => void;
-  onOpenConnectKeep: () => void;
-  unresolvedConflictsCount?: number;
+  isAdmin?: boolean;
+  onOpenAdminApk?: () => void;
+  hasActiveApk?: boolean;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
 }
@@ -35,8 +37,9 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   labels,
   onSelectSection,
   onOpenEditLabels,
-  onOpenConnectKeep,
-  unresolvedConflictsCount = 0,
+  isAdmin,
+  onOpenAdminApk,
+  hasActiveApk,
   onOpenAbout,
   onOpenSettings,
 }) => {
@@ -168,22 +171,30 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
         </div>
 
         <div className="my-2 border-t border-slate-100 dark:border-slate-800 pt-2">
-          <button
-            type="button"
-            onClick={() => {
-              onOpenConnectKeep();
-              onClose();
-            }}
-            className={navBtnClass(false)}
-          >
-            <CloudCog className="w-5 h-5 shrink-0 text-orange-500" />
-            <span className="flex-1 text-left">Connect Google Keep</span>
-            {unresolvedConflictsCount > 0 && (
-              <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-orange-500 text-white">
-                {unresolvedConflictsCount}
-              </span>
-            )}
-          </button>
+          {isAdmin && onOpenAdminApk && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenAdminApk();
+                onClose();
+              }}
+              className={navBtnClass(false)}
+            >
+              <Smartphone className="w-5 h-5 shrink-0 text-orange-500" />
+              <span className="leading-snug text-left">Android App Download Management</span>
+            </button>
+          )}
+
+          {hasActiveApk && (
+            <a
+              href="/api/download/apk"
+              onClick={onClose}
+              className={navBtnClass(false)}
+            >
+              <Download className="w-5 h-5 shrink-0 text-orange-500" />
+              <span>Download Android App</span>
+            </a>
+          )}
 
           <button
             type="button"

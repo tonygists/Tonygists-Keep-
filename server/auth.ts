@@ -3,17 +3,17 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import fs from 'fs';
 import path from 'path';
 
-let firebaseProjectId = process.env.FIREBASE_PROJECT_ID || '';
-if (!firebaseProjectId) {
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      firebaseProjectId = cfg.projectId || '';
+let firebaseProjectId = 'gen-lang-client-0985958594';
+try {
+  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(cfgPath)) {
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (cfg.projectId) {
+      firebaseProjectId = cfg.projectId;
     }
-  } catch {
-    // Ignore config read error
   }
+} catch {
+  // Ignore config read error
 }
 
 const FIREBASE_JWKS = createRemoteJWKSet(
@@ -79,6 +79,39 @@ export async function requireFirebaseAuth(
   }
   try {
     req.firebaseUser = await verifyFirebaseIdToken(token);
+    next();
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Invalid or expired Firebase token' });
+  }
+}
+
+export const ADMIN_EMAIL = 'tonygists@gmail.com';
+
+export function isAuthorizedAdmin(user?: FirebaseUserIdentity | null): boolean {
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email.trim().toLowerCase() === ADMIN_EMAIL
+  );
+}
+
+export async function requireAdminAuth(
+  req: FirebaseAuthedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  try {
+    const user = await verifyFirebaseIdToken(token);
+    req.firebaseUser = user;
+    if (!isAuthorizedAdmin(user)) {
+      res.status(403).json({ error: 'Administrator access restricted to tonygists@gmail.com' });
+      return;
+    }
     next();
   } catch (err: any) {
     res.status(401).json({ error: err?.message || 'Invalid or expired Firebase token' });

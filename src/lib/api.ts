@@ -11,11 +11,9 @@ import type {
   UserPreferences,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
-import { getInMemoryKeepToken } from './keepAuth';
 
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = await getFirebaseIdToken();
-  const keepToken = getInMemoryKeepToken();
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>),
   };
@@ -24,9 +22,6 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
   }
   if (token && !headers['Authorization']) {
     headers['Authorization'] = `Bearer ${token}`;
-  }
-  if (keepToken && !headers['x-google-keep-token']) {
-    headers['x-google-keep-token'] = keepToken;
   }
 
   const res = await fetch(path, {
@@ -142,141 +137,122 @@ export const api = {
   },
 
   // ==========================================
-  // GOOGLE KEEP CONNECTION, IMPORT, SYNC & TAKEOUT
+  // ANDROID APP DOWNLOAD & ADMIN MANAGEMENT
   // ==========================================
-  getKeepStatus() {
+  async getPublicApk() {
+    const res = await fetch('/api/public/apk', { cache: 'no-store' });
+    if (!res.ok) return { release: null, active: false };
+    return res.json() as Promise<{
+      release: {
+        appName: string;
+        version: string;
+        versionCode: number;
+        fileSize: number;
+        releaseDate: string;
+        releaseNotes: string;
+        sourceType: 'url' | 'upload';
+        downloadUrl: string;
+        buttonText: string;
+        isActive: boolean;
+        filename: string;
+      } | null;
+      active: boolean;
+    }>;
+  },
+
+  getAdminApk() {
     return apiFetch<{
-      connection: GoogleConnectionStatus | null;
-      unresolvedConflictsCount: number;
-      mappedNotesCount: number;
-    }>('/api/keep/status');
+      release: {
+        appName: string;
+        version: string;
+        versionCode: number;
+        fileSize: number;
+        releaseDate: string;
+        releaseNotes: string;
+        sourceType: 'url' | 'upload';
+        downloadUrl: string;
+        buttonText: string;
+        isActive: boolean;
+        filename: string;
+        hasUploadedFile?: boolean;
+        downloadsCount: number;
+        downloadsToday: number;
+        downloadsWeek: number;
+        downloadsMonth: number;
+        updatedAt: number;
+      } | null;
+    }>('/api/admin/apk', { cache: 'no-store' });
   },
 
-  connectKeep(googleAccessToken: string) {
-    return apiFetch<{
-      connection: GoogleConnectionStatus;
-      eligibility: EligibilityResult;
-    }>('/api/keep/connect', {
-      method: 'POST',
-      headers: { 'x-google-keep-token': googleAccessToken },
-      body: JSON.stringify({ googleAccessToken }),
-    });
-  },
-
-  disconnectKeep() {
-    return apiFetch<{ ok: boolean }>('/api/keep/disconnect', {
-      method: 'POST',
-    });
-  },
-
-  updateKeepSettings(patch: {
-    autoSyncEnabled?: boolean;
-    syncFrequencyMinutes?: number;
-    syncDirection?: SyncDirection;
+  saveAdminApk(payload: {
+    appName: string;
+    version: string;
+    versionCode: number;
+    releaseDate: string;
+    releaseNotes: string;
+    sourceType: 'url' | 'upload';
+    downloadUrl: string;
+    buttonText: string;
+    isActive: boolean;
+    filename?: string;
   }) {
-    return apiFetch<{ connection: GoogleConnectionStatus }>('/api/keep/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
-  },
-
-  inspectKeepNotes(googleAccessToken?: string) {
-    return apiFetch<{ summary: ImportInspectionSummary }>('/api/keep/inspect', {
+    return apiFetch<{ ok: boolean; releaseId: string; release: any }>('/api/admin/apk', {
       method: 'POST',
-      headers: googleAccessToken ? { 'x-google-keep-token': googleAccessToken } : undefined,
-      body: JSON.stringify({ googleAccessToken }),
-    });
-  },
-
-  importKeepNotes(payload: {
-    googleAccessToken?: string;
-    selectedExternalNames?: string[];
-  }) {
-    return apiFetch<{
-      importedNotes: Note[];
-      skippedDuplicates: number;
-      failures: Array<{ externalName: string; title: string; error: string }>;
-      history: ImportHistoryRecord;
-    }>('/api/keep/import', {
-      method: 'POST',
-      headers: payload.googleAccessToken
-        ? { 'x-google-keep-token': payload.googleAccessToken }
-        : undefined,
       body: JSON.stringify(payload),
     });
   },
 
-  syncKeepNow(payload: {
-    googleAccessToken?: string;
-    direction?: SyncDirection;
-    confirmMutations?: boolean;
-  }) {
-    return apiFetch<{
-      log: SyncLogRecord;
-      updatedLocalNotes: Note[];
-      conflictsCreated: ConflictRecord[];
-      connection: GoogleConnectionStatus | null;
-    }>('/api/keep/sync', {
-      method: 'POST',
-      headers: payload.googleAccessToken
-        ? { 'x-google-keep-token': payload.googleAccessToken }
-        : undefined,
-      body: JSON.stringify(payload),
-    });
-  },
-
-  queueLocalSyncChange(note: Note, operation: 'upsert' | 'delete' | 'replace' = 'upsert') {
-    return apiFetch<{ ok: boolean; pendingChangesCount: number }>('/api/keep/queue-local-change', {
-      method: 'POST',
-      body: JSON.stringify({ note, operation }),
-    });
-  },
-
-  getKeepLogs() {
-    return apiFetch<{
-      syncLogs: SyncLogRecord[];
-      importHistory: ImportHistoryRecord[];
-    }>('/api/keep/logs');
-  },
-
-  getKeepConflicts() {
-    return apiFetch<{ conflicts: ConflictRecord[] }>('/api/keep/conflicts');
-  },
-
-  resolveKeepConflict(conflictId: string, choice: 'local' | 'keep' | 'both') {
-    return apiFetch<{ conflict: ConflictRecord; affectedNotes: Note[] }>(
-      `/api/keep/conflicts/${encodeURIComponent(conflictId)}/resolve`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ choice }),
-      }
-    );
-  },
-
-  previewTakeoutBackup(filename: string, base64Data: string) {
-    return apiFetch<{
-      summary: ImportInspectionSummary;
-      parseErrors: Array<{ file: string; error: string }>;
-    }>('/api/takeout/preview', {
-      method: 'POST',
-      body: JSON.stringify({ filename, base64Data }),
-    });
-  },
-
-  importTakeoutBackup(
-    filename: string,
-    base64Data: string,
-    selectedExternalNames?: string[]
+  async uploadAdminApk(
+    file: File,
+    metadata: {
+      appName: string;
+      version: string;
+      versionCode: number;
+      releaseDate: string;
+      releaseNotes: string;
+      buttonText: string;
+      isActive: boolean;
+    },
+    onProgress?: (loaded: number, total: number, percent: number) => void
   ) {
-    return apiFetch<{
-      importedNotes: Note[];
-      skippedDuplicates: number;
-      failures: Array<{ externalName: string; title: string; error: string }>;
-      history: ImportHistoryRecord;
-      parseErrors: Array<{ file: string; error: string }>;
-    }>('/api/takeout/import', {
-      method: 'POST',
-      body: JSON.stringify({ filename, base64Data, selectedExternalNames }),
+    const token = await getFirebaseIdToken();
+    if (!token) throw new Error('Authentication required. Please sign in again.');
+
+    return new Promise<{ ok: boolean; releaseId: string; release: any }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/admin/apk/upload', true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
+      xhr.setRequestHeader('X-APK-Filename', encodeURIComponent(file.name));
+      xhr.setRequestHeader('X-App-Name', encodeURIComponent(metadata.appName));
+      xhr.setRequestHeader('X-App-Version', encodeURIComponent(metadata.version));
+      xhr.setRequestHeader('X-Version-Code', encodeURIComponent(String(metadata.versionCode)));
+      xhr.setRequestHeader('X-Release-Date', encodeURIComponent(metadata.releaseDate));
+      xhr.setRequestHeader('X-Release-Notes', encodeURIComponent(metadata.releaseNotes));
+      xhr.setRequestHeader('X-Button-Text', encodeURIComponent(metadata.buttonText));
+      xhr.setRequestHeader('X-Is-Active', metadata.isActive ? 'true' : 'false');
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(ev.loaded, ev.total, Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+
+      xhr.onload = () => {
+        try {
+          const json = JSON.parse(xhr.responseText || '{}');
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(json);
+          } else {
+            reject(new Error(json.error || `Upload failed (${xhr.status})`));
+          }
+        } catch {
+          reject(new Error(`Upload failed (${xhr.status})`));
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('Network error while uploading APK'));
+      xhr.send(file);
     });
   },
 };
