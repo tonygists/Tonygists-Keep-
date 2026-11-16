@@ -14,12 +14,11 @@ import {
   ChevronUp,
   Download,
   Edit3,
-  FileAudio,
   Highlighter,
   Image as ImageIcon,
   Languages,
   List,
-  Loader2,
+  Lock,
   Mic,
   Palette,
   Paperclip,
@@ -27,7 +26,6 @@ import {
   Pin,
   Plus,
   RotateCcw,
-  RotateCw,
   Search,
   Share2,
   Smartphone,
@@ -40,17 +38,9 @@ import {
   api,
   blobToBase64,
   compressImageFile,
-  createImageThumbnail,
   isCloudHttpUri,
 } from '../lib/api';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
-import { resolveWebMediaUrl } from '../lib/mediaCache';
-import {
-  enqueuePendingUpload,
-  getPendingUploadsForNote,
-  removePendingUpload,
-  updatePendingUploadStatus,
-} from '../lib/offlineAttachments';
 import {
   findNoteOccurrences,
   splitTextWithHighlights,
@@ -60,14 +50,12 @@ import type {
   ChecklistItem,
   EntitlementState,
   Note,
-  PendingUploadRecord,
   SaveStatus,
   ShareInfo,
 } from '../types';
 import { AudioRecorderModal } from './AudioRecorderModal';
 import { DrawingCanvasModal } from './DrawingCanvasModal';
 import { HighlightedText } from './HighlightedText';
-import { ResilientMediaAudio, ResilientMediaImage } from './MediaElements';
 import { ShareNoteModal } from './ShareNoteModal';
 
 interface NoteEditorModalProps {
@@ -139,13 +127,19 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [translateOpen, setTranslateOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [drawingOpen, setDrawingOpen] = useState(initialAction === 'drawing');
-  const [audioOpen, setAudioOpen] = useState(initialAction === 'audio');
+  const [audioOpen, setAudioOpen] = useState(
+    initialAction === 'audio' && entitlement.hasPremiumAccess
+  );
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(
+    initialAction === 'audio' && !entitlement.hasPremiumAccess
+      ? 'Cloud audio recordings require Tonygists Keep Premium or Verified Admin access. Drawings, text notes, and checklists are available on all plans.'
+      : initialAction === 'image' && !entitlement.hasPremiumAccess
+        ? 'Cloud image attachments require Tonygists Keep Premium or Verified Admin access. Drawings, text notes, and checklists are available on all plans.'
+        : null
+  );
   const [uploading, setUploading] = useState(false);
-  const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
-  const [pendingUploads, setPendingUploads] = useState<PendingUploadRecord[]>([]);
 
   // Reminder draft fields
   const defaultRemDate = useMemo(() => {
@@ -162,10 +156,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
-  const audioFileInputRef = useRef<HTMLInputElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const newItemInputRef = useRef<HTMLInputElement>(null);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
 
   // Compute live search occurrences aligned 1:1 with rendered fields
@@ -239,14 +231,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setIsEditingTitle(true);
       setIsEditingBody(true);
     }
-
-    let cancelled = false;
-    getPendingUploadsForNote(note.id).then((list) => {
-      if (!cancelled) setPendingUploads(list);
-    });
-    return () => {
-      cancelled = true;
-    };
   }, [note.id, searchTarget, isSearchActive, initialAction]);
 
   // Sync incoming remote updates from Android/another tab when not actively editing that field
@@ -262,40 +246,22 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   }, [note.id, note.updatedAt, note.title, note.content, note.checklist]);
 
   useEffect(() => {
-    if (initialAction === 'image') {
+    if (initialAction === 'image' && entitlement.hasPremiumAccess) {
       const t = window.setTimeout(() => fileInputRef.current?.click(), 120);
       return () => window.clearTimeout(t);
     }
-    if (initialAction === 'list') {
-      const t = window.setTimeout(() => newItemInputRef.current?.focus(), 140);
-      return () => window.clearTimeout(t);
-    }
-  }, [initialAction]);
-
-  const handleRequestClose = useCallback(async () => {
-    const pendingText = newItemText.trim();
-    if (pendingText) {
-      const next: ChecklistItem[] = [
-        ...checklist,
-        { id: crypto.randomUUID(), text: pendingText, isChecked: false },
-      ];
-      setChecklist(next);
-      setNewItemText('');
-      await onPatchNote(note.id, { checklist: next }, true);
-    }
-    onClose();
-  }, [newItemText, checklist, note.id, onPatchNote, onClose]);
+  }, [initialAction, entitlement.hasPremiumAccess]);
 
   // Escape key closes modal cleanly
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !drawingOpen && !audioOpen && !shareOpen && !lightboxUrl) {
-        handleRequestClose();
+        onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRequestClose, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
+  }, [onClose, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
 
   const scrollToOccurrence = useCallback((idx: number) => {
     const container = scrollBodyRef.current;
@@ -481,11 +447,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     } else {
       setIsListMode(false);
       setIsEditingBody(true);
-      const allItems = newItemText.trim()
-        ? [...checklist, { id: crypto.randomUUID(), text: newItemText.trim(), isChecked: false }]
-        : checklist;
-      setNewItemText('');
-      const plain = allItems.map((i) => i.text).filter(Boolean).join('\n');
+      const plain = checklist.map((i) => i.text).filter(Boolean).join('\n');
       const nextContent = content ? `${content}\n${plain}`.trim() : plain;
       setContent(nextContent);
       setChecklist([]);
@@ -493,120 +455,32 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     }
   };
 
-  const uploadSinglePendingRecord = async (record: PendingUploadRecord): Promise<string | null> => {
-    await updatePendingUploadStatus(record.id, 'uploading');
-    setPendingUploads((prev) =>
-      prev.map((p) => (p.id === record.id ? { ...p, status: 'uploading', error: undefined } : p))
-    );
-    try {
-      const res = await api.uploadMedia({
-        attachmentId: record.id,
-        noteId: record.noteId,
-        kind: record.kind,
-        filename: record.filename,
-        mimeType: record.mimeType,
-        base64Data: record.base64Data,
-        thumbnailBase64: record.thumbnailBase64,
-        width: record.width ?? null,
-        height: record.height ?? null,
-        sourcePlatform: 'web',
-      });
-      await removePendingUpload(record.id);
-      setPendingUploads((prev) => prev.filter((p) => p.id !== record.id));
-      return res.url;
-    } catch (err: any) {
-      const offline = !navigator.onLine;
-      const nextStatus: PendingUploadRecord['status'] = offline ? 'pending' : 'failed';
-      const errMsg = offline ? 'Offline — queued for upload' : err?.message || 'Upload failed';
-      await updatePendingUploadStatus(record.id, nextStatus, errMsg);
-      setPendingUploads((prev) =>
-        prev.map((p) => (p.id === record.id ? { ...p, status: nextStatus, error: errMsg } : p))
-      );
-      return null;
-    }
-  };
-
-  const handleRetryPendingUpload = async (record: PendingUploadRecord) => {
-    setUploadError(null);
-    setUploading(true);
-    setUploadStatusText('Uploading image...');
-    try {
-      const uploadedUrl = await uploadSinglePendingRecord(record);
-      if (uploadedUrl) {
-        const field =
-          record.kind === 'drawing'
-            ? 'drawingUris'
-            : record.kind === 'audio'
-              ? 'audioUris'
-              : 'imageUris';
-        const existing = note[field];
-        if (!existing.includes(uploadedUrl)) {
-          await onPatchNote(note.id, { [field]: [...existing, uploadedUrl] }, true);
-        }
-        setUploadStatusText('Image synced.');
-        window.setTimeout(() => setUploadStatusText(null), 3000);
-      }
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleDiscardPendingUpload = async (recordId: string) => {
-    await removePendingUpload(recordId);
-    setPendingUploads((prev) => prev.filter((p) => p.id !== recordId));
-  };
-
   const handleImageFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    if (!entitlement.hasPremiumAccess) {
+      setUploadError(
+        'Cloud image attachments require Tonygists Keep Premium or Verified Admin access.'
+      );
+      return;
+    }
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading image...');
     try {
       const nextUris = [...note.imageUris];
-      let anySynced = false;
       for (const file of Array.from(files)) {
-        if (file.size === 0) continue;
         const compressed = await compressImageFile(file);
-        const attachmentId = crypto.randomUUID();
-        const record: PendingUploadRecord = {
-          id: attachmentId,
+        const res = await api.uploadMedia({
           noteId: note.id,
           kind: 'image',
           filename: file.name || 'photo.jpg',
           mimeType: compressed.mimeType,
           base64Data: compressed.base64,
-          thumbnailBase64: compressed.thumbnailBase64,
-          width: compressed.width,
-          height: compressed.height,
-          status: navigator.onLine ? 'uploading' : 'pending',
-          createdAt: Date.now(),
-        };
-        await enqueuePendingUpload(record);
-        setPendingUploads((prev) => [...prev, record]);
-
-        if (!navigator.onLine) {
-          setUploadStatusText('Pending upload.');
-          continue;
-        }
-
-        const uploadedUrl = await uploadSinglePendingRecord(record);
-        if (uploadedUrl) {
-          nextUris.push(uploadedUrl);
-          anySynced = true;
-        } else {
-          setUploadError('Upload failed – Tap to retry on the pending image below.');
-        }
+        });
+        nextUris.push(res.url);
       }
-      if (nextUris.length !== note.imageUris.length) {
-        await onPatchNote(note.id, { imageUris: nextUris }, true);
-      }
-      if (anySynced) {
-        setUploadStatusText('Image synced.');
-        window.setTimeout(() => setUploadStatusText(null), 3000);
-      }
+      await onPatchNote(note.id, { imageUris: nextUris }, true);
     } catch (err: any) {
       setUploadError(err?.message || 'Failed to upload image');
-      setUploadStatusText(null);
     } finally {
       setUploading(false);
       setAttachOpen(false);
@@ -616,120 +490,54 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const handleSaveDrawing = async (dataUrl: string) => {
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading image...');
     try {
-      const thumbInfo = await createImageThumbnail(dataUrl);
-      const attachmentId = crypto.randomUUID();
       const res = await api.uploadMedia({
-        attachmentId,
         noteId: note.id,
         kind: 'drawing',
         filename: `drawing-${Date.now()}.png`,
         mimeType: 'image/png',
         base64Data: dataUrl,
-        thumbnailBase64: thumbInfo.thumbnailBase64,
-        width: thumbInfo.width,
-        height: thumbInfo.height,
-        sourcePlatform: 'web',
       });
       await onPatchNote(
         note.id,
         { drawingUris: [...note.drawingUris, res.url] },
         true
       );
-      setUploadStatusText('Image synced.');
-      window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
-      const msg = err?.message || 'Failed to save drawing';
-      setUploadError(msg);
-      setUploadStatusText(null);
-      throw new Error(msg);
+      setUploadError(err?.message || 'Failed to save drawing');
     } finally {
       setUploading(false);
     }
   };
 
-  const handleSaveAudio = async (
-    blob: Blob,
-    _durationSec: number,
-    mimeType: string,
-    customFilename?: string
-  ) => {
+  const handleSaveAudio = async (blob: Blob, _durationSec: number, mimeType: string) => {
+    if (!entitlement.hasPremiumAccess) {
+      setUploadError(
+        'Cloud audio recordings require Tonygists Keep Premium or Verified Admin access.'
+      );
+      return;
+    }
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading attachment...');
     try {
       const base64Data = await blobToBase64(blob);
-      const ext = mimeType.includes('mp4')
-        ? 'm4a'
-        : mimeType.includes('ogg')
-          ? 'ogg'
-          : mimeType.includes('mpeg') || mimeType.includes('mp3')
-            ? 'mp3'
-            : mimeType.includes('wav')
-              ? 'wav'
-              : 'webm';
+      const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
       const res = await api.uploadMedia({
-        attachmentId: crypto.randomUUID(),
         noteId: note.id,
         kind: 'audio',
-        filename: customFilename || `voice-memo-${Date.now()}.${ext}`,
-        mimeType: mimeType || 'audio/webm',
+        filename: `voice-memo-${Date.now()}.${ext}`,
+        mimeType,
         base64Data,
-        sourcePlatform: 'web',
       });
       await onPatchNote(
         note.id,
         { audioUris: [...note.audioUris, res.url] },
         true
       );
-      setUploadStatusText('Attachment synced.');
-      window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
-      const msg = err?.message || 'Failed to save audio recording';
-      setUploadError(msg);
-      setUploadStatusText(null);
-      throw new Error(msg);
+      setUploadError(err?.message || 'Failed to save audio recording');
     } finally {
       setUploading(false);
-    }
-  };
-
-  const handleAudioFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setUploadError(null);
-    setUploading(true);
-    setUploadStatusText('Uploading attachment...');
-    try {
-      const nextUris = [...note.audioUris];
-      for (const file of Array.from(files)) {
-        if (file.size === 0) continue;
-        if (file.size > 20 * 1024 * 1024) {
-          throw new Error(`${file.name} exceeds the 20 MB audio upload limit.`);
-        }
-        const base64Data = await blobToBase64(file);
-        const res = await api.uploadMedia({
-          attachmentId: crypto.randomUUID(),
-          noteId: note.id,
-          kind: 'audio',
-          filename: file.name || `audio-${Date.now()}.mp3`,
-          mimeType: file.type || 'audio/mpeg',
-          base64Data,
-          sourcePlatform: 'web',
-        });
-        nextUris.push(res.url);
-      }
-      if (nextUris.length !== note.audioUris.length) {
-        await onPatchNote(note.id, { audioUris: nextUris }, true);
-        setUploadStatusText('Attachment synced.');
-        window.setTimeout(() => setUploadStatusText(null), 3000);
-      }
-    } catch (err: any) {
-      setUploadError(err?.message || 'Failed to upload audio file');
-      setUploadStatusText(null);
-    } finally {
-      setUploading(false);
-      setAttachOpen(false);
     }
   };
 
@@ -740,8 +548,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     try {
       const next = note[field].filter((u) => u !== uri);
       await onPatchNote(note.id, { [field]: next }, true);
-      if (uri.includes('/api/media/') || uri.includes('/api/attachments/')) {
-        await api.deleteMedia(uri, note.id).catch(() => {});
+      if (uri.includes('/api/media/')) {
+        await api.deleteMedia(uri).catch(() => {});
       }
     } catch (err: any) {
       setUploadError(err?.message || 'Failed to remove attachment');
@@ -814,20 +622,20 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center sm:p-4 bg-black/55 backdrop-blur-xs"
-      onClick={handleRequestClose}
+      onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-full h-[100dvh] sm:h-auto sm:max-h-[90vh] sm:max-w-2xl sm:rounded-3xl border flex flex-col overflow-hidden shadow-2xl transition-colors ${colorClasses}`}
+        className={`w-full h-full sm:h-auto sm:max-h-[90vh] sm:max-w-2xl sm:rounded-3xl border flex flex-col overflow-hidden shadow-2xl transition-colors ${colorClasses}`}
       >
         {/* TOP TOOLBAR */}
         <div className="flex items-center justify-between px-2 sm:px-4 py-2.5 border-b border-black/5 dark:border-white/10 shrink-0">
           <div className="flex items-center gap-1 sm:gap-2 min-w-0">
             <button
               type="button"
-              onClick={handleRequestClose}
+              onClick={onClose}
               aria-label="Back to notes"
-              className="w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
@@ -835,32 +643,30 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
               {translating
                 ? 'Translating...'
-                : uploadStatusText
-                  ? uploadStatusText
-                  : uploading
-                    ? 'Uploading image...'
-                    : saveStatus === 'saving' || note.hasPendingWrites
-                      ? 'Syncing...'
-                      : saveStatus === 'offline'
-                        ? 'Offline (cached)'
-                        : saveStatus === 'error'
-                          ? 'Save error'
-                          : 'Synced'}
+                : uploading
+                  ? 'Uploading attachment...'
+                  : saveStatus === 'saving' || note.hasPendingWrites
+                    ? 'Syncing...'
+                    : saveStatus === 'offline'
+                      ? 'Offline (cached)'
+                      : saveStatus === 'error'
+                        ? 'Save error'
+                        : 'Synced'}
             </span>
           </div>
 
-          <div className="flex items-center gap-0.5 sm:gap-1 relative shrink-0">
+          <div className="flex items-center gap-0.5 sm:gap-1 relative">
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setTranslateOpen((v) => !v)}
                 title="Translate note"
-                className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
               >
                 <Languages className="w-5 h-5" />
               </button>
               {translateOpen && (
-                <div className="absolute right-0 mt-2 w-48 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-50 max-h-64 overflow-y-auto">
+                <div className="absolute right-0 mt-2 w-48 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-50 max-h-64 overflow-y-auto">
                   <div className="px-3 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
                     Translate note to
                   </div>
@@ -882,7 +688,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               type="button"
               onClick={() => onPatchNote(note.id, { isPinned: !note.isPinned }, true)}
               title={note.isPinned ? 'Unpin' : 'Pin'}
-              className={`w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
+              className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
                 note.isPinned ? 'text-orange-600 dark:text-orange-400' : ''
               }`}
             >
@@ -894,14 +700,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 type="button"
                 onClick={() => setReminderOpen((v) => !v)}
                 title="Set reminder"
-                className={`w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
+                className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${
                   note.reminderTime ? 'text-purple-700 dark:text-purple-300' : ''
                 }`}
               >
                 <Bell className="w-5 h-5" />
               </button>
               {reminderOpen && (
-                <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-4 z-50 space-y-3">
+                <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-4 z-50 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-display font-semibold text-sm">Set reminder</span>
                     {note.reminderTime && (
@@ -1061,7 +867,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           )}
 
           {/* Attached Images & Drawings */}
-          {(visualMedia.length > 0 || pendingUploads.filter((p) => p.kind !== 'audio').length > 0) && (
+          {visualMedia.length > 0 && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {visualMedia.map(({ field, uri }, idx) => {
                 const isCloud = isCloudHttpUri(uri);
@@ -1071,9 +877,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     className="group relative rounded-xl overflow-hidden bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10"
                   >
                     {isCloud ? (
-                      <ResilientMediaImage
-                        uri={uri}
+                      <img
+                        src={uri}
                         alt={field === 'drawingUris' ? 'Drawing attachment' : 'Image attachment'}
+                        referrerPolicy="no-referrer"
                         onLoad={() => {
                           if (isSearchActive && noteOccurrences.length > 0) {
                             scrollToOccurrence(activeOccurrenceIdx);
@@ -1087,12 +894,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         <Smartphone className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
                         <div className="min-w-0">
                           <div className="font-semibold">
-                            {field === 'drawingUris'
-                              ? 'Pending Android drawing sync'
-                              : 'Pending Android image sync'}
+                            {field === 'drawingUris' ? 'Android drawing' : 'Android image'}
                           </div>
-                          <div className="text-[11px] opacity-80">
-                            Sync pending from the Android device to cloud storage
+                          <div className="text-[11px] opacity-80 truncate">
+                            Stored locally on your Android phone
                           </div>
                         </div>
                       </div>
@@ -1100,7 +905,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     <div className="absolute top-2 right-2 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                       {isCloud && (
                         <a
-                          href={resolveWebMediaUrl(uri)}
+                          href={uri}
                           download
                           title="Download image"
                           className="p-1.5 rounded-full bg-black/65 text-white hover:bg-black/85"
@@ -1120,52 +925,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </div>
                 );
               })}
-
-              {pendingUploads
-                .filter((p) => p.kind !== 'audio')
-                .map((rec) => (
-                  <div
-                    key={rec.id}
-                    className="group relative rounded-xl overflow-hidden bg-black/5 dark:bg-white/5 border border-amber-300 dark:border-amber-700/60"
-                  >
-                    <img
-                      src={rec.base64Data}
-                      alt={rec.filename}
-                      className="w-full max-h-64 object-cover opacity-75"
-                    />
-                    <div className="absolute inset-x-0 bottom-0 bg-black/75 text-white px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                      <span className="flex items-center gap-1.5 truncate">
-                        {rec.status === 'uploading' && (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            <span>Uploading image...</span>
-                          </>
-                        )}
-                        {rec.status === 'pending' && <span>Pending upload.</span>}
-                        {rec.status === 'failed' && (
-                          <button
-                            type="button"
-                            onClick={() => handleRetryPendingUpload(rec)}
-                            className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-semibold underline"
-                          >
-                            <RotateCw className="w-3.5 h-3.5 shrink-0" />
-                            Upload failed – Tap to retry.
-                          </button>
-                        )}
-                      </span>
-                      {rec.status !== 'uploading' && (
-                        <button
-                          type="button"
-                          onClick={() => handleDiscardPendingUpload(rec.id)}
-                          title="Cancel queued upload"
-                          className="p-1 rounded-full hover:bg-white/20 shrink-0"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
             </div>
           )}
 
@@ -1182,21 +941,21 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       <Mic className="w-4 h-4 text-orange-500 shrink-0" />
                       <span className="text-xs font-medium truncate">
-                        {isCloud ? `Audio note ${idx + 1}` : 'Pending Android recording sync'}
+                        {isCloud ? `Voice recording ${idx + 1}` : 'Android device recording'}
                       </span>
                     </div>
                     {isCloud ? (
-                      <ResilientMediaAudio uri={uri} className="flex-1 w-full sm:w-auto h-9 min-w-0" />
+                      <audio controls src={uri} className="flex-1 h-9 min-w-0" />
                     ) : (
                       <span className="flex-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                         <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                        Pending cloud upload from Android device
+                        Stored locally on Android phone
                       </span>
                     )}
-                    <div className="flex items-center gap-1 shrink-0 self-end sm:self-auto">
+                    <div className="flex items-center gap-1 shrink-0">
                       {isCloud && (
                         <a
-                          href={resolveWebMediaUrl(uri)}
+                          href={uri}
                           download
                           title="Download audio"
                           className="p-2 rounded-full hover:bg-black/10 dark:hover:bg-white/10"
@@ -1407,15 +1166,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
               {/* Add new checklist item */}
               <div className="flex items-center gap-2 pt-1">
-                <Plus className="w-4 h-4 text-slate-400 ml-1 shrink-0" />
+                <Plus className="w-4 h-4 text-slate-400 ml-1" />
                 <input
-                  ref={newItemInputRef}
                   type="text"
                   value={newItemText}
                   onChange={(e) => setNewItemText(e.target.value)}
-                  onBlur={() => {
-                    if (newItemText.trim()) handleAddChecklistItem();
-                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
@@ -1423,16 +1178,13 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     }
                   }}
                   placeholder="List item"
-                  className="flex-1 bg-transparent text-sm sm:text-base placeholder:text-slate-400 focus:outline-none min-w-0"
+                  className="flex-1 bg-transparent text-sm sm:text-base placeholder:text-slate-400 focus:outline-none"
                 />
                 {newItemText.trim() && (
                   <button
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      handleAddChecklistItem();
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-orange-500 text-white text-xs font-semibold shrink-0"
+                    onClick={handleAddChecklistItem}
+                    className="px-2.5 py-1 rounded-lg bg-orange-500 text-white text-xs font-semibold"
                   >
                     Add
                   </button>
@@ -1522,7 +1274,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         </div>
 
         {/* BOTTOM TOOLBAR */}
-        <div className="px-2 sm:px-4 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] sm:pb-2 border-t border-black/5 dark:border-white/10 flex items-center justify-between shrink-0 relative">
+        <div className="px-2 sm:px-4 py-2 border-t border-black/5 dark:border-white/10 flex items-center justify-between shrink-0 relative">
           <div className="flex items-center gap-0.5 sm:gap-1">
             {/* Add Attachment */}
             <div className="relative">
@@ -1540,26 +1292,46 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               </button>
 
               {attachOpen && (
-                <div className="absolute left-0 bottom-full mb-2 w-56 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl py-1.5 z-50">
+                <div className="absolute left-0 bottom-full mb-2 w-56 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl py-1.5 z-50">
                   <button
                     type="button"
                     onClick={() => {
+                      if (!entitlement.hasPremiumAccess) {
+                        setAttachOpen(false);
+                        setUploadError(
+                          'Cloud image attachments require Tonygists Keep Premium or Verified Admin access.'
+                        );
+                        return;
+                      }
                       fileInputRef.current?.click();
                     }}
-                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    <ImageIcon className="w-4 h-4 text-orange-500 shrink-0" />
-                    <span>Add image</span>
+                    <span className="flex items-center gap-2.5">
+                      <ImageIcon className="w-4 h-4 text-orange-500" />
+                      Add image
+                    </span>
+                    {!entitlement.hasPremiumAccess && <Lock className="w-3.5 h-3.5 text-slate-400" />}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
+                      if (!entitlement.hasPremiumAccess) {
+                        setAttachOpen(false);
+                        setUploadError(
+                          'Cloud camera attachments require Tonygists Keep Premium or Verified Admin access.'
+                        );
+                        return;
+                      }
                       cameraInputRef.current?.click();
                     }}
-                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    <Camera className="w-4 h-4 text-purple-600 shrink-0" />
-                    <span>Take photo</span>
+                    <span className="flex items-center gap-2.5">
+                      <Camera className="w-4 h-4 text-purple-600" />
+                      Take photo
+                    </span>
+                    {!entitlement.hasPremiumAccess && <Lock className="w-3.5 h-3.5 text-slate-400" />}
                   </button>
                   <button
                     type="button"
@@ -1569,29 +1341,28 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    <PenTool className="w-4 h-4 text-orange-500 shrink-0" />
-                    <span>Drawing</span>
+                    <PenTool className="w-4 h-4 text-orange-500" />
+                    Drawing
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setAttachOpen(false);
+                      if (!entitlement.hasPremiumAccess) {
+                        setUploadError(
+                          'Cloud audio recordings require Tonygists Keep Premium or Verified Admin access.'
+                        );
+                        return;
+                      }
                       setAudioOpen(true);
                     }}
-                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    <Mic className="w-4 h-4 text-purple-600 shrink-0" />
-                    <span>Record audio</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      audioFileInputRef.current?.click();
-                    }}
-                    className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <FileAudio className="w-4 h-4 text-orange-500 shrink-0" />
-                    <span>Attach audio file</span>
+                    <span className="flex items-center gap-2.5">
+                      <Mic className="w-4 h-4 text-purple-600" />
+                      Recording
+                    </span>
+                    {!entitlement.hasPremiumAccess && <Lock className="w-3.5 h-3.5 text-slate-400" />}
                   </button>
                 </div>
               )}
@@ -1624,7 +1395,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 <Tag className="w-5 h-5" />
               </button>
               {labelOpen && (
-                <div className="absolute left-0 bottom-full mb-2 w-56 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-2 z-50 max-h-60 overflow-y-auto">
+                <div className="absolute left-0 bottom-full mb-2 w-56 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-2 z-50 max-h-60 overflow-y-auto">
                   <div className="px-2 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
                     Label note
                   </div>
@@ -1661,7 +1432,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 <Palette className="w-5 h-5" />
               </button>
               {colorOpen && (
-                <div className="absolute left-0 bottom-full mb-2 p-3 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl grid grid-cols-6 gap-2 z-50 w-64 max-w-[calc(100vw-24px)]">
+                <div className="absolute left-0 bottom-full mb-2 p-3 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl grid grid-cols-6 gap-2 z-50 w-64">
                   {KEEP_COLORS.map((c) => (
                     <button
                       key={c.hex}
@@ -1711,41 +1482,29 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 </button>
               </>
             ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={handleRequestClose}
-                  className="px-3 py-1.5 rounded-xl text-xs font-semibold hover:bg-black/5 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
-                >
-                  Done
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onPatchNote(note.id, { isInTrash: true, isPinned: false }, true);
-                    onClose();
-                  }}
-                  title="Delete note"
-                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-red-100 dark:hover:bg-red-950/50 text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400"
-                >
-                  <Trash2 className="w-5 h-5" />
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={async () => {
+                  await onPatchNote(note.id, { isInTrash: true, isPinned: false }, true);
+                  onClose();
+                }}
+                title="Delete note"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-red-100 dark:hover:bg-red-950/50 text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400"
+              >
+                <Trash2 className="w-5 h-5" />
+              </button>
             )}
           </div>
         </div>
 
-        {/* Hidden file, camera, and audio inputs */}
+        {/* Hidden file & camera inputs */}
         <input
           ref={fileInputRef}
           type="file"
           accept="image/*"
           multiple
           className="hidden"
-          onChange={(e) => {
-            handleImageFiles(e.target.files);
-            e.target.value = '';
-          }}
+          onChange={(e) => handleImageFiles(e.target.files)}
         />
         <input
           ref={cameraInputRef}
@@ -1753,21 +1512,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           accept="image/*"
           capture="environment"
           className="hidden"
-          onChange={(e) => {
-            handleImageFiles(e.target.files);
-            e.target.value = '';
-          }}
-        />
-        <input
-          ref={audioFileInputRef}
-          type="file"
-          accept="audio/*"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            handleAudioFiles(e.target.files);
-            e.target.value = '';
-          }}
+          onChange={(e) => handleImageFiles(e.target.files)}
         />
       </div>
 
@@ -1784,13 +1529,12 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           >
             <X className="w-6 h-6" />
           </button>
-          <div onClick={(e) => e.stopPropagation()} className="max-w-full max-h-full flex items-center justify-center">
-            <ResilientMediaImage
-              uri={lightboxUrl}
-              alt="Full preview"
-              className="max-w-full max-h-[88dvh] rounded-xl object-contain"
-            />
-          </div>
+          <img
+            src={lightboxUrl}
+            alt="Full preview"
+            referrerPolicy="no-referrer"
+            className="max-w-full max-h-full rounded-xl object-contain"
+          />
         </div>
       )}
 

@@ -13,147 +13,55 @@ import {
   updateDoc,
   writeBatch,
   type DocumentData,
-  type Firestore,
 } from 'firebase/firestore';
 import type { ChecklistItem, EntitlementState, Note } from '../types';
 import { normalizeHexColor } from './colors';
-import { androidDb, db, defaultDb, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, OperationType } from './firebase';
 
 function toEpochMs(value: unknown, fallback = Date.now()): number {
-  if (value == null) return fallback;
   if (value instanceof Timestamp) return value.toMillis();
-  if (typeof (value as any)?.toMillis === 'function') {
+  if (value && typeof (value as any).toMillis === 'function') {
     return (value as any).toMillis();
   }
-  if (typeof (value as any)?.seconds === 'number') {
-    return Math.round((value as any).seconds * 1000 + Number((value as any).nanoseconds || 0) / 1e6);
-  }
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    // Treat epoch seconds (< 1e12) as seconds and convert to ms
-    return value > 0 && value < 1_000_000_000_000 ? Math.round(value * 1000) : value;
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (/^\d+$/.test(trimmed)) {
-      const n = Number(trimmed);
-      return n > 0 && n < 1_000_000_000_000 ? n * 1000 : n;
-    }
-    const parsed = Date.parse(trimmed);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
   return fallback;
 }
 
-function extractStringArray(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .map((item) => {
-      if (typeof item === 'string') return item;
-      if (item && typeof item === 'object') {
-        return String(
-          (item as any).url ||
-            (item as any).downloadUrl ||
-            (item as any).r2Url ||
-            (item as any).uri ||
-            ''
-        );
-      }
-      return '';
-    })
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-export function parseDocToNote(
-  id: string,
-  data: DocumentData,
-  hasPendingWrites = false
-): Note {
+function parseDocToNote(id: string, data: DocumentData, hasPendingWrites: boolean): Note {
   const isPinned = Boolean(data.isPinned ?? data.pinned ?? false);
   const isArchived = Boolean(data.isArchived ?? data.archived ?? false);
-  const isInTrash = Boolean(data.isInTrash ?? data.inTrash ?? data.isDeleted ?? data.deleted ?? false);
+  const isInTrash = Boolean(data.isInTrash ?? data.inTrash ?? false);
 
-  const rawChecklist = Array.isArray(data.checklist)
-    ? data.checklist
-    : Array.isArray(data.checklistItems)
-      ? data.checklistItems
-      : Array.isArray(data.items)
-        ? data.items
-        : [];
-
+  const rawChecklist = Array.isArray(data.checklist) ? data.checklist : [];
   const checklist: ChecklistItem[] = rawChecklist.map((item: any, idx: number) => ({
     id: String(item?.id || `${id}_ci_${idx}`),
-    text: String(item?.text ?? item?.title ?? ''),
-    isChecked: Boolean(item?.isChecked ?? item?.checked ?? item?.completed ?? false),
+    text: String(item?.text || ''),
+    isChecked: Boolean(item?.isChecked ?? item?.checked ?? false),
   }));
-
-  // Collect images from both direct fields and structured attachments array
-  const imageUrisSet = new Set<string>([
-    ...extractStringArray(data.imageUris),
-    ...extractStringArray(data.images),
-  ]);
-  const drawingUrisSet = new Set<string>([
-    ...extractStringArray(data.drawingUris),
-    ...extractStringArray(data.drawings),
-  ]);
-  const audioUrisSet = new Set<string>([
-    ...extractStringArray(data.audioUris),
-    ...extractStringArray(data.audios),
-  ]);
-
-  if (Array.isArray(data.attachments)) {
-    for (const att of data.attachments) {
-      if (!att || typeof att !== 'object') continue;
-      const uri = String(att.url || att.downloadUrl || att.r2Url || att.uri || '').trim();
-      if (!uri) continue;
-      const kind = String(att.kind || att.type || 'image').toLowerCase();
-      if (kind.includes('draw')) drawingUrisSet.add(uri);
-      else if (kind.includes('audio') || kind.includes('voice')) audioUrisSet.add(uri);
-      else imageUrisSet.add(uri);
-    }
-  }
-
-  const rawReminder = data.reminderTime ?? data.reminderAt ?? null;
-  const parsedReminder =
-    rawReminder != null ? toEpochMs(rawReminder, 0) || null : null;
-
-  const rawTrashAt = data.trashDeletedAt ?? data.deletedAt ?? null;
-  const parsedTrashAt =
-    rawTrashAt != null ? toEpochMs(rawTrashAt, 0) || null : null;
 
   return {
     id,
-    userId: String(data.userId || data.uid || ''),
+    userId: String(data.userId || ''),
     title: String(data.title || ''),
-    content: String(data.content ?? data.body ?? data.text ?? ''),
+    content: String(data.content || ''),
     color: normalizeHexColor(data.color),
     isPinned,
     isArchived,
     isInTrash,
-    trashDeletedAt: parsedTrashAt,
+    trashDeletedAt: data.trashDeletedAt ? toEpochMs(data.trashDeletedAt, 0) || null : null,
     labels: Array.isArray(data.labels) ? data.labels.map(String).filter(Boolean) : [],
     checklist,
-    imageUris: Array.from(imageUrisSet),
-    drawingUris: Array.from(drawingUrisSet),
-    audioUris: Array.from(audioUrisSet),
-    reminderTime: parsedReminder,
+    imageUris: Array.isArray(data.imageUris) ? data.imageUris.map(String).filter(Boolean) : [],
+    drawingUris: Array.isArray(data.drawingUris) ? data.drawingUris.map(String).filter(Boolean) : [],
+    audioUris: Array.isArray(data.audioUris) ? data.audioUris.map(String).filter(Boolean) : [],
+    reminderTime:
+      typeof data.reminderTime === 'number' && Number.isFinite(data.reminderTime)
+        ? data.reminderTime
+        : null,
     createdAt: toEpochMs(data.createdAt, Date.now()),
     updatedAt: toEpochMs(data.updatedAt, Date.now()),
-    sourcePlatform: data.sourcePlatform === 'android' ? 'android' : undefined,
     hasPendingWrites,
   };
-}
-
-// Tracks which Firestore database(s) hold each noteId so edits/deletes update all copies
-const noteDbTracker = new Map<string, Set<'android' | 'default'>>();
-
-function getTargetDbsForNote(noteId: string): Firestore[] {
-  const tracked = noteDbTracker.get(noteId);
-  if (!tracked || tracked.size === 0) return [androidDb];
-  const targets: Firestore[] = [];
-  if (tracked.has('android')) targets.push(androidDb);
-  if (tracked.has('default')) targets.push(defaultDb);
-  return targets.length > 0 ? targets : [androidDb];
 }
 
 export function subscribeToNotes(
@@ -162,97 +70,28 @@ export function subscribeToNotes(
   onError?: (err: Error) => void
 ): () => void {
   const path = `users/${uid}/notes`;
-  const androidMap = new Map<string, Note>();
-  const defaultMap = new Map<string, Note>();
-  let androidReady = false;
-  let defaultReady = false;
-  let androidErrored = false;
-  let defaultErrored = false;
-
-  const emitMerged = () => {
-    const merged = new Map<string, Note>();
-    const allIds = new Set([...androidMap.keys(), ...defaultMap.keys()]);
-
-    for (const id of allIds) {
-      const a = androidMap.get(id);
-      const d = defaultMap.get(id);
-      const set = new Set<'android' | 'default'>();
-      if (a) set.add('android');
-      if (d) set.add('default');
-      noteDbTracker.set(id, set);
-
-      if (a && !d) {
-        merged.set(id, a);
-      } else if (!a && d) {
-        merged.set(id, d);
-      } else if (a && d) {
-        merged.set(id, a.updatedAt >= d.updatedAt ? a : d);
-      }
-    }
-
-    const list = Array.from(merged.values());
-    list.sort((a, b) => {
-      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-      return b.updatedAt - a.updatedAt;
-    });
-    onNotes(list);
-  };
-
-  const unsubAndroid = onSnapshot(
-    collection(androidDb, 'users', uid, 'notes'),
+  const colRef = collection(db, 'users', uid, 'notes');
+  return onSnapshot(
+    colRef,
     { includeMetadataChanges: true },
     (snapshot) => {
-      androidMap.clear();
-      for (const d of snapshot.docs) {
-        androidMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
-      }
-      androidReady = true;
-      androidErrored = false;
-      emitMerged();
+      const notes = snapshot.docs.map((d) =>
+        parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites)
+      );
+      notes.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      });
+      onNotes(notes);
     },
     (error) => {
-      androidErrored = true;
-      if (defaultErrored || defaultReady) {
-        try {
-          handleFirestoreError(error, OperationType.LIST, path);
-        } catch (e: any) {
-          if (defaultErrored) onError?.(e);
-        }
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (e: any) {
+        onError?.(e);
       }
     }
   );
-
-  const unsubDefault = onSnapshot(
-    collection(defaultDb, 'users', uid, 'notes'),
-    { includeMetadataChanges: true },
-    (snapshot) => {
-      defaultMap.clear();
-      for (const d of snapshot.docs) {
-        defaultMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
-      }
-      defaultReady = true;
-      defaultErrored = false;
-      emitMerged();
-    },
-    (error) => {
-      defaultErrored = true;
-      // Only raise error if BOTH Android named DB and (default) DB failed
-      if (androidErrored) {
-        try {
-          handleFirestoreError(error, OperationType.LIST, path);
-        } catch (e: any) {
-          onError?.(e);
-        }
-      } else if (!androidReady && defaultMap.size === 0) {
-        emitMerged();
-      }
-    }
-  );
-
-  return () => {
-    unsubAndroid();
-    unsubDefault();
-  };
 }
 
 export function subscribeToEntitlement(
@@ -300,7 +139,7 @@ export function subscribeToEntitlement(
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
-        adminUnlocked = d.unlocked === true && d.revokedAtMs == null;
+        adminUnlocked = d.unlocked === true && (d.revokedAtMs == null);
       } else {
         adminUnlocked = false;
       }
@@ -400,6 +239,7 @@ export async function createNoteInFirestore(
 ): Promise<string> {
   const noteId = initial.id || crypto.randomUUID();
   const path = `users/${uid}/notes/${noteId}`;
+  const docRef = doc(db, 'users', uid, 'notes', noteId);
 
   const payload = {
     userId: uid,
@@ -428,17 +268,10 @@ export async function createNoteInFirestore(
   };
 
   try {
-    await setDoc(doc(androidDb, 'users', uid, 'notes', noteId), payload, { merge: true });
-    noteDbTracker.set(noteId, new Set(['android']));
+    await setDoc(docRef, payload);
     return noteId;
-  } catch (primaryError) {
-    try {
-      await setDoc(doc(defaultDb, 'users', uid, 'notes', noteId), payload, { merge: true });
-      noteDbTracker.set(noteId, new Set(['default']));
-      return noteId;
-    } catch {
-      handleFirestoreError(primaryError, OperationType.CREATE, path);
-    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
@@ -448,42 +281,21 @@ export async function updateNoteInFirestore(
   patch: Partial<Note>
 ): Promise<void> {
   const path = `users/${uid}/notes/${noteId}`;
+  const docRef = doc(db, 'users', uid, 'notes', noteId);
   const payload = sanitizeNotePayload(uid, patch);
-  const targets = getTargetDbsForNote(noteId);
-  let lastError: unknown = null;
-  let succeeded = false;
-
-  for (const targetDb of targets) {
-    try {
-      await setDoc(doc(targetDb, 'users', uid, 'notes', noteId), payload, { merge: true });
-      succeeded = true;
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  if (!succeeded && lastError) {
-    handleFirestoreError(lastError, OperationType.UPDATE, path);
+  try {
+    await setDoc(docRef, payload, { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function deleteNoteForeverInFirestore(uid: string, noteId: string): Promise<void> {
   const path = `users/${uid}/notes/${noteId}`;
-  const targets = getTargetDbsForNote(noteId);
-  let lastError: unknown = null;
-  let succeeded = false;
-
-  for (const targetDb of targets) {
-    try {
-      await deleteDoc(doc(targetDb, 'users', uid, 'notes', noteId));
-      succeeded = true;
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  if (!succeeded && lastError) {
-    handleFirestoreError(lastError, OperationType.DELETE, path);
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'notes', noteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -494,24 +306,13 @@ export async function batchUpdateNotesInFirestore(
 ): Promise<void> {
   if (noteIds.length === 0) return;
   const path = `users/${uid}/notes`;
+  const batch = writeBatch(db);
   const payload = sanitizeNotePayload(uid, patch);
-
-  const byDb = new Map<Firestore, string[]>();
   for (const id of noteIds) {
-    for (const tdb of getTargetDbsForNote(id)) {
-      if (!byDb.has(tdb)) byDb.set(tdb, []);
-      byDb.get(tdb)!.push(id);
-    }
+    batch.update(doc(db, 'users', uid, 'notes', id), payload);
   }
-
   try {
-    for (const [tdb, ids] of byDb.entries()) {
-      const batch = writeBatch(tdb);
-      for (const id of ids) {
-        batch.set(doc(tdb, 'users', uid, 'notes', id), payload, { merge: true });
-      }
-      await batch.commit();
-    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -523,23 +324,12 @@ export async function batchDeleteNotesForeverInFirestore(
 ): Promise<void> {
   if (noteIds.length === 0) return;
   const path = `users/${uid}/notes`;
-
-  const byDb = new Map<Firestore, string[]>();
+  const batch = writeBatch(db);
   for (const id of noteIds) {
-    for (const tdb of getTargetDbsForNote(id)) {
-      if (!byDb.has(tdb)) byDb.set(tdb, []);
-      byDb.get(tdb)!.push(id);
-    }
+    batch.delete(doc(db, 'users', uid, 'notes', id));
   }
-
   try {
-    for (const [tdb, ids] of byDb.entries()) {
-      const batch = writeBatch(tdb);
-      for (const id of ids) {
-        batch.delete(doc(tdb, 'users', uid, 'notes', id));
-      }
-      await batch.commit();
-    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -560,8 +350,8 @@ export async function cleanupExpiredTrashInFirestore(
   uid: string,
   notes: Note[],
   retentionPeriod: string
-): Promise<string[]> {
-  if (retentionPeriod === 'Keep Forever') return [];
+): Promise<number> {
+  if (retentionPeriod === 'Keep Forever') return 0;
   const durationMs =
     retentionPeriod === 'Keep None (Delete Immediately)'
       ? 0
@@ -580,9 +370,9 @@ export async function cleanupExpiredTrashInFirestore(
     })
     .map((n) => n.id);
 
-  if (expiredIds.length === 0) return [];
+  if (expiredIds.length === 0) return 0;
   await batchDeleteNotesForeverInFirestore(uid, expiredIds);
-  return expiredIds;
+  return expiredIds.length;
 }
 
 export async function renameLabelAcrossNotesInFirestore(
@@ -591,31 +381,23 @@ export async function renameLabelAcrossNotesInFirestore(
   newName: string
 ): Promise<void> {
   const path = `users/${uid}/notes`;
-  for (const targetDb of [androidDb, defaultDb]) {
-    try {
-      const snap = await getDocs(collection(targetDb, 'users', uid, 'notes'));
-      const batch = writeBatch(targetDb);
-      let count = 0;
-      for (const d of snap.docs) {
-        const labels: string[] = Array.isArray(d.data().labels) ? d.data().labels : [];
-        if (labels.includes(oldName)) {
-          const nextLabels = Array.from(
-            new Set(labels.map((l) => (l === oldName ? newName : l)))
-          );
-          batch.update(d.ref, { labels: nextLabels, updatedAt: serverTimestamp() });
-          count++;
-        }
-      }
-      if (count > 0) await batch.commit();
-    } catch (error) {
-      if (targetDb === androidDb) {
-        try {
-          handleFirestoreError(error, OperationType.WRITE, path);
-        } catch {
-          // Continue to secondary DB
-        }
+  try {
+    const snap = await getDocs(collection(db, 'users', uid, 'notes'));
+    const batch = writeBatch(db);
+    let count = 0;
+    for (const d of snap.docs) {
+      const labels: string[] = Array.isArray(d.data().labels) ? d.data().labels : [];
+      if (labels.includes(oldName)) {
+        const nextLabels = Array.from(
+          new Set(labels.map((l) => (l === oldName ? newName : l)))
+        );
+        batch.update(d.ref, { labels: nextLabels, updatedAt: serverTimestamp() });
+        count++;
       }
     }
+    if (count > 0) await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -624,31 +406,23 @@ export async function removeLabelFromNotesInFirestore(
   labelName: string
 ): Promise<void> {
   const path = `users/${uid}/notes`;
-  for (const targetDb of [androidDb, defaultDb]) {
-    try {
-      const snap = await getDocs(collection(targetDb, 'users', uid, 'notes'));
-      const batch = writeBatch(targetDb);
-      let count = 0;
-      for (const d of snap.docs) {
-        const labels: string[] = Array.isArray(d.data().labels) ? d.data().labels : [];
-        if (labels.includes(labelName)) {
-          batch.update(d.ref, {
-            labels: arrayRemove(labelName),
-            updatedAt: serverTimestamp(),
-          });
-          count++;
-        }
-      }
-      if (count > 0) await batch.commit();
-    } catch (error) {
-      if (targetDb === androidDb) {
-        try {
-          handleFirestoreError(error, OperationType.WRITE, path);
-        } catch {
-          // Continue
-        }
+  try {
+    const snap = await getDocs(collection(db, 'users', uid, 'notes'));
+    const batch = writeBatch(db);
+    let count = 0;
+    for (const d of snap.docs) {
+      const labels: string[] = Array.isArray(d.data().labels) ? d.data().labels : [];
+      if (labels.includes(labelName)) {
+        batch.update(d.ref, {
+          labels: arrayRemove(labelName),
+          updatedAt: serverTimestamp(),
+        });
+        count++;
       }
     }
+    if (count > 0) await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -659,14 +433,62 @@ export async function addLabelToNotesInFirestore(
 ): Promise<void> {
   if (noteIds.length === 0 || !labelName.trim()) return;
   const path = `users/${uid}/notes`;
+  const batch = writeBatch(db);
+  for (const id of noteIds) {
+    batch.update(doc(db, 'users', uid, 'notes', id), {
+      labels: arrayUnion(labelName.trim()),
+      updatedAt: serverTimestamp(),
+    });
+  }
   try {
-    for (const targetDb of [androidDb]) {
-      const batch = writeBatch(targetDb);
-      for (const id of noteIds) {
-        batch.update(doc(targetDb, 'users', uid, 'notes', id), {
-          labels: arrayUnion(labelName.trim()),
-          updatedAt: serverTimestamp(),
-        });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function upsertImportedNotesBatchInFirestore(
+  uid: string,
+  notes: Note[]
+): Promise<void> {
+  if (notes.length === 0) return;
+  const path = `users/${uid}/notes`;
+  const CHUNK_SIZE = 350;
+  try {
+    for (let i = 0; i < notes.length; i += CHUNK_SIZE) {
+      const slice = notes.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const n of slice) {
+        const ref = doc(db, 'users', uid, 'notes', n.id);
+        batch.set(
+          ref,
+          {
+            userId: uid,
+            title: String(n.title || '').slice(0, 5000),
+            content: String(n.content || '').slice(0, 200000),
+            color: normalizeHexColor(n.color).slice(0, 32),
+            isPinned: Boolean(n.isPinned),
+            pinned: Boolean(n.isPinned),
+            isArchived: Boolean(n.isArchived),
+            archived: Boolean(n.isArchived),
+            isInTrash: Boolean(n.isInTrash),
+            inTrash: Boolean(n.isInTrash),
+            trashDeletedAt: n.trashDeletedAt ? Timestamp.fromMillis(n.trashDeletedAt) : null,
+            labels: (n.labels || []).slice(0, 50),
+            checklist: (n.checklist || []).slice(0, 500).map((c) => ({
+              id: String(c.id),
+              text: String(c.text || ''),
+              isChecked: Boolean(c.isChecked),
+            })),
+            imageUris: (n.imageUris || []).slice(0, 50),
+            drawingUris: (n.drawingUris || []).slice(0, 50),
+            audioUris: (n.audioUris || []).slice(0, 50),
+            reminderTime: n.reminderTime ?? null,
+            createdAt: Timestamp.fromMillis(n.createdAt || Date.now()),
+            updatedAt: Timestamp.fromMillis(n.updatedAt || Date.now()),
+          },
+          { merge: true }
+        );
       }
       await batch.commit();
     }

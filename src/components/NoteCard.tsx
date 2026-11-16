@@ -20,7 +20,6 @@ import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colo
 import { findNoteOccurrences, type SearchNavTarget } from '../lib/searchMatch';
 import type { Note, ShareInfo } from '../types';
 import { HighlightedText } from './HighlightedText';
-import { ResilientMediaAudio, ResilientMediaImage } from './MediaElements';
 
 interface NoteCardProps {
   note: Note;
@@ -168,11 +167,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 key={`${uri}-${idx}`}
                 className="relative bg-slate-100 dark:bg-slate-800/60 overflow-hidden aspect-[4/3]"
               >
-                <ResilientMediaImage
-                  uri={uri}
-                  thumb
+                <img
+                  src={uri}
                   alt={note.title || 'Note attachment'}
                   loading="lazy"
+                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
                 {idx === 3 && cloudVisualUris.length > 4 && (
@@ -185,11 +184,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
           </div>
         )}
 
-        <div className="p-3 sm:p-4 space-y-2.5 min-w-0">
+        <div className="p-3.5 sm:p-4 space-y-2.5">
           {/* Header row: Title + Pin button */}
-          <div className="flex items-start justify-between gap-2 min-w-0">
+          <div className="flex items-start justify-between gap-2">
             {note.title ? (
-              <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0">
+              <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
                 <HighlightedText text={note.title} query={trimmedQuery} />
               </h3>
             ) : (
@@ -326,13 +325,13 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             </div>
           )}
 
-          {/* Pending unmigrated Android visual media indicator */}
+          {/* Android local-device visual media indicator */}
           {localVisualCount > 0 && (
             <div className="rounded-xl bg-black/5 dark:bg-white/10 px-2.5 py-2 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <ImageIcon className="w-3.5 h-3.5 text-purple-600 dark:text-purple-300 shrink-0" />
               <Smartphone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="truncate">
-                {localVisualCount} {localVisualCount === 1 ? 'image' : 'images'} pending cloud upload from Android
+                {localVisualCount} {localVisualCount === 1 ? 'image' : 'images'} stored on Android device
               </span>
             </div>
           )}
@@ -349,7 +348,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                     <Mic className="w-3.5 h-3.5 text-orange-500 shrink-0" />
                     <span className="truncate">Voice recording</span>
                   </div>
-                  <ResilientMediaAudio uri={uri} className="w-full h-8" />
+                  <audio controls preload="none" src={uri} className="w-full h-8" />
                 </div>
               ))}
               {cloudAudioUris.length > 1 && (
@@ -365,7 +364,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               <Mic className="w-3.5 h-3.5 text-orange-500 shrink-0" />
               <Smartphone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="truncate">
-                {localAudioCount} {localAudioCount === 1 ? 'recording' : 'recordings'} pending cloud upload from Android
+                {localAudioCount} {localAudioCount === 1 ? 'recording' : 'recordings'} on Android device
               </span>
             </div>
           )}
@@ -462,7 +461,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                   <Palette className="w-4 h-4" />
                 </button>
                 {colorMenuOpen && (
-                  <div className="absolute left-0 bottom-full mb-1 p-2.5 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl grid grid-cols-4 gap-1.5 z-40 w-40 max-w-[calc(100vw-32px)]">
+                  <div className="absolute left-0 bottom-full mb-1 p-2.5 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl grid grid-cols-4 gap-1.5 z-40 w-40">
                     {KEEP_COLORS.map((c) => (
                       <button
                         key={c.hex}

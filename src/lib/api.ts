@@ -1,25 +1,21 @@
 import type {
-  AdminAndroidAppConfig,
-  AndroidAppRelease,
-  AndroidDownloadAnalytics,
-  AttachmentMetadata,
-  CleanupAuditResult,
   ConflictRecord,
+  EligibilityResult,
   GoogleConnectionStatus,
   ImportHistoryRecord,
   ImportInspectionSummary,
   Note,
-  PublicAndroidAppConfig,
   ShareInfo,
   SyncDirection,
   SyncLogRecord,
   UserPreferences,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
-import { cacheMediaDataUrl } from './mediaCache';
+import { getInMemoryKeepToken } from './keepAuth';
 
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = await getFirebaseIdToken();
+  const keepToken = getInMemoryKeepToken();
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>),
   };
@@ -28,6 +24,9 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
   }
   if (token && !headers['Authorization']) {
     headers['Authorization'] = `Bearer ${token}`;
+  }
+  if (keepToken && !headers['x-google-keep-token']) {
+    headers['x-google-keep-token'] = keepToken;
   }
 
   const res = await fetch(path, {
@@ -63,135 +62,32 @@ export const api = {
     });
   },
 
-  // ---------- Cloud Attachments (R2 + D1 Metadata) ----------
-  async uploadMedia(payload: {
-    attachmentId?: string;
+  uploadMedia(payload: {
     noteId: string;
     kind: 'image' | 'drawing' | 'audio';
     filename: string;
     mimeType: string;
     base64Data: string;
-    thumbnailBase64?: string;
-    width?: number | null;
-    height?: number | null;
-    sourcePlatform?: 'web' | 'android';
   }) {
-    const res = await apiFetch<{
+    return apiFetch<{
       id: string;
-      attachmentId: string;
-      noteId: string;
       url: string;
-      relativeUrl?: string;
-      thumbnailUrl?: string;
-      r2ObjectKey?: string;
       filename: string;
       mimeType: string;
       sizeBytes: number;
-      width?: number | null;
-      height?: number | null;
-      syncStatus?: string;
-    }>('/api/attachments', {
+    }>('/api/media', {
       method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        sourcePlatform: payload.sourcePlatform || 'web',
-      }),
+      body: JSON.stringify(payload),
     });
-    const canonicalUrl = res.relativeUrl || res.url;
-    await cacheMediaDataUrl(canonicalUrl, payload.base64Data, false);
-    if (res.thumbnailUrl && payload.thumbnailBase64) {
-      await cacheMediaDataUrl(res.thumbnailUrl, payload.thumbnailBase64, true);
-    }
-    return { ...res, url: canonicalUrl };
   },
 
-  getNoteAttachments(noteId: string) {
-    return apiFetch<{ attachments: AttachmentMetadata[] }>(
-      `/api/notes/${encodeURIComponent(noteId)}/attachments`
-    );
-  },
-
-  deleteAttachment(attachmentId: string) {
-    return apiFetch<{ ok: boolean } & Partial<CleanupAuditResult>>(
-      `/api/attachments/${encodeURIComponent(attachmentId)}`,
-      { method: 'DELETE' }
-    );
-  },
-
-  deleteMedia(url: string, noteId?: string) {
-    return apiFetch<{ ok: boolean } & Partial<CleanupAuditResult>>('/api/media', {
+  deleteMedia(url: string) {
+    return apiFetch<{ ok: boolean }>('/api/media', {
       method: 'DELETE',
-      body: JSON.stringify({ url, noteId }),
+      body: JSON.stringify({ url }),
     });
   },
 
-  // ---------- D1 Two-Way Notes Sync & Verified R2 Deletion ----------
-  getCloudNotes(since = 0) {
-    const qs = since > 0 ? `?since=${encodeURIComponent(String(since))}` : '';
-    return apiFetch<{ notes: Note[]; serverTime: number }>(`/api/notes${qs}`);
-  },
-
-  upsertCloudNote(note: Partial<Note> & { id: string; sourcePlatform?: 'web' | 'android' }) {
-    return apiFetch<{ note: Note }>(`/api/notes/${encodeURIComponent(note.id)}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        ...note,
-        sourcePlatform: note.sourcePlatform || 'web',
-      }),
-    });
-  },
-
-  syncCloudNotes(notes: Array<Partial<Note> & { id: string }>, since = 0) {
-    return apiFetch<{ notes: Note[]; serverTime: number }>('/api/notes/sync', {
-      method: 'POST',
-      body: JSON.stringify({ notes, since }),
-    });
-  },
-
-  deleteNotePermanently(
-    noteId: string,
-    attachmentUrls: string[] = [],
-    reason: 'note_deleted' | 'trash_expired' = 'note_deleted'
-  ) {
-    return apiFetch<{ ok: boolean; cleanup: CleanupAuditResult }>(
-      `/api/notes/${encodeURIComponent(noteId)}`,
-      {
-        method: 'DELETE',
-        body: JSON.stringify({ attachmentUrls, reason }),
-      }
-    );
-  },
-
-  emptyTrashPermanently(
-    notes: Array<{ noteId: string; attachmentUrls?: string[] }>,
-    reason: 'note_deleted' | 'trash_emptied' | 'trash_expired' = 'trash_emptied'
-  ) {
-    return apiFetch<{
-      ok: boolean;
-      notesDeleted: number;
-      totalAttachmentsDeleted: number;
-      totalFailed: number;
-      results: CleanupAuditResult[];
-    }>('/api/notes/empty-trash', {
-      method: 'POST',
-      body: JSON.stringify({ notes, reason }),
-    });
-  },
-
-  processCleanupQueue() {
-    return apiFetch<{
-      ok: boolean;
-      processed: number;
-      verifiedDeleted: number;
-      stillFailing: number;
-    }>('/api/cleanup/process', { method: 'POST' });
-  },
-
-  getCleanupStatus() {
-    return apiFetch<{ pending: any[]; audits: any[] }>('/api/cleanup/status');
-  },
-
-  // ---------- Note Sharing Links ----------
   getMyShares() {
     return apiFetch<{ shares: ShareInfo[] }>('/api/shared/by-owner');
   },
@@ -245,125 +141,32 @@ export const api = {
     );
   },
 
-  // ---------- Android App Download (Public & Admin) ----------
-  async getPublicAndroidApp(): Promise<{
-    active: boolean;
-    config: PublicAndroidAppConfig | null;
-  }> {
-    const res = await fetch('/api/android-app', { cache: 'no-store' });
-    if (!res.ok) return { active: false, config: null };
-    return res.json();
-  },
-
-  getAdminAndroidApp() {
-    return apiFetch<{
-      config: AdminAndroidAppConfig | null;
-      releases: AndroidAppRelease[];
-      analytics: AndroidDownloadAnalytics;
-    }>('/api/admin/android-app', { cache: 'no-store' });
-  },
-
-  saveAdminAndroidApp(payload: Partial<AdminAndroidAppConfig>) {
-    return apiFetch<{
-      ok: boolean;
-      config: AdminAndroidAppConfig;
-      analytics: AndroidDownloadAnalytics;
-    }>('/api/admin/android-app', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  async uploadAdminAndroidApk(
-    file: File,
-    metadata: {
-      appName: string;
-      appVersion: string;
-      versionCode: number;
-      releaseDate: string;
-      releaseNotes: string;
-      buttonText: string;
-      isActive: boolean;
-    },
-    onProgress: (loadedBytes: number, totalBytes: number, percent: number) => void
-  ): Promise<{
-    ok: boolean;
-    config: AdminAndroidAppConfig;
-    analytics: AndroidDownloadAnalytics;
-  }> {
-    const token = await getFirebaseIdToken();
-    if (!token) throw new Error('Authentication required');
-
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/admin/android-app/upload', true);
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-      xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
-      xhr.setRequestHeader('X-APK-Filename', encodeURIComponent(file.name));
-      xhr.setRequestHeader('X-App-Name', encodeURIComponent(metadata.appName));
-      xhr.setRequestHeader('X-App-Version', encodeURIComponent(metadata.appVersion));
-      xhr.setRequestHeader('X-Version-Code', encodeURIComponent(String(metadata.versionCode)));
-      xhr.setRequestHeader('X-Release-Date', encodeURIComponent(metadata.releaseDate));
-      xhr.setRequestHeader('X-Release-Notes', encodeURIComponent(metadata.releaseNotes));
-      xhr.setRequestHeader('X-Button-Text', encodeURIComponent(metadata.buttonText));
-      xhr.setRequestHeader('X-Is-Active', encodeURIComponent(String(metadata.isActive)));
-
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          onProgress(
-            ev.loaded,
-            ev.total,
-            Math.min(100, Math.round((ev.loaded / ev.total) * 100))
-          );
-        }
-      };
-
-      xhr.onload = () => {
-        let data: any = {};
-        try {
-          data = JSON.parse(xhr.responseText || '{}');
-        } catch {
-          data = {};
-        }
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve(data);
-        } else {
-          reject(new Error(data.error || `Upload failed (${xhr.status})`));
-        }
-      };
-
-      xhr.onerror = () => reject(new Error('Network error while uploading APK.'));
-      xhr.onabort = () => reject(new Error('APK upload was cancelled.'));
-      xhr.send(file);
-    });
-  },
-
-  deleteAdminAndroidApp() {
-    return apiFetch<{ ok: boolean }>('/api/admin/android-app', {
-      method: 'DELETE',
-    });
-  },
-
-  // ---------- Google Keep Integration ----------
+  // ==========================================
+  // GOOGLE KEEP CONNECTION, IMPORT, SYNC & TAKEOUT
+  // ==========================================
   getKeepStatus() {
     return apiFetch<{
       connection: GoogleConnectionStatus | null;
       unresolvedConflictsCount: number;
+      mappedNotesCount: number;
     }>('/api/keep/status');
   },
 
   connectKeep(googleAccessToken: string) {
     return apiFetch<{
       connection: GoogleConnectionStatus;
-      eligibility: { eligible: boolean; googleEmail: string; reason: string };
+      eligibility: EligibilityResult;
     }>('/api/keep/connect', {
       method: 'POST',
+      headers: { 'x-google-keep-token': googleAccessToken },
       body: JSON.stringify({ googleAccessToken }),
     });
   },
 
   disconnectKeep() {
-    return apiFetch<{ ok: boolean }>('/api/keep/disconnect', { method: 'POST' });
+    return apiFetch<{ ok: boolean }>('/api/keep/disconnect', {
+      method: 'POST',
+    });
   },
 
   updateKeepSettings(patch: {
@@ -377,58 +180,63 @@ export const api = {
     });
   },
 
-  inspectKeepNotes(googleAccessToken: string) {
+  inspectKeepNotes(googleAccessToken?: string) {
     return apiFetch<{ summary: ImportInspectionSummary }>('/api/keep/inspect', {
       method: 'POST',
+      headers: googleAccessToken ? { 'x-google-keep-token': googleAccessToken } : undefined,
       body: JSON.stringify({ googleAccessToken }),
     });
   },
 
-  importKeepNotes(payload: { googleAccessToken: string; selectedExternalNames: string[] }) {
+  importKeepNotes(payload: {
+    googleAccessToken?: string;
+    selectedExternalNames?: string[];
+  }) {
     return apiFetch<{
       importedNotes: Note[];
       skippedDuplicates: number;
       failures: Array<{ externalName: string; title: string; error: string }>;
+      history: ImportHistoryRecord;
     }>('/api/keep/import', {
       method: 'POST',
+      headers: payload.googleAccessToken
+        ? { 'x-google-keep-token': payload.googleAccessToken }
+        : undefined,
       body: JSON.stringify(payload),
     });
   },
 
   syncKeepNow(payload: {
-    googleAccessToken: string;
-    direction: SyncDirection;
-    confirmMutations: boolean;
+    googleAccessToken?: string;
+    direction?: SyncDirection;
+    confirmMutations?: boolean;
   }) {
     return apiFetch<{
+      log: SyncLogRecord;
       updatedLocalNotes: Note[];
       conflictsCreated: ConflictRecord[];
-      log: SyncLogRecord;
+      connection: GoogleConnectionStatus | null;
     }>('/api/keep/sync', {
       method: 'POST',
+      headers: payload.googleAccessToken
+        ? { 'x-google-keep-token': payload.googleAccessToken }
+        : undefined,
       body: JSON.stringify(payload),
     });
   },
 
-  previewTakeoutBackup(filename: string, base64Data: string) {
-    return apiFetch<{
-      summary: ImportInspectionSummary;
-      parseErrors?: Array<{ file: string; error: string }>;
-    }>('/api/keep/takeout/preview', {
+  queueLocalSyncChange(note: Note, operation: 'upsert' | 'delete' | 'replace' = 'upsert') {
+    return apiFetch<{ ok: boolean; pendingChangesCount: number }>('/api/keep/queue-local-change', {
       method: 'POST',
-      body: JSON.stringify({ filename, base64Data }),
+      body: JSON.stringify({ note, operation }),
     });
   },
 
-  importTakeoutBackup(filename: string, base64Data: string, selectedExternalNames: string[]) {
+  getKeepLogs() {
     return apiFetch<{
-      importedNotes: Note[];
-      skippedDuplicates: number;
-      failures?: Array<{ externalName: string; title: string; error: string }>;
-    }>('/api/keep/takeout/import', {
-      method: 'POST',
-      body: JSON.stringify({ filename, base64Data, selectedExternalNames }),
-    });
+      syncLogs: SyncLogRecord[];
+      importHistory: ImportHistoryRecord[];
+    }>('/api/keep/logs');
   },
 
   getKeepConflicts() {
@@ -436,7 +244,7 @@ export const api = {
   },
 
   resolveKeepConflict(conflictId: string, choice: 'local' | 'keep' | 'both') {
-    return apiFetch<{ affectedNotes: Note[] }>(
+    return apiFetch<{ conflict: ConflictRecord; affectedNotes: Note[] }>(
       `/api/keep/conflicts/${encodeURIComponent(conflictId)}/resolve`,
       {
         method: 'POST',
@@ -445,137 +253,81 @@ export const api = {
     );
   },
 
-  getKeepLogs() {
-    return apiFetch<{ syncLogs: SyncLogRecord[]; importHistory: ImportHistoryRecord[] }>(
-      '/api/keep/logs'
-    );
+  previewTakeoutBackup(filename: string, base64Data: string) {
+    return apiFetch<{
+      summary: ImportInspectionSummary;
+      parseErrors: Array<{ file: string; error: string }>;
+    }>('/api/takeout/preview', {
+      method: 'POST',
+      body: JSON.stringify({ filename, base64Data }),
+    });
+  },
+
+  importTakeoutBackup(
+    filename: string,
+    base64Data: string,
+    selectedExternalNames?: string[]
+  ) {
+    return apiFetch<{
+      importedNotes: Note[];
+      skippedDuplicates: number;
+      failures: Array<{ externalName: string; title: string; error: string }>;
+      history: ImportHistoryRecord;
+      parseErrors: Array<{ file: string; error: string }>;
+    }>('/api/takeout/import', {
+      method: 'POST',
+      body: JSON.stringify({ filename, base64Data, selectedExternalNames }),
+    });
   },
 };
 
-export async function createImageThumbnail(
-  dataUrl: string,
-  maxWidth = 480,
-  quality = 0.78
-): Promise<{ thumbnailBase64?: string; width: number; height: number }> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onerror = () => resolve({ width: 0, height: 0 });
-    img.onload = () => {
-      const origW = img.width || 0;
-      const origH = img.height || 0;
-      let w = origW;
-      let h = origH;
-      if (w > maxWidth) {
-        h = Math.round((h * maxWidth) / w);
-        w = maxWidth;
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = w || 1;
-      canvas.height = h || 1;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve({ width: origW, height: origH });
-        return;
-      }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const thumbnailBase64 = canvas.toDataURL('image/webp', quality);
-      resolve({ thumbnailBase64, width: origW, height: origH });
-    };
-    img.src = dataUrl;
-  });
-}
-
 export async function compressImageFile(
   file: File,
-  maxWidth = 2048,
-  quality = 0.9
-): Promise<{
-  base64: string;
-  thumbnailBase64?: string;
-  mimeType: string;
-  width: number;
-  height: number;
-}> {
-  const rawDataUrl = await blobToBase64(file);
-
-  // Preserve animated GIFs and SVGs verbatim without raster flattening
-  if (file.type === 'image/gif' || file.type === 'image/svg+xml') {
-    const thumbInfo = await createImageThumbnail(rawDataUrl);
-    return {
-      base64: rawDataUrl,
-      thumbnailBase64: thumbInfo.thumbnailBase64,
-      mimeType: file.type,
-      width: thumbInfo.width,
-      height: thumbInfo.height,
+  maxWidth = 1600,
+  quality = 0.84
+): Promise<{ base64: string; mimeType: string; width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read image file'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image format'));
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas unavailable'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const outMime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+        const dataUrl = canvas.toDataURL(outMime, quality);
+        resolve({ base64: dataUrl, mimeType: outMime, width, height });
+      };
+      img.src = String(reader.result);
     };
-  }
-
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onerror = () => {
-      resolve({
-        base64: rawDataUrl,
-        mimeType: file.type || 'image/jpeg',
-        width: 0,
-        height: 0,
-      });
-    };
-    img.onload = async () => {
-      let { width, height } = img;
-      if (width > maxWidth) {
-        height = Math.round((height * maxWidth) / width);
-        width = maxWidth;
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = width || 1;
-      canvas.height = height || 1;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve({
-          base64: rawDataUrl,
-          mimeType: file.type || 'image/jpeg',
-          width,
-          height,
-        });
-        return;
-      }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const outMime =
-        file.type === 'image/png'
-          ? 'image/png'
-          : file.type === 'image/webp'
-            ? 'image/webp'
-            : 'image/jpeg';
-      const dataUrl = canvas.toDataURL(outMime, quality);
-      const thumbInfo = await createImageThumbnail(dataUrl);
-      resolve({
-        base64: dataUrl,
-        thumbnailBase64: thumbInfo.thumbnailBase64,
-        mimeType: outMime,
-        width,
-        height,
-      });
-    };
-    img.src = rawDataUrl;
+    reader.readAsDataURL(file);
   });
 }
 
 export function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read file data'));
+    reader.onerror = () => reject(new Error('Failed to read audio/file blob'));
     reader.onload = () => resolve(String(reader.result));
     reader.readAsDataURL(blob);
   });
 }
 
 export function isCloudHttpUri(uri: string): boolean {
-  return (
-    uri.startsWith('http://') ||
-    uri.startsWith('https://') ||
-    uri.startsWith('/api/media/') ||
-    uri.startsWith('/api/attachments/')
-  );
+  return uri.startsWith('http://') || uri.startsWith('https://') || uri.startsWith('/api/media/');
 }
 
 export function isLocalDeviceUri(uri: string): boolean {
