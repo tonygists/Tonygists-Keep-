@@ -268,7 +268,7 @@ export async function createNoteInFirestore(
   };
 
   try {
-    await setDoc(docRef, payload);
+    await setDoc(docRef, payload, { merge: true });
     return noteId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);

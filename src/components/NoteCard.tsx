@@ -20,6 +20,7 @@ import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colo
 import { findNoteOccurrences, type SearchNavTarget } from '../lib/searchMatch';
 import type { Note, ShareInfo } from '../types';
 import { HighlightedText } from './HighlightedText';
+import { ResilientMediaAudio, ResilientMediaImage } from './MediaElements';
 
 interface NoteCardProps {
   note: Note;
@@ -167,11 +168,10 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 key={`${uri}-${idx}`}
                 className="relative bg-slate-100 dark:bg-slate-800/60 overflow-hidden aspect-[4/3]"
               >
-                <img
-                  src={uri}
+                <ResilientMediaImage
+                  uri={uri}
                   alt={note.title || 'Note attachment'}
                   loading="lazy"
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
                 {idx === 3 && cloudVisualUris.length > 4 && (
@@ -184,11 +184,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
           </div>
         )}
 
-        <div className="p-3.5 sm:p-4 space-y-2.5">
+        <div className="p-3 sm:p-4 space-y-2.5 min-w-0">
           {/* Header row: Title + Pin button */}
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start justify-between gap-2 min-w-0">
             {note.title ? (
-              <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+              <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0">
                 <HighlightedText text={note.title} query={trimmedQuery} />
               </h3>
             ) : (
@@ -348,7 +348,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                     <Mic className="w-3.5 h-3.5 text-orange-500 shrink-0" />
                     <span className="truncate">Voice recording</span>
                   </div>
-                  <audio controls preload="none" src={uri} className="w-full h-8" />
+                  <ResilientMediaAudio uri={uri} className="w-full h-8" />
                 </div>
               ))}
               {cloudAudioUris.length > 1 && (
@@ -461,7 +461,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                   <Palette className="w-4 h-4" />
                 </button>
                 {colorMenuOpen && (
-                  <div className="absolute left-0 bottom-full mb-1 p-2.5 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl grid grid-cols-4 gap-1.5 z-40 w-40">
+                  <div className="absolute left-0 bottom-full mb-1 p-2.5 rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl grid grid-cols-4 gap-1.5 z-40 w-40 max-w-[calc(100vw-32px)]">
                     {KEEP_COLORS.map((c) => (
                       <button
                         key={c.hex}

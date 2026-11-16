@@ -53,6 +53,7 @@ export interface Note {
   createdAt: number;
   updatedAt: number;
   hasPendingWrites?: boolean;
+  isDraft?: boolean;
 }
 
 export interface UserPreferences {
@@ -76,3 +77,57 @@ export interface EntitlementState {
 }
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'error';
+
+export interface PublicAndroidAppConfig {
+  appName: string;
+  appVersion: string;
+  versionCode: number;
+  fileSizeBytes: number;
+  releaseDate: string;
+  releaseNotes: string;
+  downloadSource: 'url' | 'apk';
+  downloadEndpoint: string;
+  buttonText: string;
+  updatedAt: number;
+}
+
+export interface AdminAndroidAppConfig {
+  appName: string;
+  appVersion: string;
+  versionCode: number;
+  fileSizeBytes: number;
+  releaseDate: string;
+  releaseNotes: string;
+  downloadSource: 'url' | 'apk';
+  downloadUrl: string;
+  apkFilename: string;
+  hasUploadedApk: boolean;
+  buttonText: string;
+  isActive: boolean;
+  uploadedAt: number | null;
+  updatedAt: number;
+}
+
+export interface AndroidAppRelease {
+  id: string;
+  appVersion: string;
+  versionCode: number;
+  fileSizeBytes: number;
+  downloadSource: 'url' | 'apk';
+  apkFilename: string;
+  downloadUrl: string;
+  releaseNotes: string;
+  isActive: boolean;
+  createdAt: number;
+}
+
+export interface AndroidDownloadAnalytics {
+  totalDownloads: number;
+  downloadsToday: number;
+  downloadsThisWeek: number;
+  downloadsThisMonth: number;
+  activeVersion: string | null;
+  fileSizeBytes: number;
+  lastUploadAt: number | null;
+  statusLabel: string;
+}

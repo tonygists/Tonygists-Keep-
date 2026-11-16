@@ -1,28 +1,31 @@
 import React from 'react';
 import { CheckSquare, Lock, RefreshCw, Smartphone } from 'lucide-react';
+import { AndroidDownloadSection } from './AndroidDownloadSection';
 
 interface SignInViewProps {
   onSignIn: () => void;
   isSigningIn: boolean;
   error: string | null;
+  androidRefreshKey?: number;
 }
 
 export const SignInView: React.FC<SignInViewProps> = ({
   onSignIn,
   isSigningIn,
   error,
+  androidRefreshKey = 0,
 }) => {
   return (
-    <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-8 sm:px-8">
-      <header className="max-w-5xl w-full mx-auto flex items-center justify-between">
-        <div className="flex items-center gap-3">
+    <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-6 sm:px-8 sm:py-8">
+      <header className="max-w-5xl w-full mx-auto flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-3 min-w-0">
           <img
             src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
             alt="Tonygists Keep Logo"
             referrerPolicy="no-referrer"
-            className="w-10 h-10 rounded-xl object-cover shadow-sm"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover shadow-sm shrink-0"
           />
-          <span className="font-display text-xl font-bold tracking-tight whitespace-nowrap">
+          <span className="font-display text-lg sm:text-xl font-bold tracking-tight whitespace-nowrap truncate">
             Tonygists Keep
           </span>
         </div>
@@ -31,21 +34,22 @@ export const SignInView: React.FC<SignInViewProps> = ({
         </span>
       </header>
 
-      <main className="max-w-5xl w-full mx-auto my-12 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
-        <div className="lg:col-span-7 space-y-6">
-          <h1 className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-slate-900 dark:text-white leading-tight [text-wrap:balance]">
+      <main className="max-w-5xl w-full mx-auto my-8 sm:my-10 space-y-8 sm:space-y-10">
+        {/* Main Hero / Sign-In Banner */}
+        <section className="space-y-5 max-w-3xl">
+          <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 dark:text-white leading-tight [text-wrap:balance]">
             Your Tonygists Keep notes, synced in real time across Android and the web.
           </h1>
-          <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed">
+          <p className="text-sm sm:text-lg text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed">
             Sign in with the same Google account you use on the Tonygists Keep Android app. Every note, checklist, drawing, voice memo, label, and reminder stays synchronized automatically.
           </p>
 
-          <div className="pt-2 flex flex-col sm:flex-row sm:items-center gap-4">
+          <div className="pt-1 flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4">
             <button
               type="button"
               onClick={onSignIn}
               disabled={isSigningIn}
-              className="gsi-material-button shadow-sm"
+              className="gsi-material-button shadow-sm self-start"
             >
               <div className="gsi-material-button-content-wrapper">
                 <div className="gsi-material-button-icon">
@@ -90,78 +94,80 @@ export const SignInView: React.FC<SignInViewProps> = ({
               {error}
             </div>
           )}
-        </div>
+        </section>
 
-        <div className="lg:col-span-5">
-          <div className="rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-800 p-6 sm:p-8 space-y-6 shadow-sm">
-            <div className="flex items-center gap-4">
-              <img
-                src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
-                alt="Tonygists Keep Icon"
-                referrerPolicy="no-referrer"
-                className="w-14 h-14 rounded-2xl object-cover shadow-sm"
-              />
-              <div>
-                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                  Built for fast capture
-                </h2>
-                <p className="text-sm text-slate-500 dark:text-slate-400">
-                  Unified cloud database with Tonygists Keep Android
+        {/* Dynamic Android APK Download Section (Immediately below Hero, above Features) */}
+        <AndroidDownloadSection refreshKey={androidRefreshKey} />
+
+        {/* Main Features Card */}
+        <section className="rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-800 p-5 sm:p-8 space-y-6 shadow-sm">
+          <div className="flex items-center gap-4">
+            <img
+              src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
+              alt="Tonygists Keep Icon"
+              referrerPolicy="no-referrer"
+              className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl object-cover shadow-sm shrink-0"
+            />
+            <div className="min-w-0">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                Built for fast capture
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                Unified cloud database with Tonygists Keep Android
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6 pt-3 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex items-start gap-3">
+              <Smartphone className="w-5 h-5 text-orange-500 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  One account, two platforms
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Notes created on your Android phone appear instantly on the web and vice versa.
                 </p>
               </div>
             </div>
-
-            <div className="space-y-4 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-start gap-3">
-                <Smartphone className="w-5 h-5 text-orange-500 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    One account, two platforms
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Notes created on your Android phone appear instantly on the web and vice versa.
-                  </p>
-                </div>
+            <div className="flex items-start gap-3">
+              <RefreshCw className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Real-time cloud sync &amp; offline cache
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Automatic cloud saving with local offline caching when connectivity drops.
+                </p>
               </div>
-              <div className="flex items-start gap-3">
-                <RefreshCw className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Real-time cloud sync &amp; offline cache
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Automatic cloud saving with local offline caching when connectivity drops.
-                  </p>
-                </div>
+            </div>
+            <div className="flex items-start gap-3">
+              <CheckSquare className="w-5 h-5 text-orange-500 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  All 5 note formats
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Text notes, checklists, photos, canvas drawings, and audio memos.
+                </p>
               </div>
-              <div className="flex items-start gap-3">
-                <CheckSquare className="w-5 h-5 text-orange-500 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    All 5 note formats
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Text notes, checklists, photos, canvas drawings, and audio memos.
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start gap-3">
-                <Lock className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Strict account isolation
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Protected by Firebase Authentication and Firestore user-ownership rules.
-                  </p>
-                </div>
+            </div>
+            <div className="flex items-start gap-3">
+              <Lock className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Strict account isolation
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Protected by Firebase Authentication and Firestore user-ownership rules.
+                </p>
               </div>
             </div>
           </div>
-        </div>
+        </section>
       </main>
 
-      <footer className="max-w-5xl w-full mx-auto text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 dark:border-slate-800 pt-4">
+      <footer className="max-w-5xl w-full mx-auto text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 pt-4">
         <span>Tonygists Keep · Tony G Media and Tech Hub</span>
         <span>Cloud-synchronized notes, lists, and reminders</span>
       </footer>

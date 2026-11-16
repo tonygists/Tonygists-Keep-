@@ -43,10 +43,8 @@ export const db = initDb();
 async function testFirestoreConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+  } catch {
+    // Non-blocking connectivity check for preview environment
   }
 }
 testFirestoreConnection();
