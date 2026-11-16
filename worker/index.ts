@@ -57,6 +57,9 @@ function json(data: unknown, status = 200, extraHeaders: Record<string, string> 
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active',
       ...extraHeaders,
     },
   });
@@ -399,6 +402,17 @@ async function processWorkerCleanupQueue(env: Env, uid?: string, forceNow = fals
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active',
+        },
+      });
+    }
+
     const url = new URL(request.url);
     const pathname = url.pathname;
 
@@ -411,29 +425,46 @@ export default {
     }
 
     // ---------- PUBLIC ANDROID APP CONFIG & DOWNLOAD ----------
-    if (pathname === '/api/android-app' && request.method === 'GET') {
+    if ((pathname === '/api/android-app' || pathname === '/api/public/apk') && request.method === 'GET') {
       const cfg = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
       const valid =
         cfg &&
         Boolean(cfg.is_active) &&
         ((cfg.download_source === 'apk' && Boolean(cfg.r2_object_key)) ||
           (cfg.download_source === 'url' && Boolean(cfg.download_url)));
+      const releaseObj = valid
+        ? {
+            appName: cfg.app_name || 'Tonygists Keep',
+            version: cfg.app_version || '1.0.0',
+            versionCode: cfg.version_code || 1,
+            fileSize: cfg.file_size_bytes || 0,
+            releaseDate: cfg.release_date || '',
+            releaseNotes: cfg.release_notes || '',
+            sourceType: cfg.download_source,
+            downloadUrl: cfg.download_source === 'url' ? cfg.download_url : '/api/download/apk',
+            buttonText: cfg.button_text || 'Download Tonygists Keep for Android',
+            isActive: Boolean(cfg.is_active),
+            filename: cfg.apk_filename || 'TonygistsKeep.apk',
+          }
+        : null;
+
       if (!valid) {
-        return json({ active: false, config: null }, 200, { 'Cache-Control': 'no-store' });
+        return json({ active: false, config: null, release: null }, 200, { 'Cache-Control': 'no-store' });
       }
       return json(
         {
           active: true,
+          release: releaseObj,
           config: {
-            appName: cfg.app_name || 'Tonygists Keep',
-            appVersion: cfg.app_version || '1.0.0',
-            versionCode: cfg.version_code || 1,
-            fileSizeBytes: cfg.file_size_bytes || 0,
-            releaseDate: cfg.release_date || '',
-            releaseNotes: cfg.release_notes || '',
-            downloadSource: cfg.download_source,
-            downloadEndpoint: '/api/android-app/download',
-            buttonText: cfg.button_text || 'Download Tonygists Keep for Android',
+            appName: releaseObj!.appName,
+            appVersion: releaseObj!.version,
+            versionCode: releaseObj!.versionCode,
+            fileSizeBytes: releaseObj!.fileSize,
+            releaseDate: releaseObj!.releaseDate,
+            releaseNotes: releaseObj!.releaseNotes,
+            downloadSource: releaseObj!.sourceType,
+            downloadEndpoint: '/api/download/apk',
+            buttonText: releaseObj!.buttonText,
             updatedAt: cfg.updated_at,
           },
         },
@@ -442,7 +473,7 @@ export default {
       );
     }
 
-    if (pathname === '/api/android-app/download' && request.method === 'GET') {
+    if ((pathname === '/api/android-app/download' || pathname === '/api/download/apk') && request.method === 'GET') {
       const cfg = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
       if (!cfg || !cfg.is_active) {
         return json({ error: 'Tonygists Keep Android download is currently unavailable.' }, 404);
@@ -513,36 +544,59 @@ export default {
     }
 
     // ---------- ADMIN ANDROID DOWNLOAD MANAGEMENT ----------
-    if (pathname.startsWith('/api/admin/android-app')) {
+    if (pathname.startsWith('/api/admin/apk') || pathname.startsWith('/api/admin/android-app')) {
       if (!user) return json({ error: 'Authentication required' }, 401);
       if (!isAuthorizedAdmin(user)) {
         return json({ error: 'Administrator access restricted to tonygists@gmail.com' }, 403);
       }
 
-      if (pathname === '/api/admin/android-app' && request.method === 'GET') {
+      if ((pathname === '/api/admin/apk' || pathname === '/api/admin/android-app') && request.method === 'GET') {
         const cfg = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
         const rel = await env.DB.prepare(
           'SELECT id, app_version, version_code, file_size_bytes, download_source, apk_filename, download_url, release_notes, is_active, created_at FROM android_app_releases ORDER BY created_at DESC LIMIT 12'
         ).all<any>();
         const analytics = await getAnalytics(env.DB, cfg);
+        const releaseData = cfg
+          ? {
+              appName: cfg.app_name,
+              version: cfg.app_version,
+              versionCode: cfg.version_code,
+              fileSize: cfg.file_size_bytes,
+              releaseDate: cfg.release_date,
+              releaseNotes: cfg.release_notes,
+              sourceType: cfg.download_source,
+              downloadUrl: cfg.download_url,
+              filename: cfg.apk_filename,
+              hasUploadedFile: Boolean(cfg.r2_object_key),
+              buttonText: cfg.button_text,
+              isActive: Boolean(cfg.is_active),
+              downloadsCount: analytics.totalDownloads,
+              downloadsToday: analytics.downloadsToday,
+              downloadsWeek: analytics.downloadsThisWeek,
+              downloadsMonth: analytics.downloadsThisMonth,
+              updatedAt: cfg.updated_at,
+            }
+          : null;
+
         return json(
           {
-            config: cfg
+            release: releaseData,
+            config: releaseData
               ? {
-                  appName: cfg.app_name,
-                  appVersion: cfg.app_version,
-                  versionCode: cfg.version_code,
-                  fileSizeBytes: cfg.file_size_bytes,
-                  releaseDate: cfg.release_date,
-                  releaseNotes: cfg.release_notes,
-                  downloadSource: cfg.download_source,
-                  downloadUrl: cfg.download_url,
-                  apkFilename: cfg.apk_filename,
-                  hasUploadedApk: Boolean(cfg.r2_object_key),
-                  buttonText: cfg.button_text,
-                  isActive: Boolean(cfg.is_active),
+                  appName: releaseData.appName,
+                  appVersion: releaseData.version,
+                  versionCode: releaseData.versionCode,
+                  fileSizeBytes: releaseData.fileSize,
+                  releaseDate: releaseData.releaseDate,
+                  releaseNotes: releaseData.releaseNotes,
+                  downloadSource: releaseData.sourceType,
+                  downloadUrl: releaseData.downloadUrl,
+                  apkFilename: releaseData.filename,
+                  hasUploadedApk: releaseData.hasUploadedFile,
+                  buttonText: releaseData.buttonText,
+                  isActive: releaseData.isActive,
                   uploadedAt: cfg.uploaded_at,
-                  updatedAt: cfg.updated_at,
+                  updatedAt: releaseData.updatedAt,
                 }
               : null,
             releases: (rel.results || []).map((r) => ({
@@ -564,24 +618,24 @@ export default {
         );
       }
 
-      if (pathname === '/api/admin/android-app' && request.method === 'PUT') {
+      if ((pathname === '/api/admin/apk' || pathname === '/api/admin/android-app') && (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH')) {
         const body = (await request.json().catch(() => ({}))) as any;
         const existing = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
 
-        const downloadSource = body.downloadSource === 'apk' ? 'apk' : 'url';
+        const downloadSource = (body.downloadSource || body.sourceType) === 'apk' || (body.downloadSource || body.sourceType) === 'upload' ? 'apk' : 'url';
         const appName = String(body.appName || existing?.app_name || 'Tonygists Keep').trim().slice(0, 80) || 'Tonygists Keep';
-        const appVersion = String(body.appVersion || existing?.app_version || '1.0.0').trim().slice(0, 40);
+        const appVersion = String(body.version || body.appVersion || existing?.app_version || '1.0.0').trim().slice(0, 40);
         const versionCode = Math.max(1, parseInt(String(body.versionCode ?? existing?.version_code ?? 1), 10) || 1);
-        const releaseDate = String(body.releaseDate ?? existing?.release_date ?? '').trim().slice(0, 40);
+        const releaseDate = String(body.releaseDate ?? existing?.release_date ?? new Date().toISOString().slice(0, 10)).trim().slice(0, 40);
         const releaseNotes = String(body.releaseNotes ?? existing?.release_notes ?? '').trim().slice(0, 5000);
         const buttonText =
           String(body.buttonText || existing?.button_text || 'Download Tonygists Keep for Android')
             .trim()
             .slice(0, 80) || 'Download Tonygists Keep for Android';
-        const isActive = typeof body.isActive === 'boolean' ? body.isActive : Boolean(existing?.is_active);
+        const isActive = typeof body.isActive === 'boolean' ? body.isActive : Boolean(existing?.is_active ?? true);
 
         let downloadUrl = existing?.download_url || '';
-        let fileSizeBytes = Number(body.fileSizeBytes ?? existing?.file_size_bytes ?? 0) || 0;
+        let fileSizeBytes = Number(body.fileSize ?? body.fileSizeBytes ?? existing?.file_size_bytes ?? 0) || 0;
 
         if (downloadSource === 'url') {
           const candidateUrl = body.downloadUrl !== undefined ? String(body.downloadUrl) : downloadUrl;
@@ -592,6 +646,7 @@ export default {
           } else {
             downloadUrl = '';
           }
+          if (!fileSizeBytes) fileSizeBytes = 14 * 1024 * 1024;
         } else {
           if (!existing?.r2_object_key) {
             return json({ error: 'Upload an APK file before activating Uploaded APK download mode.' }, 400);
@@ -600,6 +655,7 @@ export default {
         }
 
         const now = Date.now();
+        const releaseId = crypto.randomUUID();
         const statements = [
           env.DB.prepare(
             `INSERT INTO android_app_config
@@ -628,7 +684,7 @@ export default {
             downloadSource,
             downloadUrl,
             existing?.r2_object_key || '',
-            existing?.apk_filename || '',
+            body.filename || existing?.apk_filename || 'TonygistsKeep.apk',
             buttonText,
             isActive ? 1 : 0,
             existing?.uploaded_at || null,
@@ -643,17 +699,36 @@ export default {
             env.DB.prepare(
               `INSERT INTO android_app_releases (id, app_version, version_code, file_size_bytes, download_source, download_url, r2_object_key, apk_filename, release_notes, is_active, created_by, created_at)
                VALUES (?, ?, ?, ?, 'url', ?, '', '', ?, ?, ?, ?)`
-            ).bind(crypto.randomUUID(), appVersion, versionCode, fileSizeBytes, downloadUrl, releaseNotes, isActive ? 1 : 0, user.email, now)
+            ).bind(releaseId, appVersion, versionCode, fileSizeBytes, downloadUrl, releaseNotes, isActive ? 1 : 0, user.email, now)
           );
         }
 
         await env.DB.batch(statements);
         const updated = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
         const analytics = await getAnalytics(env.DB, updated);
-        return json({ ok: true, config: updated, analytics });
+        const releaseData = {
+          appName: updated.app_name,
+          version: updated.app_version,
+          versionCode: updated.version_code,
+          fileSize: updated.file_size_bytes,
+          releaseDate: updated.release_date,
+          releaseNotes: updated.release_notes,
+          sourceType: updated.download_source,
+          downloadUrl: updated.download_url,
+          filename: updated.apk_filename,
+          hasUploadedFile: Boolean(updated.r2_object_key),
+          buttonText: updated.button_text,
+          isActive: Boolean(updated.is_active),
+          downloadsCount: analytics.totalDownloads,
+          downloadsToday: analytics.downloadsToday,
+          downloadsWeek: analytics.downloadsThisWeek,
+          downloadsMonth: analytics.downloadsThisMonth,
+          updatedAt: updated.updated_at,
+        };
+        return json({ ok: true, releaseId, release: releaseData, config: releaseData, analytics });
       }
 
-      if (pathname === '/api/admin/android-app/upload' && request.method === 'POST') {
+      if ((pathname === '/api/admin/apk/upload' || pathname === '/api/admin/android-app/upload') && request.method === 'POST') {
         const rawFilename = decodeURIComponent(request.headers.get('x-apk-filename') || 'tonygists-keep.apk');
         if (!rawFilename.toLowerCase().endsWith('.apk')) {
           return json({ error: 'Only .apk files can be uploaded.' }, 400);
@@ -680,7 +755,7 @@ export default {
         };
 
         const appName = decodeH('x-app-name', existing?.app_name || 'Tonygists Keep').trim().slice(0, 80) || 'Tonygists Keep';
-        const appVersion = decodeH('x-app-version', existing?.app_version || '1.0.0').trim().slice(0, 40) || '1.0.0';
+        const appVersion = decodeH('x-app-version', existing?.version || existing?.app_version || '1.0.0').trim().slice(0, 40) || '1.0.0';
         const versionCode = Math.max(1, parseInt(decodeH('x-version-code', String(existing?.version_code ?? 1)), 10) || 1);
         const releaseDate = decodeH('x-release-date', new Date().toISOString().slice(0, 10)).trim().slice(0, 40);
         const releaseNotes = decodeH('x-release-notes', existing?.release_notes || '').trim().slice(0, 5000);
@@ -699,13 +774,14 @@ export default {
         });
 
         const now = Date.now();
+        const releaseId = crypto.randomUUID();
         const oldKey = existing?.r2_object_key || '';
         try {
           await env.DB.batch([
             env.DB.prepare(
               `INSERT INTO android_app_config
                 (id, app_name, app_version, version_code, file_size_bytes, release_date, release_notes, download_source, download_url, r2_object_key, apk_filename, button_text, is_active, uploaded_at, updated_by, updated_at)
-               VALUES ('active', ?, ?, ?, ?, ?, ?, 'apk', ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES ('active', ?, ?, ?, ?, ?, ?, 'apk', '', ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  app_name = excluded.app_name,
                  app_version = excluded.app_version,
@@ -728,7 +804,6 @@ export default {
               bytes.byteLength,
               releaseDate,
               releaseNotes,
-              existing?.download_url || '',
               newObjectKey,
               safeFilename,
               buttonText,
@@ -741,7 +816,7 @@ export default {
             env.DB.prepare(
               `INSERT INTO android_app_releases (id, app_version, version_code, file_size_bytes, download_source, download_url, r2_object_key, apk_filename, release_notes, is_active, created_by, created_at)
                VALUES (?, ?, ?, ?, 'apk', '', ?, ?, ?, ?, ?, ?)`
-            ).bind(crypto.randomUUID(), appVersion, versionCode, bytes.byteLength, newObjectKey, safeFilename, releaseNotes, isActive ? 1 : 0, user.email, now),
+            ).bind(releaseId, appVersion, versionCode, bytes.byteLength, newObjectKey, safeFilename, releaseNotes, isActive ? 1 : 0, user.email, now),
           ]);
         } catch (err: any) {
           await env.APK_BUCKET.delete(newObjectKey).catch(() => {});
@@ -754,10 +829,29 @@ export default {
 
         const updated = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
         const analytics = await getAnalytics(env.DB, updated);
-        return json({ ok: true, config: updated, analytics }, 201);
+        const releaseData = {
+          appName: updated.app_name,
+          version: updated.app_version,
+          versionCode: updated.version_code,
+          fileSize: updated.file_size_bytes,
+          releaseDate: updated.release_date,
+          releaseNotes: updated.release_notes,
+          sourceType: updated.download_source,
+          downloadUrl: updated.download_url,
+          filename: updated.apk_filename,
+          hasUploadedFile: Boolean(updated.r2_object_key),
+          buttonText: updated.button_text,
+          isActive: Boolean(updated.is_active),
+          downloadsCount: analytics.totalDownloads,
+          downloadsToday: analytics.downloadsToday,
+          downloadsWeek: analytics.downloadsThisWeek,
+          downloadsMonth: analytics.downloadsThisMonth,
+          updatedAt: updated.updated_at,
+        };
+        return json({ ok: true, releaseId, release: releaseData, config: releaseData, analytics }, 201);
       }
 
-      if (pathname === '/api/admin/android-app' && request.method === 'DELETE') {
+      if ((pathname === '/api/admin/apk' || pathname === '/api/admin/android-app') && request.method === 'DELETE') {
         const existing = await env.DB.prepare('SELECT r2_object_key FROM android_app_config WHERE id = ?').bind('active').first<any>();
         const now = Date.now();
         await env.DB.batch([
