@@ -8,6 +8,7 @@ import {
   Pencil,
   Settings,
   Smartphone,
+  Sparkles,
   Tag,
   Trash2,
   X,
@@ -27,6 +28,7 @@ interface SideDrawerProps {
   hasActiveApk?: boolean;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
+  onOpenPromoPoster: () => void;
 }
 
 export const SideDrawer: React.FC<SideDrawerProps> = ({
@@ -42,6 +44,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   hasActiveApk,
   onOpenAbout,
   onOpenSettings,
+  onOpenPromoPoster,
 }) => {
   const navBtnClass = (active: boolean) =>
     `w-full flex items-center gap-3.5 px-4 py-3 rounded-r-full text-sm font-medium transition-colors min-h-[44px] ${
@@ -195,6 +198,20 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
               <span>Download Android App</span>
             </a>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenPromoPoster();
+              onClose();
+            }}
+            className={navBtnClass(false)}
+          >
+            <Sparkles className="w-5 h-5 shrink-0 text-amber-500" />
+            <span className="font-semibold bg-gradient-to-r from-amber-500 to-amber-600 bg-clip-text text-transparent">
+              Android App Promo Poster
+            </span>
+          </button>
 
           <button
             type="button"

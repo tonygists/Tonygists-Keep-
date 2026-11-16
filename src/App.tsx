@@ -14,6 +14,7 @@ import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
+import { PromoPosterModal } from './components/PromoPosterModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SharedNoteView } from './components/SharedNoteView';
 import { SideDrawer } from './components/SideDrawer';
@@ -99,6 +100,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [adminApkOpen, setAdminApkOpen] = useState(false);
+  const [promoPosterOpen, setPromoPosterOpen] = useState(false);
   const [hasActiveApk, setHasActiveApk] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -775,6 +777,7 @@ export default function App() {
         hasActiveApk={hasActiveApk}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenPromoPoster={() => setPromoPosterOpen(true)}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1102,6 +1105,9 @@ export default function App() {
 
       {/* About Modal */}
       <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />
+
+      {/* Android App Promo Poster Modal */}
+      <PromoPosterModal isOpen={promoPosterOpen} onClose={() => setPromoPosterOpen(false)} />
 
       {/* Subtle Toast Banner */}
       {toastMessage && (
