@@ -99,12 +99,19 @@ export const AdminApkManagerModal: React.FC<AdminApkManagerModalProps> = ({
   };
 
   useEffect(() => {
-    if (isOpen) {
-      setSuccess(null);
-      setSelectedFile(null);
-      setUploadProgress(null);
-      loadData();
-    }
+    if (!isOpen) return;
+    setSuccess(null);
+    setSelectedFile(null);
+    setUploadProgress(null);
+    loadData();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -214,8 +221,14 @@ export const AdminApkManagerModal: React.FC<AdminApkManagerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
-      <div className="w-full max-w-3xl max-h-[92vh] rounded-3xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-3xl max-h-[92vh] rounded-3xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-5 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-3 min-w-0">

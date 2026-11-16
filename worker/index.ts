@@ -122,10 +122,10 @@ function validateHttpsUrl(raw: string): { ok: true; url: string } | { ok: false;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { ok: false, error: 'Enter a valid HTTPS download URL.' };
+    return { ok: false, error: 'Enter a valid HTTPS or HTTP download URL.' };
   }
-  if (parsed.protocol !== 'https:') {
-    return { ok: false, error: 'Only secure HTTPS download URLs are permitted.' };
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Download URL must start with https:// or http://' };
   }
   const host = parsed.hostname.toLowerCase();
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
