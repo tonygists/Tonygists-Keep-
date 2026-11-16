@@ -15,15 +15,7 @@ interface ApkReleaseInfo {
   filename: string;
 }
 
-interface AndroidDownloadCardProps {
-  onOpenAdminApk?: () => void;
-  userEmail?: string;
-}
-
-export const AndroidDownloadCard: React.FC<AndroidDownloadCardProps> = ({
-  onOpenAdminApk,
-  userEmail,
-}) => {
+export const AndroidDownloadCard: React.FC = () => {
   const [release, setRelease] = useState<ApkReleaseInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [showInstructions, setShowInstructions] = useState(false);
@@ -123,16 +115,6 @@ export const AndroidDownloadCard: React.FC<AndroidDownloadCardProps> = ({
               <Download className="w-4 h-4" />
               <span>{release.buttonText || 'Download Tonygists Keep for Android'}</span>
             </button>
-            {onOpenAdminApk && (
-              <button
-                type="button"
-                onClick={onOpenAdminApk}
-                className="w-full py-2.5 px-4 rounded-2xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-white font-semibold text-xs flex items-center justify-center gap-2 transition shadow"
-              >
-                <Smartphone className="w-4 h-4" />
-                <span>Upload / Manage APK (Admin)</span>
-              </button>
-            )}
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               Released {release.releaseDate || 'Recent'}
             </p>

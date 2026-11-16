@@ -39,7 +39,7 @@ export const FloatingAddFab: React.FC<FloatingAddFabProps> = ({ onCreateNote }) 
         />
       )}
 
-      <div className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] right-4 sm:bottom-8 sm:right-8 z-40 flex flex-col items-end gap-3">
+      <div className="fixed bottom-5 right-5 sm:bottom-8 sm:right-8 z-40 flex flex-col items-end gap-3">
         {expanded && (
           <div className="flex flex-col items-end gap-2.5 mb-1">
             {options.map((opt) => (

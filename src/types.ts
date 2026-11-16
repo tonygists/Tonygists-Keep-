@@ -53,7 +53,6 @@ export interface Note {
   createdAt: number;
   updatedAt: number;
   hasPendingWrites?: boolean;
-  isDraft?: boolean;
 }
 
 export interface UserPreferences {
@@ -78,56 +77,112 @@ export interface EntitlementState {
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'error';
 
-export interface PublicAndroidAppConfig {
-  appName: string;
-  appVersion: string;
-  versionCode: number;
-  fileSizeBytes: number;
-  releaseDate: string;
-  releaseNotes: string;
-  downloadSource: 'url' | 'apk';
-  downloadEndpoint: string;
-  buttonText: string;
-  updatedAt: number;
-}
+export type EligibilityStatus =
+  | 'disconnected'
+  | 'eligible'
+  | 'ineligible_personal'
+  | 'scope_denied'
+  | 'api_disabled'
+  | 'unauthorized';
 
-export interface AdminAndroidAppConfig {
-  appName: string;
-  appVersion: string;
-  versionCode: number;
-  fileSizeBytes: number;
-  releaseDate: string;
-  releaseNotes: string;
-  downloadSource: 'url' | 'apk';
-  downloadUrl: string;
-  apkFilename: string;
-  hasUploadedApk: boolean;
-  buttonText: string;
-  isActive: boolean;
-  uploadedAt: number | null;
-  updatedAt: number;
-}
+export type SyncDirection = 'both' | 'keep_to_app' | 'app_to_keep';
 
-export interface AndroidAppRelease {
+export interface GoogleConnectionStatus {
   id: string;
-  appVersion: string;
-  versionCode: number;
-  fileSizeBytes: number;
-  downloadSource: 'url' | 'apk';
-  apkFilename: string;
-  downloadUrl: string;
-  releaseNotes: string;
-  isActive: boolean;
+  userId: string;
+  googleEmail: string;
+  accountDomain: string;
+  eligibilityStatus: EligibilityStatus;
+  eligibilityReason: string;
+  scopes: string[];
+  autoSyncEnabled: boolean;
+  syncFrequencyMinutes: number;
+  syncDirection: SyncDirection;
+  lastSyncAt: number | null;
+  lastError: string;
+  pendingChangesCount: number;
+  connectedAt: number;
+  updatedAt: number;
+}
+
+export interface EligibilityResult {
+  eligible: boolean;
+  status: EligibilityStatus;
+  reason: string;
+  googleEmail: string;
+  accountDomain: string;
+  scopes: string[];
+}
+
+export interface InspectionPreviewItem {
+  externalName: string;
+  title: string;
+  isChecklist: boolean;
+  previewText: string;
+  checklistCount: number;
+  attachmentCount: number;
+  alreadyImported: boolean;
+  localNoteId?: string;
+  updatedAt: number;
+}
+
+export interface ImportInspectionSummary {
+  totalFound: number;
+  textNotes: number;
+  checklistNotes: number;
+  attachmentsCount: number;
+  alreadyImportedCount: number;
+  items: InspectionPreviewItem[];
+}
+
+export interface SyncLogRecord {
+  id: string;
+  userId: string;
+  direction: string;
+  action: string;
+  status: 'success' | 'partial' | 'error';
+  notesProcessed: number;
+  notesImported: number;
+  notesPushed: number;
+  conflictsDetected: number;
+  failuresCount: number;
+  details: Record<string, any>;
+  startedAt: number;
+  finishedAt: number;
+}
+
+export interface ImportHistoryRecord {
+  id: string;
+  userId: string;
+  source: 'google_keep_api' | 'google_takeout';
+  filename: string;
+  totalFound: number;
+  importedCount: number;
+  skippedDuplicates: number;
+  failedCount: number;
+  failures: Array<{ externalName: string; title: string; error: string }>;
   createdAt: number;
 }
 
-export interface AndroidDownloadAnalytics {
-  totalDownloads: number;
-  downloadsToday: number;
-  downloadsThisWeek: number;
-  downloadsThisMonth: number;
-  activeVersion: string | null;
-  fileSizeBytes: number;
-  lastUploadAt: number | null;
-  statusLabel: string;
+export interface ConflictRecord {
+  id: string;
+  userId: string;
+  localNoteId: string;
+  externalKeepName: string;
+  title: string;
+  localSnapshot: Note;
+  remoteSnapshot: {
+    externalName: string;
+    title: string;
+    content: string;
+    checklist: ChecklistItem[];
+    isInTrash: boolean;
+    updatedAt: number;
+  };
+  localUpdatedAt: number;
+  remoteUpdatedAt: number;
+  status: 'unresolved' | 'resolved_local' | 'resolved_keep' | 'resolved_both';
+  resolutionNote: string;
+  resolvedAt: number | null;
+  createdAt: number;
 }

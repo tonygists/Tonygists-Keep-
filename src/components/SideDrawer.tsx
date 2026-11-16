@@ -2,12 +2,11 @@ import React from 'react';
 import {
   Archive,
   Bell,
-  Download,
+  CloudCog,
   Info,
   Lightbulb,
   Pencil,
   Settings,
-  Smartphone,
   Tag,
   Trash2,
   X,
@@ -22,11 +21,10 @@ interface SideDrawerProps {
   labels: string[];
   onSelectSection: (section: NavSection, labelName?: string) => void;
   onOpenEditLabels: () => void;
+  onOpenConnectKeep: () => void;
+  unresolvedConflictsCount?: number;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
-  isAdmin?: boolean;
-  onOpenAdminAndroid?: () => void;
-  androidDownloadEndpoint?: string | null;
 }
 
 export const SideDrawer: React.FC<SideDrawerProps> = ({
@@ -37,30 +35,29 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   labels,
   onSelectSection,
   onOpenEditLabels,
+  onOpenConnectKeep,
+  unresolvedConflictsCount = 0,
   onOpenAbout,
   onOpenSettings,
-  isAdmin = false,
-  onOpenAdminAndroid,
-  androidDownloadEndpoint = null,
 }) => {
   const navBtnClass = (active: boolean) =>
-    `w-full flex items-center gap-3.5 px-4 py-3 rounded-r-full text-sm font-medium transition-colors min-h-[44px] text-left ${
+    `w-full flex items-center gap-3.5 px-4 py-3 rounded-r-full text-sm font-medium transition-colors min-h-[44px] ${
       active
         ? 'bg-purple-100 text-purple-900 dark:bg-purple-900/40 dark:text-purple-100 font-semibold'
         : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
     }`;
 
   const content = (
-    <div className="flex flex-col h-full bg-white dark:bg-[#171920] text-slate-900 dark:text-slate-100 select-none pb-[env(safe-area-inset-bottom)]">
-      <div className="flex items-center justify-between px-4 py-4 border-b border-slate-100 dark:border-slate-800 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
+    <div className="flex flex-col h-full bg-white dark:bg-[#171920] text-slate-900 dark:text-slate-100 select-none">
+      <div className="flex items-center justify-between px-4 py-4 border-b border-slate-100 dark:border-slate-800">
+        <div className="flex items-center gap-3">
           <img
             src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
             alt="Tonygists Keep"
             referrerPolicy="no-referrer"
-            className="w-8 h-8 rounded-lg object-cover shrink-0"
+            className="w-8 h-8 rounded-lg object-cover"
           />
-          <span className="font-display text-lg font-bold tracking-tight truncate">
+          <span className="font-display text-lg font-bold tracking-tight">
             Tonygists Keep
           </span>
         </div>
@@ -68,7 +65,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close navigation menu"
-          className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+          className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800"
         >
           <X className="w-5 h-5" />
         </button>
@@ -171,31 +168,22 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
         </div>
 
         <div className="my-2 border-t border-slate-100 dark:border-slate-800 pt-2">
-          {isAdmin && onOpenAdminAndroid && (
-            <button
-              type="button"
-              onClick={() => {
-                onOpenAdminAndroid();
-                onClose();
-              }}
-              className={navBtnClass(false)}
-            >
-              <Smartphone className="w-5 h-5 shrink-0 text-orange-500" />
-              <span className="leading-snug">Android App Download Management</span>
-            </button>
-          )}
-
-          {androidDownloadEndpoint && (
-            <a
-              href={androidDownloadEndpoint}
-              download
-              onClick={onClose}
-              className={navBtnClass(false)}
-            >
-              <Download className="w-5 h-5 shrink-0 text-orange-500" />
-              <span>Get Android App</span>
-            </a>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              onOpenConnectKeep();
+              onClose();
+            }}
+            className={navBtnClass(false)}
+          >
+            <CloudCog className="w-5 h-5 shrink-0 text-orange-500" />
+            <span className="flex-1 text-left">Connect Google Keep</span>
+            {unresolvedConflictsCount > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-orange-500 text-white">
+                {unresolvedConflictsCount}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -238,7 +226,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             onClick={onClose}
             aria-hidden="true"
           />
-          <aside className="relative w-72 max-w-[85vw] h-[100dvh] shadow-2xl z-10">
+          <aside className="relative w-72 max-w-[82vw] h-full shadow-2xl z-10">
             {content}
           </aside>
         </div>
