@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { db, UPLOADS_DIR } from './db';
+import { deleteR2ObjectAndVerify, isR2S3Configured } from './r2Client';
 
 export interface QueuedCleanupTarget {
   attachmentId: string;
@@ -45,6 +46,19 @@ export function extractStorageKeyFromUrl(uri: string): string | null {
   return null;
 }
 
+function isObjectReferencedElsewhere(objectKey: string, excludingAttachmentId: string, excludingNoteId: string): boolean {
+  if (!objectKey) return false;
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM note_attachments
+       WHERE (r2_object_key = ? OR thumbnail_r2_key = ?)
+         AND id != ?
+         AND note_id != ?`
+    )
+    .get(objectKey, objectKey, excludingAttachmentId || '', excludingNoteId || '') as { c: number };
+  return (row?.c || 0) > 0;
+}
+
 export function deleteLocalObjectAndVerify(
   objectKey: string,
   simulateFailureKeys?: Set<string>
@@ -59,7 +73,6 @@ export function deleteLocalObjectAndVerify(
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
-    // Verify the object no longer exists on storage
     if (fs.existsSync(filePath)) {
       return { ok: false, error: `Verification failed: ${objectKey} still present on storage` };
     }
@@ -67,6 +80,23 @@ export function deleteLocalObjectAndVerify(
   } catch (err: any) {
     return { ok: false, error: err?.message || `Failed to delete ${objectKey}` };
   }
+}
+
+export async function deleteObjectAndVerify(
+  objectKey: string,
+  simulateFailureKeys?: Set<string>
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!objectKey) return { ok: true };
+  if (simulateFailureKeys && simulateFailureKeys.has(objectKey)) {
+    return { ok: false, error: `Simulated R2 deletion failure for ${objectKey}` };
+  }
+
+  if (isR2S3Configured()) {
+    const r2Res = await deleteR2ObjectAndVerify(objectKey);
+    if (!r2Res.ok) return r2Res;
+  }
+
+  return deleteLocalObjectAndVerify(objectKey, simulateFailureKeys);
 }
 
 export function collectNoteAttachmentsForCleanup(
@@ -106,7 +136,6 @@ export function collectNoteAttachmentsForCleanup(
     }
   }
 
-  // Also resolve any attachment URLs passed from Firestore that might belong to this user
   for (const url of extraUrls) {
     const v2Match = String(url).match(/\/api\/attachments\/([^/?#]+)/);
     if (v2Match) {
@@ -147,13 +176,13 @@ export function collectNoteAttachmentsForCleanup(
   return Array.from(byKey.values());
 }
 
-export function enqueueAndExecuteR2Cleanup(params: {
+export async function enqueueAndExecuteR2Cleanup(params: {
   uid: string;
   noteId: string;
   targets: QueuedCleanupTarget[];
   reason: 'note_deleted' | 'attachment_deleted' | 'trash_emptied' | 'trash_expired';
   simulateFailureKeys?: Set<string>;
-}): CleanupExecutionResult {
+}): Promise<CleanupExecutionResult> {
   const { uid, noteId, targets, reason, simulateFailureKeys } = params;
   const now = Date.now();
   const auditId = crypto.randomUUID();
@@ -175,7 +204,6 @@ export function enqueueAndExecuteR2Cleanup(params: {
     };
   }
 
-  // Step 1: Durably enqueue all object keys BEFORE attempting deletion
   const insertQueue = db.prepare(
     `INSERT INTO r2_cleanup_queue (id, user_id, note_id, attachment_id, r2_object_key, thumbnail_r2_key, reason, status, attempts, last_error, next_retry_at, verified_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, NULL, ?, ?)`
@@ -204,37 +232,46 @@ export function enqueueAndExecuteR2Cleanup(params: {
   });
   enqueueTx();
 
-  // Step 2: Execute deletion & verify each object is actually removed
   let deletedCount = 0;
   let failedCount = 0;
   const failures: Array<{ r2ObjectKey: string; error: string }> = [];
 
   for (const item of queueEntries) {
-    const mainRes = deleteLocalObjectAndVerify(item.r2ObjectKey, simulateFailureKeys);
-    const thumbRes = item.thumbnailR2Key
-      ? deleteLocalObjectAndVerify(item.thumbnailR2Key, simulateFailureKeys)
-      : ({ ok: true } as const);
+    const referencedMain = isObjectReferencedElsewhere(item.r2ObjectKey, item.attachmentId, noteId);
+    const referencedThumb = item.thumbnailR2Key
+      ? isObjectReferencedElsewhere(item.thumbnailR2Key, item.attachmentId, noteId)
+      : false;
+
+    const mainRes = referencedMain
+      ? ({ ok: true } as const)
+      : await deleteObjectAndVerify(item.r2ObjectKey, simulateFailureKeys);
+    const thumbRes =
+      item.thumbnailR2Key && !referencedThumb
+        ? await deleteObjectAndVerify(item.thumbnailR2Key, simulateFailureKeys)
+        : ({ ok: true } as const);
 
     const stepTime = Date.now();
     if (mainRes.ok && thumbRes.ok) {
       deletedCount += 1;
       db.prepare(
         `UPDATE r2_cleanup_queue
-         SET status = 'verified_deleted', attempts = attempts + 1, last_error = '', verified_at = ?, updated_at = ?
+         SET status = 'verified_deleted', attempts = attempts + 1, last_error = ?, verified_at = ?, updated_at = ?
          WHERE id = ?`
-      ).run(stepTime, stepTime, item.queueId);
+      ).run(referencedMain ? 'skipped_referenced_elsewhere' : '', stepTime, stepTime, item.queueId);
 
-      // Remove metadata ONLY after physical deletion is verified
       if (item.attachmentId) {
         db.prepare('DELETE FROM note_attachments WHERE id = ? AND user_id = ?').run(
           item.attachmentId,
           uid
         );
+        db.prepare('DELETE FROM attachment_public_urls WHERE attachment_id = ?').run(item.attachmentId);
+      } else {
+        db.prepare('DELETE FROM note_attachments WHERE r2_object_key = ? AND user_id = ? AND note_id = ?').run(
+          item.r2ObjectKey,
+          uid,
+          noteId
+        );
       }
-      db.prepare('DELETE FROM note_attachments WHERE r2_object_key = ? AND user_id = ?').run(
-        item.r2ObjectKey,
-        uid
-      );
       db.prepare('DELETE FROM media_objects WHERE storage_key = ? AND uid = ?').run(
         item.r2ObjectKey,
         uid
@@ -244,7 +281,7 @@ export function enqueueAndExecuteR2Cleanup(params: {
       const errMsg = !mainRes.ok ? mainRes.error : !thumbRes.ok ? thumbRes.error : 'Unknown deletion error';
       failures.push({ r2ObjectKey: item.r2ObjectKey, error: errMsg });
 
-      const retryDelayMs = 15_000; // Initial fast retry backoff
+      const retryDelayMs = 15_000;
       db.prepare(
         `UPDATE r2_cleanup_queue
          SET status = 'retrying', attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ?
@@ -281,12 +318,12 @@ export function enqueueAndExecuteR2Cleanup(params: {
   };
 }
 
-export function processPendingR2CleanupQueue(options?: {
+export async function processPendingR2CleanupQueue(options?: {
   uid?: string;
   forceNow?: boolean;
   simulateFailureKeys?: Set<string>;
   limit?: number;
-}): { processed: number; verifiedDeleted: number; stillFailing: number } {
+}): Promise<{ processed: number; verifiedDeleted: number; stillFailing: number }> {
   const now = Date.now();
   const limit = options?.limit ?? 50;
 
@@ -310,30 +347,41 @@ export function processPendingR2CleanupQueue(options?: {
   let stillFailing = 0;
 
   for (const row of rows) {
-    const mainRes = deleteLocalObjectAndVerify(row.r2_object_key, options?.simulateFailureKeys);
-    const thumbRes = row.thumbnail_r2_key
-      ? deleteLocalObjectAndVerify(row.thumbnail_r2_key, options?.simulateFailureKeys)
-      : ({ ok: true } as const);
+    const referencedMain = isObjectReferencedElsewhere(row.r2_object_key, row.attachment_id, row.note_id);
+    const referencedThumb = row.thumbnail_r2_key
+      ? isObjectReferencedElsewhere(row.thumbnail_r2_key, row.attachment_id, row.note_id)
+      : false;
+
+    const mainRes = referencedMain
+      ? ({ ok: true } as const)
+      : await deleteObjectAndVerify(row.r2_object_key, options?.simulateFailureKeys);
+    const thumbRes =
+      row.thumbnail_r2_key && !referencedThumb
+        ? await deleteObjectAndVerify(row.thumbnail_r2_key, options?.simulateFailureKeys)
+        : ({ ok: true } as const);
 
     const stepTime = Date.now();
     if (mainRes.ok && thumbRes.ok) {
       verifiedDeleted += 1;
       db.prepare(
         `UPDATE r2_cleanup_queue
-         SET status = 'verified_deleted', attempts = attempts + 1, last_error = '', verified_at = ?, updated_at = ?
+         SET status = 'verified_deleted', attempts = attempts + 1, last_error = ?, verified_at = ?, updated_at = ?
          WHERE id = ?`
-      ).run(stepTime, stepTime, row.id);
+      ).run(referencedMain ? 'skipped_referenced_elsewhere' : '', stepTime, stepTime, row.id);
 
       if (row.attachment_id) {
         db.prepare('DELETE FROM note_attachments WHERE id = ? AND user_id = ?').run(
           row.attachment_id,
           row.user_id
         );
+        db.prepare('DELETE FROM attachment_public_urls WHERE attachment_id = ?').run(row.attachment_id);
+      } else {
+        db.prepare('DELETE FROM note_attachments WHERE r2_object_key = ? AND user_id = ? AND note_id = ?').run(
+          row.r2_object_key,
+          row.user_id,
+          row.note_id
+        );
       }
-      db.prepare('DELETE FROM note_attachments WHERE r2_object_key = ? AND user_id = ?').run(
-        row.r2_object_key,
-        row.user_id
-      );
       db.prepare('DELETE FROM media_objects WHERE storage_key = ? AND uid = ?').run(
         row.r2_object_key,
         row.user_id

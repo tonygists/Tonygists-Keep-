@@ -34,6 +34,11 @@ export interface Env {
   APK_BUCKET: R2Bucket;
   ASSETS: Fetcher;
   GEMINI_API_KEY?: string;
+  PAYSTACK_SECRET_KEY?: string;
+  PAYSTACK_PUBLIC_KEY?: string;
+  PAYSTACK_PLAN_CODE?: string;
+  R2_PUBLIC_URL?: string;
+  ADMIN_PIN_HASHES?: string;
 }
 
 interface FirebaseIdentity {
@@ -46,6 +51,16 @@ interface FirebaseIdentity {
 
 const ADMIN_EMAIL = 'tonygists@gmail.com';
 const DEFAULT_LABELS = ['Personal', 'Work', 'Ideas', 'Shopping'];
+const PREMIUM_PRICE_KOBO = 100000;
+const PREMIUM_PRICE_NGN = 1000;
+const ADMIN_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const PIN_LOCKOUT_THRESHOLD = 5;
+const PIN_LOCKOUT_MS = 15 * 60 * 1000;
+const DEFAULT_PIN_HASHES: Array<{ slot: string; hash: string }> = [
+  { slot: 'pin_slot_1', hash: 'd86b8a0d815f9d563f45bc725e617e8a1bcbe646b9fe7c91630d362276dc51ed' },
+  { slot: 'pin_slot_2', hash: 'ff7b6af86f8c7d9401bd7ad12a06df490e118bf7edcb448d98d1709b531df5f7' },
+  { slot: 'pin_slot_3', hash: '232f142fd9dd884e70819f559d3d9e3edade5f182db046f2056b8996d01c1571' },
+];
 
 const FIREBASE_JWKS = createRemoteJWKSet(
   new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
@@ -59,7 +74,7 @@ function json(data: unknown, status = 200, extraHeaders: Record<string, string> 
       'X-Content-Type-Options': 'nosniff',
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Session, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active',
       ...extraHeaders,
     },
   });
@@ -147,6 +162,132 @@ async function sha256Hex(input: string): Promise<string> {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+async function hmacSha512Hex(secret: string, data: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-512' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, data as BufferSource);
+  return Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getWorkerR2PublicBase(env: Env): string {
+  return String(env.R2_PUBLIC_URL || 'https://download.tonygists.name.ng').trim().replace(/\/+$/, '');
+}
+
+function buildWorkerR2PublicUrl(env: Env, key: string): string {
+  return `${getWorkerR2PublicBase(env)}/${key.replace(/^\/+/, '')}`;
+}
+
+async function resolveWorkerUserAccess(env: Env, user: FirebaseIdentity, adminSessionToken = '') {
+  const now = Date.now();
+  const isAdminEmail =
+    Boolean(user.emailVerified) && user.email.trim().toLowerCase() === ADMIN_EMAIL;
+
+  let isAdminPinSession = false;
+  if (adminSessionToken) {
+    const tokenHash = await sha256Hex(adminSessionToken);
+    const sess = await env.DB.prepare(
+      `SELECT id FROM admin_sessions WHERE user_id = ? AND token_hash = ? AND is_active = 1 AND expires_at > ? LIMIT 1`
+    )
+      .bind(user.uid, tokenHash, now)
+      .first<any>()
+      .catch(() => null);
+    if (sess) isAdminPinSession = true;
+  }
+
+  const latestSub = await env.DB.prepare(
+    `SELECT * FROM subscriptions WHERE user_id = ? AND status != 'pending' ORDER BY updated_at DESC LIMIT 1`
+  )
+    .bind(user.uid)
+    .first<any>()
+    .catch(() => null);
+
+  let isSubscriptionActive = Boolean(
+    latestSub &&
+      (latestSub.status === 'active' || latestSub.status === 'non_renewing') &&
+      Number(latestSub.expiration_date || 0) > now
+  );
+
+  if (
+    latestSub &&
+    (latestSub.status === 'active' || latestSub.status === 'non_renewing') &&
+    Number(latestSub.expiration_date || 0) > 0 &&
+    Number(latestSub.expiration_date || 0) <= now
+  ) {
+    await env.DB.prepare(`UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE id = ?`)
+      .bind(now, latestSub.id)
+      .run()
+      .catch(() => {});
+    isSubscriptionActive = false;
+    latestSub.status = 'expired';
+  }
+
+  const isAdmin = isAdminEmail || isAdminPinSession;
+  const tier = isAdmin ? 'admin' : isSubscriptionActive ? 'premium' : 'free';
+  const hasPremiumAccess = isAdmin || isSubscriptionActive;
+
+  await env.DB.prepare(
+    `INSERT INTO user_accounts (uid, email, name, role, has_premium_access, admin_pin_verified, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(uid) DO UPDATE SET
+       email = COALESCE(NULLIF(excluded.email, ''), user_accounts.email),
+       name = COALESCE(NULLIF(excluded.name, ''), user_accounts.name),
+       role = excluded.role,
+       has_premium_access = excluded.has_premium_access,
+       admin_pin_verified = excluded.admin_pin_verified,
+       updated_at = excluded.updated_at`
+  )
+    .bind(user.uid, user.email || '', user.name || '', tier, hasPremiumAccess ? 1 : 0, isAdminPinSession ? 1 : 0, now, now)
+    .run()
+    .catch(() => {});
+
+  return {
+    tier,
+    hasPremiumAccess,
+    isAdmin,
+    isAdminEmail,
+    isAdminPinSession,
+    label: isAdmin
+      ? isAdminEmail
+        ? 'Admin · Permanent Premium Access'
+        : 'Admin PIN · Permanent Premium Access'
+      : isSubscriptionActive
+        ? latestSub.status === 'non_renewing'
+          ? 'Premium (Cancels at Period End)'
+          : 'Premium · ₦1,000/month'
+        : 'Free Plan (Text, Drawing & Checklists)',
+    currentPeriodEndMs: isSubscriptionActive ? Number(latestSub.expiration_date) : null,
+    subscription: latestSub
+      ? {
+          status: latestSub.status,
+          planCode: latestSub.plan_code || '',
+          subscriptionCode: latestSub.paystack_subscription_code || '',
+          amountKobo: Number(latestSub.amount_kobo) || PREMIUM_PRICE_KOBO,
+          currency: latestSub.currency || 'NGN',
+          startDate: latestSub.start_date ? Number(latestSub.start_date) : null,
+          expirationDate: latestSub.expiration_date ? Number(latestSub.expiration_date) : null,
+          nextBillingDate: latestSub.next_billing_date ? Number(latestSub.next_billing_date) : null,
+          paymentReference: latestSub.payment_reference || '',
+        }
+      : null,
+  };
 }
 
 async function getAnalytics(db: D1Database, cfg: any) {
@@ -303,21 +444,30 @@ async function enqueueAndExecuteWorkerCleanup(
   const failures: Array<{ r2ObjectKey: string; error: string }> = [];
 
   for (const item of entries) {
-    const mainRes = await deleteR2ObjectAndVerify(env.APK_BUCKET, item.r2ObjectKey);
-    const thumbRes = item.thumbnailR2Key
-      ? await deleteR2ObjectAndVerify(env.APK_BUCKET, item.thumbnailR2Key)
-      : ({ ok: true } as const);
+    const referencedMain = await isWorkerObjectReferencedElsewhere(env, item.r2ObjectKey, item.attachmentId, noteId);
+    const referencedThumb = item.thumbnailR2Key
+      ? await isWorkerObjectReferencedElsewhere(env, item.thumbnailR2Key, item.attachmentId, noteId)
+      : false;
+
+    const mainRes = referencedMain
+      ? ({ ok: true } as const)
+      : await deleteR2ObjectAndVerify(env.APK_BUCKET, item.r2ObjectKey);
+    const thumbRes =
+      item.thumbnailR2Key && !referencedThumb
+        ? await deleteR2ObjectAndVerify(env.APK_BUCKET, item.thumbnailR2Key)
+        : ({ ok: true } as const);
 
     const stepTime = Date.now();
     if (mainRes.ok && thumbRes.ok) {
       deletedCount += 1;
       await env.DB.batch([
         env.DB.prepare(
-          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = '', verified_at = ?, updated_at = ? WHERE id = ?`
-        ).bind(stepTime, stepTime, item.queueId),
-        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR r2_object_key = ?) AND user_id = ?`).bind(
+          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = ?, verified_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(referencedMain ? 'skipped_referenced_elsewhere' : '', stepTime, stepTime, item.queueId),
+        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR (r2_object_key = ? AND note_id = ?)) AND user_id = ?`).bind(
           item.attachmentId || '__none__',
           item.r2ObjectKey,
+          noteId,
           uid
         ),
         env.DB.prepare(`DELETE FROM media_objects WHERE storage_key = ? AND uid = ?`).bind(item.r2ObjectKey, uid),
@@ -345,6 +495,35 @@ async function enqueueAndExecuteWorkerCleanup(
   return { auditId, noteId, expectedCount: targets.length, deletedCount, failedCount, verifiedClean, failures };
 }
 
+async function isWorkerObjectReferencedElsewhere(
+  env: Env,
+  objectKey: string,
+  excludingAttachmentId: string,
+  excludingNoteId: string
+): Promise<boolean> {
+  if (!objectKey) return false;
+  if (excludingAttachmentId) {
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM note_attachments
+       WHERE (r2_object_key = ? OR thumbnail_r2_key = ?)
+         AND id != ?`
+    )
+      .bind(objectKey, objectKey, excludingAttachmentId)
+      .first<{ c: number }>()
+      .catch(() => ({ c: 0 }));
+    return (row?.c || 0) > 0;
+  }
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM note_attachments
+     WHERE (r2_object_key = ? OR thumbnail_r2_key = ?)
+       AND note_id != ?`
+  )
+    .bind(objectKey, objectKey, excludingNoteId || '')
+    .first<{ c: number }>()
+    .catch(() => ({ c: 0 }));
+  return (row?.c || 0) > 0;
+}
+
 async function processWorkerCleanupQueue(env: Env, uid?: string, forceNow = false) {
   const now = Date.now();
   const stmt = uid
@@ -364,21 +543,30 @@ async function processWorkerCleanupQueue(env: Env, uid?: string, forceNow = fals
   let stillFailing = 0;
 
   for (const row of rows) {
-    const mainRes = await deleteR2ObjectAndVerify(env.APK_BUCKET, row.r2_object_key);
-    const thumbRes = row.thumbnail_r2_key
-      ? await deleteR2ObjectAndVerify(env.APK_BUCKET, row.thumbnail_r2_key)
-      : ({ ok: true } as const);
+    const referencedMain = await isWorkerObjectReferencedElsewhere(env, row.r2_object_key, row.attachment_id, row.note_id);
+    const referencedThumb = row.thumbnail_r2_key
+      ? await isWorkerObjectReferencedElsewhere(env, row.thumbnail_r2_key, row.attachment_id, row.note_id)
+      : false;
+
+    const mainRes = referencedMain
+      ? ({ ok: true } as const)
+      : await deleteR2ObjectAndVerify(env.APK_BUCKET, row.r2_object_key);
+    const thumbRes =
+      row.thumbnail_r2_key && !referencedThumb
+        ? await deleteR2ObjectAndVerify(env.APK_BUCKET, row.thumbnail_r2_key)
+        : ({ ok: true } as const);
     const stepTime = Date.now();
 
     if (mainRes.ok && thumbRes.ok) {
       verifiedDeleted += 1;
       await env.DB.batch([
         env.DB.prepare(
-          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = '', verified_at = ?, updated_at = ? WHERE id = ?`
-        ).bind(stepTime, stepTime, row.id),
-        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR r2_object_key = ?) AND user_id = ?`).bind(
+          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = ?, verified_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(referencedMain ? 'skipped_referenced_elsewhere' : '', stepTime, stepTime, row.id),
+        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR (r2_object_key = ? AND note_id = ?)) AND user_id = ?`).bind(
           row.attachment_id || '__none__',
           row.r2_object_key,
+          row.note_id,
           row.user_id
         ),
         env.DB.prepare(`DELETE FROM media_objects WHERE storage_key = ? AND uid = ?`).bind(row.r2_object_key, row.user_id),
@@ -408,7 +596,7 @@ export default {
         headers: {
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Session, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active',
         },
       });
     }
@@ -601,6 +789,93 @@ export default {
       });
     }
 
+    // ---------- PAYSTACK WEBHOOK (UNAUTHENTICATED, SIGNATURE-VERIFIED) ----------
+    if (pathname === '/api/billing/webhook' && request.method === 'POST') {
+      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      const sig = request.headers.get('x-paystack-signature') || '';
+      const rawBytes = new Uint8Array(await request.arrayBuffer());
+      if (!secretKey || !sig) {
+        return json({ error: 'Invalid Paystack webhook signature.' }, 401);
+      }
+      const expectedSig = await hmacSha512Hex(secretKey, rawBytes);
+      if (!timingSafeHexEqual(expectedSig, sig.trim().toLowerCase())) {
+        return json({ error: 'Invalid Paystack webhook signature.' }, 401);
+      }
+
+      const payload = JSON.parse(new TextDecoder().decode(rawBytes) || '{}') as any;
+      const event = String(payload?.event || '');
+      const data = payload?.data || {};
+      const now = Date.now();
+      const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+      const metaUserId = String(data?.metadata?.userId || '');
+      const email = String(data?.customer?.email || '').trim().toLowerCase();
+      const customerCode = String(data?.customer?.customer_code || '');
+      const subscriptionCode = String(data?.subscription_code || data?.subscription?.subscription_code || '');
+      const emailToken = String(data?.email_token || '');
+      const reference = String(data?.reference || '');
+      const planCode = String(data?.plan?.plan_code || '');
+
+      let userId = metaUserId;
+      if (!userId && reference) {
+        const r = await env.DB.prepare('SELECT user_id FROM subscriptions WHERE payment_reference = ?').bind(reference).first<any>();
+        if (r?.user_id) userId = r.user_id;
+      }
+      if (!userId && subscriptionCode) {
+        const r = await env.DB.prepare('SELECT user_id FROM subscriptions WHERE paystack_subscription_code = ?').bind(subscriptionCode).first<any>();
+        if (r?.user_id) userId = r.user_id;
+      }
+      if (!userId && email) {
+        const r = await env.DB.prepare('SELECT uid FROM user_accounts WHERE LOWER(email) = ? LIMIT 1').bind(email).first<any>();
+        if (r?.uid) userId = r.uid;
+      }
+
+      if (userId) {
+        if (event === 'charge.success' && Number(data.amount || 0) >= PREMIUM_PRICE_KOBO) {
+          const paidAt = data.paid_at ? new Date(data.paid_at).getTime() : now;
+          const exp = (Number.isFinite(paidAt) ? paidAt : now) + thirtyDaysMs;
+          const existing = reference
+            ? await env.DB.prepare('SELECT id FROM subscriptions WHERE payment_reference = ?').bind(reference).first<any>()
+            : null;
+          if (existing) {
+            await env.DB.prepare(
+              `UPDATE subscriptions SET status = 'active', paystack_customer_code = COALESCE(NULLIF(?, ''), paystack_customer_code),
+               start_date = ?, expiration_date = ?, next_billing_date = ?, last_event = 'webhook:charge.success', updated_at = ? WHERE id = ?`
+            ).bind(customerCode, paidAt, exp, exp, now, existing.id).run();
+          } else {
+            await env.DB.prepare(
+              `INSERT INTO subscriptions (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'webhook:charge.success', ?, ?)`
+            ).bind(crypto.randomUUID(), userId, email, customerCode, subscriptionCode, emailToken, reference || `wh_${now}`, planCode, Number(data.amount || PREMIUM_PRICE_KOBO), paidAt, exp, exp, now, now).run();
+          }
+          await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'premium' END, has_premium_access = 1, updated_at = ? WHERE uid = ?`).bind(now, userId).run();
+        } else if (event === 'subscription.create') {
+          const nextBilling = data.next_payment_date ? new Date(data.next_payment_date).getTime() : now + thirtyDaysMs;
+          const existing = await env.DB.prepare('SELECT id FROM subscriptions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1').bind(userId).first<any>();
+          if (existing) {
+            await env.DB.prepare(
+              `UPDATE subscriptions SET paystack_customer_code = COALESCE(NULLIF(?, ''), paystack_customer_code),
+               paystack_subscription_code = COALESCE(NULLIF(?, ''), paystack_subscription_code),
+               paystack_email_token = COALESCE(NULLIF(?, ''), paystack_email_token),
+               plan_code = COALESCE(NULLIF(?, ''), plan_code), status = 'active', next_billing_date = ?,
+               expiration_date = MAX(COALESCE(expiration_date, 0), ?), last_event = 'webhook:subscription.create', updated_at = ? WHERE id = ?`
+            ).bind(customerCode, subscriptionCode, emailToken, planCode, nextBilling, nextBilling, now, existing.id).run();
+          }
+        } else if (event === 'subscription.not_renew' || event === 'subscription.disable') {
+          const nextStatus = event === 'subscription.disable' ? 'cancelled' : 'non_renewing';
+          await env.DB.prepare(
+            `UPDATE subscriptions SET status = ?, last_event = ?, updated_at = ? WHERE user_id = ? AND (paystack_subscription_code = ? OR status IN ('active', 'non_renewing'))`
+          ).bind(nextStatus, `webhook:${event}`, now, userId, subscriptionCode).run();
+          if (event === 'subscription.disable') {
+            await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'free' END, has_premium_access = CASE WHEN role = 'admin' THEN 1 ELSE 0 END, updated_at = ? WHERE uid = ?`).bind(now, userId).run();
+          }
+        } else if (event === 'invoice.payment_failed') {
+          await env.DB.prepare(`UPDATE subscriptions SET status = 'failed', last_event = 'webhook:invoice.payment_failed', updated_at = ? WHERE user_id = ? AND status IN ('active', 'non_renewing')`).bind(now, userId).run();
+          await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'free' END, has_premium_access = CASE WHEN role = 'admin' THEN 1 ELSE 0 END, updated_at = ? WHERE uid = ?`).bind(now, userId).run();
+        }
+      }
+      return json({ received: true, handled: Boolean(userId), event });
+    }
+
     // ---------- AUTHENTICATION FOR PROTECTED ROUTES ----------
     let user: FirebaseIdentity | null = null;
     try {
@@ -609,11 +884,319 @@ export default {
       user = null;
     }
 
+    const adminSessionToken = request.headers.get('X-Admin-Session') || '';
+
+    // ---------- BILLING, PAYSTACK & ADMIN PIN ACCESS CONTROL ----------
+    if (pathname === '/api/billing/status' && request.method === 'GET') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+      return json({
+        ...access,
+        monthlyPriceNgn: PREMIUM_PRICE_NGN,
+        currency: 'NGN',
+        paystackPublicKey: String(env.PAYSTACK_PUBLIC_KEY || '').trim(),
+        paystackConfigured: Boolean(String(env.PAYSTACK_SECRET_KEY || '').trim()),
+        r2Configured: true,
+        r2PublicUrl: getWorkerR2PublicBase(env),
+      });
+    }
+
+    if (pathname === '/api/billing/initialize' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      if (!secretKey) {
+        return json({ error: 'Paystack payments are not yet configured on this server (missing PAYSTACK_SECRET_KEY).' }, 503);
+      }
+      if (!user.email) {
+        return json({ error: 'A verified Google account email is required to subscribe.' }, 400);
+      }
+
+      const body = (await request.json().catch(() => ({}))) as any;
+      const origin =
+        typeof body.callbackOrigin === 'string' && body.callbackOrigin.startsWith('http')
+          ? body.callbackOrigin.replace(/\/$/, '')
+          : url.origin;
+      const callbackUrl = `${origin}/?paystack_callback=1`;
+
+      let planCode = String(env.PAYSTACK_PLAN_CODE || '').trim();
+      if (!planCode) {
+        try {
+          const listRes = await fetch('https://api.paystack.co/plan?interval=monthly&amount=100000', {
+            headers: { Authorization: `Bearer ${secretKey}` },
+          });
+          if (listRes.ok) {
+            const listJson = (await listRes.json()) as any;
+            const found = Array.isArray(listJson?.data)
+              ? listJson.data.find((p: any) => p.interval === 'monthly' && Number(p.amount) === PREMIUM_PRICE_KOBO && p.currency === 'NGN' && !p.is_deleted && !p.is_archived)
+              : null;
+            if (found?.plan_code) planCode = found.plan_code;
+          }
+          if (!planCode) {
+            const createRes = await fetch('https://api.paystack.co/plan', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                name: 'Tonygists Keep Premium Monthly',
+                amount: PREMIUM_PRICE_KOBO,
+                interval: 'monthly',
+                currency: 'NGN',
+              }),
+            });
+            if (createRes.ok) {
+              const cj = (await createRes.json()) as any;
+              if (cj?.data?.plan_code) planCode = cj.data.plan_code;
+            }
+          }
+        } catch {}
+      }
+
+      const randArr = new Uint8Array(6);
+      crypto.getRandomValues(randArr);
+      const randHex = Array.from(randArr).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const reference = `TGK_${Date.now()}_${randHex}`;
+
+      const initRes = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: user.email,
+          amount: PREMIUM_PRICE_KOBO,
+          currency: 'NGN',
+          reference,
+          callback_url: callbackUrl,
+          ...(planCode ? { plan: planCode } : {}),
+          metadata: { userId: user.uid, email: user.email, app: 'tonygists-keep', tier: 'premium_monthly' },
+        }),
+      });
+      const initJson = (await initRes.json().catch(() => ({}))) as any;
+      if (!initRes.ok || !initJson?.status || !initJson?.data?.authorization_url) {
+        return json({ error: initJson?.message || 'Failed to initialize Paystack checkout.' }, 400);
+      }
+
+      const now = Date.now();
+      await env.DB.prepare(
+        `INSERT INTO subscriptions (id, user_id, email, payment_reference, plan_code, status, amount_kobo, currency, last_event, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, 'NGN', 'initialize', ?, ?)`
+      ).bind(crypto.randomUUID(), user.uid, user.email, reference, planCode, PREMIUM_PRICE_KOBO, now, now).run();
+
+      return json({
+        ok: true,
+        authorizationUrl: initJson.data.authorization_url,
+        accessCode: initJson.data.access_code || '',
+        reference: initJson.data.reference || reference,
+        planCode,
+        amountNgn: PREMIUM_PRICE_NGN,
+        currency: 'NGN',
+      });
+    }
+
+    if (pathname === '/api/billing/verify' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      if (!secretKey) return json({ error: 'Paystack secret key is not configured on this server.' }, 503);
+
+      const body = (await request.json().catch(() => ({}))) as any;
+      const cleanRef = String(body.reference || url.searchParams.get('reference') || '').trim();
+      if (!cleanRef) return json({ error: 'Payment reference is required.' }, 400);
+
+      const verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(cleanRef)}`, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      const vJson = (await verifyRes.json().catch(() => ({}))) as any;
+      if (!verifyRes.ok || !vJson?.status || !vJson?.data) {
+        return json({ error: vJson?.message || 'Unable to verify transaction with Paystack.' }, 400);
+      }
+
+      const tx = vJson.data;
+      const metaUserId = String(tx?.metadata?.userId || '');
+      const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
+      if (metaUserId && metaUserId !== user.uid) {
+        return json({ error: 'This payment reference belongs to another account.' }, 403);
+      }
+      if (!metaUserId && txEmail && user.email && txEmail !== user.email.toLowerCase()) {
+        return json({ error: 'Payment email does not match signed-in account.' }, 403);
+      }
+
+      const now = Date.now();
+      if (tx.status !== 'success') {
+        await env.DB.prepare(`UPDATE subscriptions SET status = 'failed', last_event = ?, updated_at = ? WHERE payment_reference = ?`)
+          .bind(`verify:${tx.status}`, now, cleanRef)
+          .run();
+        const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+        return json({ ok: false, verified: false, message: `Payment status is ${tx.status || 'incomplete'}.`, access });
+      }
+      if (Number(tx.amount) < PREMIUM_PRICE_KOBO || String(tx.currency || '').toUpperCase() !== 'NGN') {
+        return json({ error: 'Verified transaction amount or currency does not match ₦1,000 NGN plan.' }, 400);
+      }
+
+      const paidAt = tx.paid_at ? new Date(tx.paid_at).getTime() : now;
+      const exp = (Number.isFinite(paidAt) ? paidAt : now) + 30 * 24 * 60 * 60 * 1000;
+      const customerCode = String(tx?.customer?.customer_code || '');
+      const planCode = String(tx?.plan_object?.plan_code || tx?.plan || '');
+      let subscriptionCode = '';
+      let emailToken = '';
+      if (customerCode) {
+        try {
+          const subRes = await fetch(`https://api.paystack.co/subscription?customer=${encodeURIComponent(customerCode)}`, {
+            headers: { Authorization: `Bearer ${secretKey}` },
+          });
+          if (subRes.ok) {
+            const sj = (await subRes.json()) as any;
+            const activeSub = Array.isArray(sj?.data)
+              ? sj.data.find((s: any) => s.status === 'active' || s.status === 'non-renewing')
+              : null;
+            if (activeSub) {
+              subscriptionCode = String(activeSub.subscription_code || '');
+              emailToken = String(activeSub.email_token || '');
+            }
+          }
+        } catch {}
+      }
+
+      const existing = await env.DB.prepare('SELECT id FROM subscriptions WHERE payment_reference = ?').bind(cleanRef).first<any>();
+      if (existing) {
+        await env.DB.prepare(
+          `UPDATE subscriptions SET user_id = ?, email = ?, paystack_customer_code = ?,
+           paystack_subscription_code = COALESCE(NULLIF(?, ''), paystack_subscription_code),
+           paystack_email_token = COALESCE(NULLIF(?, ''), paystack_email_token),
+           plan_code = COALESCE(NULLIF(?, ''), plan_code), status = 'active', amount_kobo = ?, currency = 'NGN',
+           start_date = ?, expiration_date = ?, next_billing_date = ?, last_event = 'verify_success', updated_at = ? WHERE id = ?`
+        ).bind(user.uid, user.email || txEmail, customerCode, subscriptionCode, emailToken, planCode, Number(tx.amount), paidAt, exp, exp, now, existing.id).run();
+      } else {
+        await env.DB.prepare(
+          `INSERT INTO subscriptions (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'verify_success', ?, ?)`
+        ).bind(crypto.randomUUID(), user.uid, user.email || txEmail, customerCode, subscriptionCode, emailToken, cleanRef, planCode, Number(tx.amount), paidAt, exp, exp, now, now).run();
+      }
+
+      const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+      return json({ ok: true, verified: true, message: 'Payment verified. Premium features unlocked!', access });
+    }
+
+    if (pathname === '/api/billing/cancel' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const latestSub = await env.DB.prepare(
+        `SELECT * FROM subscriptions WHERE user_id = ? AND status IN ('active', 'non_renewing') ORDER BY updated_at DESC LIMIT 1`
+      ).bind(user.uid).first<any>();
+      if (!latestSub) {
+        const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+        return json({ ok: false, cancelled: false, message: 'No active subscription found.', access });
+      }
+      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      if (secretKey && latestSub.paystack_subscription_code && latestSub.paystack_email_token) {
+        const res = await fetch('https://api.paystack.co/subscription/disable', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: latestSub.paystack_subscription_code, token: latestSub.paystack_email_token }),
+        });
+        if (!res.ok) {
+          const ej = (await res.json().catch(() => ({}))) as any;
+          return json({ error: ej?.message || 'Unable to cancel Paystack subscription.' }, 400);
+        }
+      }
+      await env.DB.prepare(`UPDATE subscriptions SET status = 'non_renewing', last_event = 'user_cancelled', updated_at = ? WHERE id = ?`)
+        .bind(Date.now(), latestSub.id)
+        .run();
+      const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+      return json({
+        ok: true,
+        cancelled: true,
+        message: 'Auto-renewal disabled. Your Premium access remains active until the end of your current billing period.',
+        access,
+      });
+    }
+
+    if (pathname === '/api/admin/pin/verify' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const body = (await request.json().catch(() => ({}))) as any;
+      const cleanPin = String(body.pin || '').trim();
+      if (!cleanPin) return json({ error: 'Administrator PIN is required.' }, 400);
+
+      const now = Date.now();
+      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const attemptKey = `pin:${user.uid}`;
+      const attemptRow = await env.DB.prepare('SELECT failures, locked_until FROM admin_pin_attempts WHERE attempt_key = ?')
+        .bind(attemptKey)
+        .first<{ failures: number; locked_until: number }>();
+
+      if (attemptRow && attemptRow.locked_until > now) {
+        const retryAfterSeconds = Math.ceil((attemptRow.locked_until - now) / 1000);
+        await env.DB.prepare(
+          `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 0, 'rate_limited_lockout', ?)`
+        ).bind(crypto.randomUUID(), user.uid, user.email, ip, now).run();
+        return json({ error: `Too many failed PIN attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minute(s).`, retryAfterSeconds }, 429);
+      }
+
+      const customHashes = String(env.ADMIN_PIN_HASHES || '').trim();
+      const pinEntries = customHashes
+        ? customHashes.split(',').map((s) => s.trim().toLowerCase()).filter((s) => /^[a-f0-9]{64}$/.test(s)).map((hash, i) => ({ slot: `env_slot_${i + 1}`, hash }))
+        : DEFAULT_PIN_HASHES;
+
+      const submittedHash = await sha256Hex(`tgk-pin-v1:${cleanPin}`);
+      const matched = pinEntries.find((e) => timingSafeHexEqual(submittedHash, e.hash));
+
+      if (!matched) {
+        const prevFailures = attemptRow && attemptRow.locked_until <= now ? Number(attemptRow.failures || 0) : 0;
+        const nextFailures = prevFailures + 1;
+        const shouldLock = nextFailures >= PIN_LOCKOUT_THRESHOLD;
+        const lockedUntil = shouldLock ? now + PIN_LOCKOUT_MS : 0;
+        await env.DB.prepare(
+          `INSERT INTO admin_pin_attempts (attempt_key, failures, locked_until, updated_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(attempt_key) DO UPDATE SET failures = excluded.failures, locked_until = excluded.locked_until, updated_at = excluded.updated_at`
+        ).bind(attemptKey, shouldLock ? 0 : nextFailures, lockedUntil, now).run();
+        await env.DB.prepare(
+          `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 0, 'invalid_pin', ?)`
+        ).bind(crypto.randomUUID(), user.uid, user.email, ip, now).run();
+        const remaining = Math.max(0, PIN_LOCKOUT_THRESHOLD - nextFailures);
+        return json({
+          error: shouldLock
+            ? 'Invalid Admin PIN. Security lockout activated for 15 minutes.'
+            : `Invalid Admin PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before lockout.`,
+        }, shouldLock ? 429 : 403);
+      }
+
+      await env.DB.prepare('DELETE FROM admin_pin_attempts WHERE attempt_key = ?').bind(attemptKey).run();
+      await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND is_active = 1`).bind(now, user.uid).run();
+
+      const rand = new Uint8Array(32);
+      crypto.getRandomValues(rand);
+      const sessionToken = btoa(String.fromCharCode(...rand)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const tokenHash = await sha256Hex(sessionToken);
+      const expiresAt = now + ADMIN_SESSION_TTL_MS;
+
+      await env.DB.prepare(
+        `INSERT INTO admin_sessions (id, user_id, email, token_hash, pin_slot, is_active, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)`
+      ).bind(crypto.randomUUID(), user.uid, user.email, tokenHash, matched.slot, now, expiresAt).run();
+      await env.DB.prepare(
+        `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 1, ?, ?)`
+      ).bind(crypto.randomUUID(), user.uid, user.email, ip, `verified:${matched.slot}`, now).run();
+
+      const access = await resolveWorkerUserAccess(env, user, sessionToken);
+      return json({ ok: true, adminSessionToken: sessionToken, expiresAt, access });
+    }
+
+    if (pathname === '/api/admin/pin/logout' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const now = Date.now();
+      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+      if (adminSessionToken) {
+        const tokenHash = await sha256Hex(adminSessionToken);
+        await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND token_hash = ?`).bind(now, user.uid, tokenHash).run();
+      } else {
+        await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND is_active = 1`).bind(now, user.uid).run();
+      }
+      await env.DB.prepare(`INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_logout', 1, 'admin_locked', ?)`)
+        .bind(crypto.randomUUID(), user.uid, user.email, ip, now).run();
+      const access = await resolveWorkerUserAccess(env, user, '');
+      return json({ ok: true, access });
+    }
+
     // ---------- ADMIN ANDROID DOWNLOAD MANAGEMENT ----------
     if (pathname.startsWith('/api/admin/apk') || pathname.startsWith('/api/admin/android-app')) {
       if (!user) return json({ error: 'Authentication required' }, 401);
-      if (!isAuthorizedAdmin(user)) {
-        return json({ error: 'Administrator access restricted to tonygists@gmail.com' }, 403);
+      const adminAccess = await resolveWorkerUserAccess(env, user, adminSessionToken);
+      if (!adminAccess.isAdmin) {
+        return json({ error: 'Administrator access required (tonygists@gmail.com or verified Admin PIN)' }, 403);
       }
 
       if ((pathname === '/api/admin/apk' || pathname === '/api/admin/android-app') && request.method === 'GET') {
@@ -936,8 +1519,9 @@ export default {
     // ---------- ADMIN HOMEPAGE PROMOTIONS MANAGEMENT ----------
     if (pathname.startsWith('/api/admin/promotion')) {
       if (!user) return json({ error: 'Authentication required' }, 401);
-      if (!isAuthorizedAdmin(user)) {
-        return json({ error: 'Administrator access restricted to tonygists@gmail.com' }, 403);
+      const promoAdminAccess = await resolveWorkerUserAccess(env, user, adminSessionToken);
+      if (!promoAdminAccess.isAdmin) {
+        return json({ error: 'Administrator access required (tonygists@gmail.com or verified Admin PIN)' }, 403);
       }
 
       if (pathname === '/api/admin/promotion' && request.method === 'GET') {
@@ -1056,7 +1640,34 @@ export default {
       }
     }
 
-    // ---------- ATTACHMENT UPLOAD, METADATA & SERVING (R2 + D1) ----------
+    // ---------- ATTACHMENT AUTHORIZATION, UPLOAD, CONFIRMATION & METADATA (R2 + D1) ----------
+    if (pathname === '/api/attachments/authorize' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const body = (await request.json().catch(() => ({}))) as any;
+      const safeNoteId = String(body.noteId || '').split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
+      if (!safeNoteId) return json({ error: 'Valid noteId is required' }, 400);
+      const safeKind = ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image';
+      if (safeKind !== 'drawing') {
+        const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+        if (!access.hasPremiumAccess) {
+          return json({ error: 'Image and audio attachments require Tonygists Keep Premium (₦1,000/month) or Administrator access.', code: 'PREMIUM_REQUIRED' }, 403);
+        }
+      }
+      const cleanId = body.attachmentId
+        ? String(body.attachmentId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_')
+        : crypto.randomUUID();
+      const ext = resolveMimeExtension(String(body.mimeType || 'image/png'));
+      const r2ObjectKey = `attachments/${user.uid}/${safeNoteId}/${cleanId}.${ext}`;
+      return json({
+        ok: true,
+        attachmentId: cleanId,
+        r2ObjectKey,
+        publicUrl: buildWorkerR2PublicUrl(env, r2ObjectKey),
+        maxBytes: 20 * 1024 * 1024,
+        r2Configured: true,
+      });
+    }
+
     if ((pathname === '/api/attachments' || pathname === '/api/media') && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
       const body = (await request.json().catch(() => ({}))) as any;
@@ -1065,6 +1676,22 @@ export default {
       }
       const safeNoteId = String(body.noteId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
       if (!safeNoteId) return json({ error: 'Valid noteId is required' }, 400);
+
+      const safeKind = ['image', 'drawing', 'audio'].includes(body.kind)
+        ? body.kind
+        : String(body.mimeType).toLowerCase().startsWith('audio/')
+          ? 'audio'
+          : 'image';
+
+      if (safeKind !== 'drawing') {
+        const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+        if (!access.hasPremiumAccess) {
+          return json({
+            error: 'Image and audio attachments require Tonygists Keep Premium (₦1,000/month) or Administrator access.',
+            code: 'PREMIUM_REQUIRED',
+          }, 403);
+        }
+      }
 
       const bytes = base64ToUint8Array(String(body.base64Data));
       if (bytes.byteLength === 0) return json({ error: 'Attachment payload is empty' }, 400);
@@ -1080,11 +1707,15 @@ export default {
       if (existing) {
         const sig = await signMediaKey(env, user.uid, existing.id);
         const relativeUrl = `/api/attachments/${encodeURIComponent(existing.id)}?sig=${encodeURIComponent(sig)}`;
+        const fallbackUrl = `${url.origin}${relativeUrl}`;
+        const publicUrl = buildWorkerR2PublicUrl(env, existing.r2_object_key);
         return json({
           id: existing.id,
           attachmentId: existing.id,
           noteId: existing.note_id,
-          url: `${url.origin}${relativeUrl}`,
+          publicUrl,
+          url: publicUrl,
+          fallbackUrl,
           relativeUrl,
           thumbnailUrl: existing.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
           r2ObjectKey: existing.r2_object_key,
@@ -1100,17 +1731,21 @@ export default {
       }
 
       const ext = resolveMimeExtension(String(body.mimeType));
-      const r2ObjectKey = `users/${user.uid}/notes/${safeNoteId}/attachments/${attachmentId}.${ext}`;
+      const r2ObjectKey = `attachments/${user.uid}/${safeNoteId}/${attachmentId}.${ext}`;
       await env.APK_BUCKET.put(r2ObjectKey, bytes, {
         httpMetadata: { contentType: String(body.mimeType) },
       });
+      const verifiedHead = await env.APK_BUCKET.head(r2ObjectKey);
+      if (!verifiedHead) {
+        return json({ error: 'R2 upload verification failed: object not found after upload.' }, 500);
+      }
 
       let thumbnailR2Key = '';
       if (body.thumbnailBase64 && typeof body.thumbnailBase64 === 'string') {
         try {
           const thumbBytes = base64ToUint8Array(body.thumbnailBase64);
           if (thumbBytes.byteLength > 0 && thumbBytes.byteLength <= 2 * 1024 * 1024) {
-            thumbnailR2Key = `users/${user.uid}/notes/${safeNoteId}/attachments/${attachmentId}_thumb.webp`;
+            thumbnailR2Key = `attachments/${user.uid}/${safeNoteId}/${attachmentId}_thumb.webp`;
             await env.APK_BUCKET.put(thumbnailR2Key, thumbBytes, {
               httpMetadata: { contentType: 'image/webp' },
             });
@@ -1122,10 +1757,10 @@ export default {
 
       const numWidth = Number.isFinite(Number(body.width)) && Number(body.width) > 0 ? Math.round(Number(body.width)) : null;
       const numHeight = Number.isFinite(Number(body.height)) && Number(body.height) > 0 ? Math.round(Number(body.height)) : null;
-      const safeKind = ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image';
       const safePlatform = body.sourcePlatform === 'android' ? 'android' : 'web';
       const safeFilename = String(body.filename || 'attachment').split('/').pop()!.slice(0, 140);
       const now = Date.now();
+      const publicUrl = buildWorkerR2PublicUrl(env, r2ObjectKey);
 
       await env.DB.prepare(
         `INSERT INTO note_attachments
@@ -1150,14 +1785,21 @@ export default {
         )
         .run();
 
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO attachment_public_urls (attachment_id, r2_object_key, public_url, r2_verified, updated_at) VALUES (?, ?, ?, 1, ?)`
+      ).bind(attachmentId, r2ObjectKey, publicUrl, now).run().catch(() => {});
+
       const sig = await signMediaKey(env, user.uid, attachmentId);
       const relativeUrl = `/api/attachments/${encodeURIComponent(attachmentId)}?sig=${encodeURIComponent(sig)}`;
+      const fallbackUrl = `${url.origin}${relativeUrl}`;
       return json(
         {
           id: attachmentId,
           attachmentId,
           noteId: safeNoteId,
-          url: `${url.origin}${relativeUrl}`,
+          publicUrl,
+          url: publicUrl,
+          fallbackUrl,
           relativeUrl,
           thumbnailUrl: thumbnailR2Key ? `${relativeUrl}&thumb=1` : '',
           r2ObjectKey,
@@ -1172,6 +1814,68 @@ export default {
         },
         201
       );
+    }
+
+    if (pathname === '/api/attachments/confirm' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const body = (await request.json().catch(() => ({}))) as any;
+      if (!body.attachmentId || !body.noteId || !body.r2ObjectKey) {
+        return json({ error: 'attachmentId, noteId, and r2ObjectKey are required.' }, 400);
+      }
+      const headObj = await env.APK_BUCKET.head(String(body.r2ObjectKey));
+      if (!headObj) {
+        return json({ error: 'Object does not exist in Cloudflare R2 storage yet.' }, 400);
+      }
+      const cleanId = String(body.attachmentId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const safeNoteId = String(body.noteId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const now = Date.now();
+      const publicUrl = buildWorkerR2PublicUrl(env, String(body.r2ObjectKey));
+
+      const existing = await env.DB.prepare('SELECT id FROM note_attachments WHERE id = ? AND user_id = ?').bind(cleanId, user.uid).first<any>();
+      if (existing) {
+        await env.DB.prepare(`UPDATE note_attachments SET sync_status = 'synced', file_size = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
+          .bind(headObj.size, now, cleanId, user.uid).run();
+      } else {
+        await env.DB.prepare(
+          `INSERT INTO note_attachments (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
+        ).bind(
+          cleanId,
+          user.uid,
+          safeNoteId,
+          ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image',
+          String(body.filename || 'attachment').slice(0, 140),
+          String(body.r2ObjectKey),
+          String(body.mimeType || 'image/jpeg'),
+          headObj.size,
+          Number.isFinite(Number(body.width)) ? Math.round(Number(body.width)) : null,
+          Number.isFinite(Number(body.height)) ? Math.round(Number(body.height)) : null,
+          body.sourcePlatform === 'android' ? 'android' : 'web',
+          now,
+          now
+        ).run();
+      }
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO attachment_public_urls (attachment_id, r2_object_key, public_url, r2_verified, updated_at) VALUES (?, ?, ?, 1, ?)`
+      ).bind(cleanId, String(body.r2ObjectKey), publicUrl, now).run().catch(() => {});
+
+      const sig = await signMediaKey(env, user.uid, cleanId);
+      const relativeUrl = `/api/attachments/${encodeURIComponent(cleanId)}?sig=${encodeURIComponent(sig)}`;
+      return json({
+        ok: true,
+        attachment: {
+          id: cleanId,
+          attachmentId: cleanId,
+          noteId: safeNoteId,
+          publicUrl,
+          url: publicUrl,
+          fallbackUrl: `${url.origin}${relativeUrl}`,
+          relativeUrl,
+          r2ObjectKey: String(body.r2ObjectKey),
+          fileSize: headObj.size,
+          syncStatus: 'synced',
+        },
+      });
     }
 
     if (pathname === '/api/attachments' && request.method === 'GET') {
@@ -1189,6 +1893,7 @@ export default {
       for (const r of res.results || []) {
         const sig = await signMediaKey(env, user.uid, r.id);
         const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+        const publicUrl = buildWorkerR2PublicUrl(env, r.r2_object_key);
         list.push({
           id: r.id,
           userId: r.user_id,
@@ -1203,7 +1908,10 @@ export default {
           syncStatus: r.sync_status,
           sourcePlatform: r.source_platform,
           isInTrash: Boolean(r.is_in_trash),
-          url: relativeUrl,
+          publicUrl,
+          url: publicUrl,
+          fallbackUrl: `${url.origin}${relativeUrl}`,
+          relativeUrl,
           thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
           createdAt: r.created_at,
           updatedAt: r.updated_at,

@@ -20,32 +20,51 @@ interface PromotionalBannerProps {
   refreshKey?: number;
 }
 
+const DEFAULT_PROMO: HomepagePromotion = {
+  id: 'active',
+  title: 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!',
+  description:
+    'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.',
+  buttonText: 'DOWNLOAD NOW',
+  downloadUrl: 'https://appstore.tonygists.name.ng/app/keep',
+  bannerImageUrl: '',
+  badgeText: 'OFFICIAL ANDROID APP',
+  isActive: true,
+  clicksCount: 0,
+  updatedAt: 0,
+};
+
 export const PromotionalBanner: React.FC<PromotionalBannerProps> = ({
   previewData,
   className = '',
   refreshKey = 0,
 }) => {
-  const [promo, setPromo] = useState<HomepagePromotion | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const [promo, setPromo] = useState<HomepagePromotion>(DEFAULT_PROMO);
+  const [explicitlyDisabled, setExplicitlyDisabled] = useState(false);
 
   useEffect(() => {
     if (previewData) {
-      setLoaded(true);
+      setExplicitlyDisabled(false);
       return;
     }
     let cancelled = false;
     api
       .getPublicPromotion()
       .then((res) => {
-        if (!cancelled) {
-          setPromo(res.active && res.promotion ? res.promotion : null);
-          setLoaded(true);
+        if (cancelled) return;
+        const resolvedConfig = res.promotion || res.config || null;
+        if (res.active === false && res.config && res.config.isActive === false) {
+          setExplicitlyDisabled(true);
+          setPromo(res.config);
+        } else if (resolvedConfig) {
+          setExplicitlyDisabled(false);
+          setPromo(resolvedConfig);
         }
       })
       .catch(() => {
+        // Keep DEFAULT_PROMO visible if backend is temporarily unreachable
         if (!cancelled) {
-          setPromo(null);
-          setLoaded(true);
+          setExplicitlyDisabled(false);
         }
       });
     return () => {
@@ -53,25 +72,22 @@ export const PromotionalBanner: React.FC<PromotionalBannerProps> = ({
     };
   }, [previewData, refreshKey]);
 
-  const activeData: HomepagePromotion | null = previewData
+  const activeData: HomepagePromotion = previewData
     ? {
         id: 'preview',
-        title: previewData.title || 'DOWNLOAD TONY GISTS KEEP ANDROID APP TODAY!',
-        description:
-          previewData.description ||
-          'Take TonyGists with you everywhere. Enjoy a better and more convenient mobile experience.',
-        buttonText: previewData.buttonText || 'DOWNLOAD NOW',
-        downloadUrl: previewData.downloadUrl || 'https://appstore.tonygists.name.ng/app/keep',
+        title: previewData.title || DEFAULT_PROMO.title,
+        description: previewData.description || DEFAULT_PROMO.description,
+        buttonText: previewData.buttonText || DEFAULT_PROMO.buttonText,
+        downloadUrl: previewData.downloadUrl || DEFAULT_PROMO.downloadUrl,
         bannerImageUrl: previewData.bannerImageUrl || '',
-        badgeText: previewData.badgeText || 'OFFICIAL ANDROID APP',
+        badgeText: previewData.badgeText || DEFAULT_PROMO.badgeText,
         isActive: previewData.isActive !== false,
         clicksCount: previewData.clicksCount || 0,
         updatedAt: Date.now(),
       }
     : promo;
 
-  if (!loaded && !previewData) return null;
-  if (!activeData || (!activeData.isActive && !previewData)) return null;
+  if (!previewData && explicitlyDisabled) return null;
 
   const downloadHref = previewData
     ? activeData.downloadUrl

@@ -48,6 +48,9 @@ export interface AttachmentMetadata {
   sourcePlatform: 'android' | 'web';
   isInTrash: boolean;
   url: string;
+  publicUrl?: string;
+  fallbackUrl?: string;
+  relativeUrl?: string;
   thumbnailUrl: string;
   createdAt: number;
   updatedAt: number;
@@ -64,6 +67,7 @@ export interface PendingUploadRecord {
   width?: number | null;
   height?: number | null;
   status: 'pending' | 'uploading' | 'failed';
+  progressPercent?: number;
   error?: string;
   createdAt: number;
 }
@@ -117,11 +121,33 @@ export interface UserPreferences {
   updatedAt: number;
 }
 
+export interface SubscriptionDetails {
+  status: string;
+  planCode: string;
+  subscriptionCode: string;
+  amountKobo: number;
+  currency: string;
+  startDate: number | null;
+  expirationDate: number | null;
+  nextBillingDate: number | null;
+  paymentReference: string;
+}
+
 export interface EntitlementState {
   tier: 'admin' | 'premium' | 'free';
   hasPremiumAccess: boolean;
+  isAdmin?: boolean;
+  isAdminEmail?: boolean;
+  isAdminPinSession?: boolean;
   label: string;
   currentPeriodEndMs: number | null;
+  subscription?: SubscriptionDetails | null;
+  monthlyPriceNgn?: number;
+  currency?: string;
+  paystackPublicKey?: string;
+  paystackConfigured?: boolean;
+  r2Configured?: boolean;
+  r2PublicUrl?: string;
 }
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'error';

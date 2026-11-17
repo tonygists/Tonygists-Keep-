@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   CheckSquare,
+  Crown,
   Image as ImageIcon,
   Mic,
   PenTool,
@@ -15,13 +16,17 @@ import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
+import {
+  PremiumUpgradeModal,
+  type PaymentVerificationBanner,
+} from './components/PremiumUpgradeModal';
 import { PromotionalBanner } from './components/PromotionalBanner';
 import { SettingsModal } from './components/SettingsModal';
 import { SharedNoteView } from './components/SharedNoteView';
 import { SideDrawer } from './components/SideDrawer';
 import { SignInView } from './components/SignInView';
 import { TopSearchBar } from './components/TopSearchBar';
-import { api } from './lib/api';
+import { api, isCloudHttpUri, isLocalDeviceUri } from './lib/api';
 import {
   firebaseAuth,
   signInWithGoogleIdentity,
@@ -69,12 +74,43 @@ export default function App() {
 
   const [preferences, setPreferences] = useState<UserPreferences | null>(null);
   const [storageBytes, setStorageBytes] = useState(0);
-  const [entitlement, setEntitlement] = useState<EntitlementState>({
+  const [firestoreEntitlement, setFirestoreEntitlement] = useState<EntitlementState>({
     tier: 'free',
     hasPremiumAccess: false,
     label: 'Standard Plan',
     currentPeriodEndMs: null,
   });
+  const [backendAccess, setBackendAccess] = useState<EntitlementState | null>(null);
+
+  const entitlement: EntitlementState = useMemo(() => {
+    if (backendAccess?.tier === 'admin' || backendAccess?.isAdmin) {
+      return backendAccess;
+    }
+    if (firestoreEntitlement.tier === 'admin') {
+      return {
+        ...firestoreEntitlement,
+        isAdmin: true,
+        isAdminEmail: true,
+        paystackConfigured: backendAccess?.paystackConfigured,
+        paystackPublicKey: backendAccess?.paystackPublicKey,
+        r2Configured: backendAccess?.r2Configured,
+        r2PublicUrl: backendAccess?.r2PublicUrl,
+      };
+    }
+    if (backendAccess?.hasPremiumAccess) {
+      return backendAccess;
+    }
+    if (firestoreEntitlement.hasPremiumAccess) {
+      return {
+        ...firestoreEntitlement,
+        paystackConfigured: backendAccess?.paystackConfigured,
+        paystackPublicKey: backendAccess?.paystackPublicKey,
+        r2Configured: backendAccess?.r2Configured,
+        r2PublicUrl: backendAccess?.r2PublicUrl,
+      };
+    }
+    return backendAccess || firestoreEntitlement;
+  }, [backendAccess, firestoreEntitlement]);
 
   // Workspace UI state
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -89,6 +125,7 @@ export default function App() {
   const [notes, setNotes] = useState<Note[]>([]);
   const [loadingNotes, setLoadingNotes] = useState(false);
   const [sharesMap, setSharesMap] = useState<Record<string, ShareInfo>>({});
+  const [attachmentFallbacks, setAttachmentFallbacks] = useState<Record<string, string>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Editor & modals
@@ -102,6 +139,9 @@ export default function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [adminApkOpen, setAdminApkOpen] = useState(false);
   const [adminPromoOpen, setAdminPromoOpen] = useState(false);
+  const [premiumModalOpen, setPremiumModalOpen] = useState(false);
+  const [premiumInitialTab, setPremiumInitialTab] = useState<'upgrade' | 'pin'>('upgrade');
+  const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
   const [hasActiveApk, setHasActiveApk] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -116,6 +156,8 @@ export default function App() {
   const pendingPatchesRef = useRef<Map<string, Partial<Note>>>(new Map());
   const notifiedRemindersRef = useRef<Set<string>>(new Set());
   const cleanedTrashOnBootRef = useRef(false);
+  const reconciledNotesRef = useRef<Set<string>>(new Set());
+  const verifiedPaystackRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -169,14 +211,17 @@ export default function App() {
         setNotes([]);
         setPreferences(null);
         setSharesMap({});
+        setBackendAccess(null);
+        setAttachmentFallbacks({});
         setEditingNoteId(null);
         cleanedTrashOnBootRef.current = false;
+        reconciledNotesRef.current.clear();
       }
     });
     return () => unsub();
   }, []);
 
-  // Real-time Firestore notes & entitlement subscriptions + companion preferences/shares
+  // Real-time Firestore notes & entitlement subscriptions + companion preferences/shares/billing
   useEffect(() => {
     if (!fbUser) return;
     setLoadingNotes(true);
@@ -202,8 +247,52 @@ export default function App() {
       fbUser.uid,
       fbUser.email,
       fbUser.emailVerified,
-      (state) => setEntitlement(state)
+      (state) => setFirestoreEntitlement(state)
     );
+
+    api
+      .getBillingStatus()
+      .then((access) => setBackendAccess(access))
+      .catch(() => {});
+
+    // Handle Paystack checkout callback return (?paystack_callback=1&reference=...)
+    const params = new URLSearchParams(window.location.search);
+    const paystackRef = params.get('reference') || params.get('trxref');
+    if (paystackRef && verifiedPaystackRef.current !== paystackRef) {
+      verifiedPaystackRef.current = paystackRef;
+      setPremiumInitialTab('upgrade');
+      setPremiumModalOpen(true);
+      setPaymentBanner({
+        status: 'verifying',
+        message: 'Verifying your Paystack payment with Tonygists Keep...',
+      });
+      api
+        .verifyBillingPayment(paystackRef)
+        .then((res) => {
+          if (res.access) setBackendAccess(res.access);
+          setPaymentBanner({
+            status: res.verified ? 'success' : 'failed',
+            message:
+              res.message ||
+              (res.verified
+                ? 'Paystack payment verified! Premium unlocked.'
+                : 'Payment was not completed.'),
+          });
+        })
+        .catch((err: any) => {
+          setPaymentBanner({
+            status: 'failed',
+            message: err?.message || 'Unable to verify Paystack transaction.',
+          });
+        })
+        .finally(() => {
+          const cleanedUrl = new URL(window.location.href);
+          cleanedUrl.searchParams.delete('reference');
+          cleanedUrl.searchParams.delete('trxref');
+          cleanedUrl.searchParams.delete('paystack_callback');
+          window.history.replaceState({}, '', cleanedUrl.pathname + cleanedUrl.search);
+        });
+    }
 
     api
       .getPreferences()
@@ -251,7 +340,82 @@ export default function App() {
     };
   }, [fbUser, showToast]);
 
-  // Automatic Trash expiry enforcement matching Android's trashRetentionPeriod
+  // Reconcile Android-synced R2 attachments and populate signed proxy fallback URLs
+  useEffect(() => {
+    if (!fbUser || notes.length === 0) return;
+
+    const candidates = notes.filter((n) => {
+      const cacheKey = `${n.id}:${n.updatedAt}`;
+      if (reconciledNotesRef.current.has(cacheKey)) return false;
+      const allUris = [...n.imageUris, ...n.drawingUris, ...n.audioUris];
+      return allUris.some(
+        (u) => isLocalDeviceUri(u) || (u.startsWith('https://') && u.includes('/attachments/'))
+      );
+    });
+
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      for (const n of candidates.slice(0, 12)) {
+        if (cancelled) break;
+        const cacheKey = `${n.id}:${n.updatedAt}`;
+        reconciledNotesRef.current.add(cacheKey);
+        try {
+          const res = await api.getNoteAttachments(n.id);
+          if (!res.attachments || res.attachments.length === 0) continue;
+
+          const fbMap: Record<string, string> = {};
+          const syncedByKind = {
+            image: [] as string[],
+            drawing: [] as string[],
+            audio: [] as string[],
+          };
+          for (const att of res.attachments) {
+            const primary = att.publicUrl || att.url;
+            const fallback = att.fallbackUrl || att.relativeUrl || '';
+            if (primary && fallback && primary !== fallback) {
+              fbMap[primary] = fallback;
+            }
+            if (att.syncStatus === 'synced' && primary) {
+              syncedByKind[att.kind]?.push(primary);
+            }
+          }
+          if (!cancelled && Object.keys(fbMap).length > 0) {
+            setAttachmentFallbacks((prev) => ({ ...prev, ...fbMap }));
+          }
+
+          const patch: Partial<Note> = {};
+          if (n.imageUris.some(isLocalDeviceUri) && syncedByKind.image.length > 0) {
+            patch.imageUris = Array.from(
+              new Set([...n.imageUris.filter(isCloudHttpUri), ...syncedByKind.image])
+            );
+          }
+          if (n.drawingUris.some(isLocalDeviceUri) && syncedByKind.drawing.length > 0) {
+            patch.drawingUris = Array.from(
+              new Set([...n.drawingUris.filter(isCloudHttpUri), ...syncedByKind.drawing])
+            );
+          }
+          if (n.audioUris.some(isLocalDeviceUri) && syncedByKind.audio.length > 0) {
+            patch.audioUris = Array.from(
+              new Set([...n.audioUris.filter(isCloudHttpUri), ...syncedByKind.audio])
+            );
+          }
+          if (Object.keys(patch).length > 0) {
+            await updateNoteInFirestore(fbUser.uid, n.id, patch).catch(() => {});
+          }
+        } catch {
+          // Ignore transient lookup errors
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fbUser, notes]);
+
+  // Automatic Trash expiry enforcement matching Android's trashRetentionPeriod + R2 cleanup
   useEffect(() => {
     if (!fbUser || !preferences || notes.length === 0) return;
     if (!cleanedTrashOnBootRef.current || activeSection === 'trash') {
@@ -260,7 +424,22 @@ export default function App() {
         fbUser.uid,
         notes,
         preferences.trashRetentionPeriod
-      ).catch(() => {});
+      )
+        .then((expiredIds) => {
+          if (Array.isArray(expiredIds) && expiredIds.length > 0) {
+            const payload = expiredIds.map((id) => {
+              const matched = notes.find((n) => n.id === id);
+              return {
+                noteId: id,
+                attachmentUrls: matched
+                  ? [...matched.imageUris, ...matched.drawingUris, ...matched.audioUris]
+                  : [],
+              };
+            });
+            api.emptyTrashInCloud(payload, 'trash_expired').catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
   }, [fbUser, preferences, notes, activeSection]);
 
@@ -349,6 +528,11 @@ export default function App() {
 
   const handleCreateNote = async (type: NoteType) => {
     if (!fbUser) return;
+    if ((type === 'image' || type === 'audio') && !entitlement.hasPremiumAccess) {
+      setPremiumInitialTab('upgrade');
+      setPremiumModalOpen(true);
+      return;
+    }
     const noteId = crypto.randomUUID();
     const initialLabels =
       activeSection === 'label' && activeLabel ? [activeLabel] : [];
@@ -465,6 +649,13 @@ export default function App() {
     }
     try {
       await deleteNoteForeverInFirestore(fbUser.uid, note.id);
+      await api
+        .deleteNoteFromCloud(
+          note.id,
+          [...note.imageUris, ...note.drawingUris, ...note.audioUris],
+          'note_deleted'
+        )
+        .catch(() => {});
     } catch (err: any) {
       showToast(err?.message || 'Failed to delete note');
     }
@@ -472,13 +663,23 @@ export default function App() {
 
   const handleEmptyTrash = async () => {
     if (!fbUser) return;
-    const trashedIds = notes.filter((n) => n.isInTrash).map((n) => n.id);
+    const trashedNotes = notes.filter((n) => n.isInTrash);
+    const trashedIds = trashedNotes.map((n) => n.id);
     if (trashedIds.length === 0) return;
     if (!window.confirm('Empty Trash? All notes in Trash will be permanently deleted.')) {
       return;
     }
     await emptyTrashInFirestore(fbUser.uid, trashedIds);
-    showToast('Trash emptied');
+    await api
+      .emptyTrashInCloud(
+        trashedNotes.map((n) => ({
+          noteId: n.id,
+          attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+        })),
+        'trash_emptied'
+      )
+      .catch(() => {});
+    showToast('Trash emptied & cloud attachments cleaned up');
   };
 
   const handleRestoreAllTrash = async () => {
@@ -536,7 +737,17 @@ export default function App() {
     const ids = Array.from(selectedIds);
     if (activeSection === 'trash') {
       if (!window.confirm(`Permanently delete ${ids.length} selected notes?`)) return;
+      const targetNotes = notes.filter((n) => selectedIds.has(n.id));
       await batchDeleteNotesForeverInFirestore(fbUser.uid, ids);
+      await api
+        .emptyTrashInCloud(
+          targetNotes.map((n) => ({
+            noteId: n.id,
+            attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+          })),
+          'trash_emptied'
+        )
+        .catch(() => {});
     } else {
       await batchUpdateNotesInFirestore(fbUser.uid, ids, {
         isInTrash: true,
@@ -697,6 +908,12 @@ export default function App() {
     setEditingNoteId(n.id);
   };
 
+  const isAdminUser = Boolean(
+    entitlement.isAdmin ||
+      entitlement.tier === 'admin' ||
+      userInfo.email.toLowerCase() === 'tonygists@gmail.com'
+  );
+
   const renderNoteGrid = (list: Note[]) => {
     if (viewMode === 'list') {
       return (
@@ -706,6 +923,7 @@ export default function App() {
               key={note.id}
               note={note}
               shareInfo={sharesMap[note.id] || null}
+              attachmentFallbacks={attachmentFallbacks}
               searchQuery={searchQuery}
               isSelected={selectedIds.has(note.id)}
               selectionActive={selectedIds.size > 0}
@@ -736,6 +954,7 @@ export default function App() {
             <NoteCard
               note={note}
               shareInfo={sharesMap[note.id] || null}
+              attachmentFallbacks={attachmentFallbacks}
               searchQuery={searchQuery}
               isSelected={selectedIds.has(note.id)}
               selectionActive={selectedIds.size > 0}
@@ -774,10 +993,15 @@ export default function App() {
           setSelectedIds(new Set());
         }}
         onOpenEditLabels={() => setEditLabelsOpen(true)}
-        isAdmin={userInfo.email.toLowerCase() === 'tonygists@gmail.com'}
+        isAdmin={isAdminUser}
         onOpenAdminApk={() => setAdminApkOpen(true)}
         onOpenAdminPromotions={() => setAdminPromoOpen(true)}
         hasActiveApk={hasActiveApk}
+        hasPremiumAccess={entitlement.hasPremiumAccess}
+        onOpenUpgrade={() => {
+          setPremiumInitialTab('upgrade');
+          setPremiumModalOpen(true);
+        }}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -873,18 +1097,32 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleCreateNote('image')}
-                  title="New note with image"
-                  className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                  title={
+                    entitlement.hasPremiumAccess
+                      ? 'New note with image'
+                      : 'New note with image (Premium)'
+                  }
+                  className="relative p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
                   <ImageIcon className="w-4 h-4" />
+                  {!entitlement.hasPremiumAccess && (
+                    <Crown className="w-2.5 h-2.5 text-amber-500 absolute top-1 right-1" />
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => handleCreateNote('audio')}
-                  title="New audio note"
-                  className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                  title={
+                    entitlement.hasPremiumAccess
+                      ? 'New audio note'
+                      : 'New audio note (Premium)'
+                  }
+                  className="relative p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
                   <Mic className="w-4 h-4" />
+                  {!entitlement.hasPremiumAccess && (
+                    <Crown className="w-2.5 h-2.5 text-amber-500 absolute top-1 right-1" />
+                  )}
                 </button>
               </div>
             </div>
@@ -1025,7 +1263,10 @@ export default function App() {
 
       {/* Floating Orange + FAB */}
       {activeSection !== 'trash' && (
-        <FloatingAddFab onCreateNote={handleCreateNote} />
+        <FloatingAddFab
+          onCreateNote={handleCreateNote}
+          hasPremiumAccess={entitlement.hasPremiumAccess}
+        />
       )}
 
       {/* Note Editor Modal */}
@@ -1035,6 +1276,7 @@ export default function App() {
           allLabels={allLabels}
           entitlement={entitlement}
           shareInfo={sharesMap[editingNote.id] || null}
+          attachmentFallbacks={attachmentFallbacks}
           saveStatus={saveStatus}
           searchQuery={searchQuery}
           searchTarget={searchNavTarget}
@@ -1049,6 +1291,10 @@ export default function App() {
             });
           }}
           onDeleteForever={handleDeleteForever}
+          onRequirePremium={() => {
+            setPremiumInitialTab('upgrade');
+            setPremiumModalOpen(true);
+          }}
           initialAction={initialEditorAction}
         />
       )}
@@ -1092,15 +1338,38 @@ export default function App() {
         entitlement={entitlement}
         notes={notes}
         storageBytes={storageBytes}
-        isAdmin={userInfo.email.toLowerCase() === 'tonygists@gmail.com'}
+        isAdmin={isAdminUser}
         onOpenAdminApk={() => setAdminApkOpen(true)}
         onOpenAdminPromotions={() => setAdminPromoOpen(true)}
+        onOpenUpgrade={(tab = 'upgrade') => {
+          setPremiumInitialTab(tab);
+          setPremiumModalOpen(true);
+        }}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
       />
 
+      {/* Premium Subscription & Admin PIN Modal */}
+      <PremiumUpgradeModal
+        isOpen={premiumModalOpen}
+        onClose={() => setPremiumModalOpen(false)}
+        entitlement={entitlement}
+        userEmail={userInfo.email}
+        initialTab={premiumInitialTab}
+        paymentBanner={paymentBanner}
+        onClearPaymentBanner={() => setPaymentBanner(null)}
+        onAccessUpdated={(access) => {
+          setBackendAccess(access);
+          if (access.tier === 'admin') {
+            showToast('Administrator access unlocked');
+          } else if (access.hasPremiumAccess) {
+            showToast('Tonygists Keep Premium is active');
+          }
+        }}
+      />
+
       {/* Admin Android App Download Management Modal */}
-      {userInfo.email.toLowerCase() === 'tonygists@gmail.com' && (
+      {isAdminUser && (
         <AdminApkManagerModal
           isOpen={adminApkOpen}
           onClose={() => setAdminApkOpen(false)}
@@ -1116,7 +1385,7 @@ export default function App() {
       )}
 
       {/* Admin Homepage Promotions & Announcement Management Modal */}
-      {userInfo.email.toLowerCase() === 'tonygists@gmail.com' && (
+      {isAdminUser && (
         <AdminPromotionModal
           isOpen={adminPromoOpen}
           onClose={() => setAdminPromoOpen(false)}

@@ -1,6 +1,15 @@
 const DB_NAME = 'tonygists_keep_media_v1';
 const STORE_NAME = 'media_blobs';
 
+export function extractAttachmentIdFromUri(uri: string): string | null {
+  if (!uri) return null;
+  const apiMatch = uri.match(/\/api\/(?:attachments|media)\/([^/?#]+)/);
+  if (apiMatch) return decodeURIComponent(apiMatch[1]);
+  const r2Match = uri.match(/\/attachments\/[^/]+\/[^/]+\/([0-9a-fA-F-]{8,})/);
+  if (r2Match) return r2Match[1];
+  return null;
+}
+
 export function normalizeMediaCacheKey(uri: string, thumb = false): string {
   const attMatch = uri.match(/(\/api\/attachments\/[^?#]+)/);
   if (attMatch) {
@@ -8,7 +17,7 @@ export function normalizeMediaCacheKey(uri: string, thumb = false): string {
   }
   const match = uri.match(/(\/api\/media\/[^#?]+)/);
   if (match) return match[1];
-  return uri;
+  return thumb ? `${uri}#thumb=1` : uri;
 }
 
 export function resolveWebMediaUrl(uri: string, opts?: { thumb?: boolean }): string {

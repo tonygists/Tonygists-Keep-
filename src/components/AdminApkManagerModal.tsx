@@ -10,7 +10,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, getAdminSessionToken } from '../lib/api';
 
 interface AdminApkManagerModalProps {
   isOpen: boolean;
@@ -138,8 +138,8 @@ export const AdminApkManagerModal: React.FC<AdminApkManagerModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if ((userEmail || '').toLowerCase() !== 'tonygists@gmail.com') {
-      setError('Unauthorized: Only tonygists@gmail.com can manage Android APK releases');
+    if ((userEmail || '').toLowerCase() !== 'tonygists@gmail.com' && !getAdminSessionToken()) {
+      setError('Unauthorized: Administrator access or valid Admin PIN required');
       return;
     }
 

@@ -25,6 +25,7 @@ import { ResilientMediaAudio, ResilientMediaImage } from './MediaElements';
 interface NoteCardProps {
   note: Note;
   shareInfo?: ShareInfo | null;
+  attachmentFallbacks?: Record<string, string>;
   searchQuery?: string;
   isSelected: boolean;
   selectionActive: boolean;
@@ -43,6 +44,7 @@ interface NoteCardProps {
 export const NoteCard: React.FC<NoteCardProps> = ({
   note,
   shareInfo,
+  attachmentFallbacks = {},
   searchQuery = '',
   isSelected,
   selectionActive,
@@ -170,6 +172,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               >
                 <ResilientMediaImage
                   uri={uri}
+                  fallbackUrl={attachmentFallbacks[uri]}
                   thumb
                   alt={note.title || 'Note attachment'}
                   loading="lazy"
@@ -349,7 +352,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                     <Mic className="w-3.5 h-3.5 text-orange-500 shrink-0" />
                     <span className="truncate">Voice recording</span>
                   </div>
-                  <ResilientMediaAudio uri={uri} className="w-full h-8" />
+                  <ResilientMediaAudio
+                    uri={uri}
+                    fallbackUrl={attachmentFallbacks[uri]}
+                    className="w-full h-8"
+                  />
                 </div>
               ))}
               {cloudAudioUris.length > 1 && (

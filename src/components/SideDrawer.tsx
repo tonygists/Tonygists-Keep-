@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Archive,
   Bell,
+  Crown,
   Download,
   Info,
   Lightbulb,
@@ -27,6 +28,8 @@ interface SideDrawerProps {
   onOpenAdminApk?: () => void;
   onOpenAdminPromotions?: () => void;
   hasActiveApk?: boolean;
+  hasPremiumAccess?: boolean;
+  onOpenUpgrade?: () => void;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
 }
@@ -43,6 +46,8 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   onOpenAdminApk,
   onOpenAdminPromotions,
   hasActiveApk,
+  hasPremiumAccess,
+  onOpenUpgrade,
   onOpenAbout,
   onOpenSettings,
 }) => {
@@ -211,6 +216,20 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
               <Download className="w-5 h-5 shrink-0 text-orange-500" />
               <span>Download Android App</span>
             </a>
+          )}
+
+          {onOpenUpgrade && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenUpgrade();
+                onClose();
+              }}
+              className={navBtnClass(false)}
+            >
+              <Crown className="w-5 h-5 shrink-0 text-amber-500" />
+              <span>{hasPremiumAccess ? 'Premium & Access' : 'Upgrade to Premium'}</span>
+            </button>
           )}
 
           <button

@@ -74,6 +74,15 @@ export function runMigrations() {
     const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
     db.exec(sql);
   }
+
+  try {
+    const attCols = db.prepare("PRAGMA table_info('note_attachments')").all() as Array<{ name: string }>;
+    if (attCols.length > 0 && !attCols.some((c) => c.name === 'public_url')) {
+      db.exec("ALTER TABLE note_attachments ADD COLUMN public_url TEXT NOT NULL DEFAULT '';");
+    }
+  } catch {
+    // Ignore if already exists
+  }
 }
 
 runMigrations();

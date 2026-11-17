@@ -4,6 +4,7 @@ import { getCachedMediaObjectUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 
 interface ResilientMediaImageProps {
   uri: string;
+  fallbackUrl?: string;
   alt: string;
   className?: string;
   thumb?: boolean;
@@ -14,6 +15,7 @@ interface ResilientMediaImageProps {
 
 export const ResilientMediaImage: React.FC<ResilientMediaImageProps> = ({
   uri,
+  fallbackUrl,
   alt,
   className = '',
   thumb = false,
@@ -22,18 +24,20 @@ export const ResilientMediaImage: React.FC<ResilientMediaImageProps> = ({
   onLoad,
 }) => {
   const [src, setSrc] = useState(() => resolveWebMediaUrl(uri, { thumb }));
-  const [triedFallback, setTriedFallback] = useState(false);
+  const [triedFullRes, setTriedFullRes] = useState(false);
+  const [triedFallbackUrl, setTriedFallbackUrl] = useState(false);
   const [triedCache, setTriedCache] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setSrc(resolveWebMediaUrl(uri, { thumb }));
-    setTriedFallback(false);
+    setTriedFullRes(false);
+    setTriedFallbackUrl(false);
     setTriedCache(false);
     setLoaded(false);
     setFailed(false);
-  }, [uri, thumb]);
+  }, [uri, fallbackUrl, thumb]);
 
   useEffect(() => {
     return () => {
@@ -42,18 +46,27 @@ export const ResilientMediaImage: React.FC<ResilientMediaImageProps> = ({
   }, [src]);
 
   const handleError = async () => {
-    // If thumbnail failed (e.g., Android-uploaded image without a WebP thumb), fall back to full resolution
-    if (thumb && !triedFallback) {
-      setTriedFallback(true);
+    // 1. If thumbnail failed (e.g., Android-uploaded image without WebP thumb), try full resolution
+    if (thumb && !triedFullRes) {
+      setTriedFullRes(true);
       setSrc(resolveWebMediaUrl(uri, { thumb: false }));
       return;
     }
 
+    // 2. If custom R2 public domain failed (or vice versa), fall back to signed proxy URL
+    if (fallbackUrl && !triedFallbackUrl && resolveWebMediaUrl(fallbackUrl) !== src) {
+      setTriedFallbackUrl(true);
+      setSrc(resolveWebMediaUrl(fallbackUrl));
+      return;
+    }
+
+    // 3. Fall back to offline IndexedDB blob cache
     if (!triedCache) {
       setTriedCache(true);
       const cached =
         (await getCachedMediaObjectUrl(uri, thumb)) ||
-        (thumb ? await getCachedMediaObjectUrl(uri, false) : null);
+        (thumb ? await getCachedMediaObjectUrl(uri, false) : null) ||
+        (fallbackUrl ? await getCachedMediaObjectUrl(fallbackUrl, false) : null);
       if (cached) {
         setSrc(cached);
         setLoaded(true);
@@ -65,7 +78,8 @@ export const ResilientMediaImage: React.FC<ResilientMediaImageProps> = ({
 
   const handleManualRetry = (e: React.MouseEvent) => {
     e.stopPropagation();
-    setTriedFallback(false);
+    setTriedFullRes(false);
+    setTriedFallbackUrl(false);
     setTriedCache(false);
     setLoaded(false);
     setFailed(false);
@@ -117,22 +131,26 @@ export const ResilientMediaImage: React.FC<ResilientMediaImageProps> = ({
 
 interface ResilientMediaAudioProps {
   uri: string;
+  fallbackUrl?: string;
   className?: string;
 }
 
 export const ResilientMediaAudio: React.FC<ResilientMediaAudioProps> = ({
   uri,
+  fallbackUrl,
   className = 'w-full h-9',
 }) => {
   const [src, setSrc] = useState(() => resolveWebMediaUrl(uri));
+  const [triedFallbackUrl, setTriedFallbackUrl] = useState(false);
   const [triedCache, setTriedCache] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setSrc(resolveWebMediaUrl(uri));
+    setTriedFallbackUrl(false);
     setTriedCache(false);
     setFailed(false);
-  }, [uri]);
+  }, [uri, fallbackUrl]);
 
   useEffect(() => {
     return () => {
@@ -141,9 +159,16 @@ export const ResilientMediaAudio: React.FC<ResilientMediaAudioProps> = ({
   }, [src]);
 
   const handleError = async () => {
+    if (fallbackUrl && !triedFallbackUrl && resolveWebMediaUrl(fallbackUrl) !== src) {
+      setTriedFallbackUrl(true);
+      setSrc(resolveWebMediaUrl(fallbackUrl));
+      return;
+    }
     if (!triedCache) {
       setTriedCache(true);
-      const cached = await getCachedMediaObjectUrl(uri);
+      const cached =
+        (await getCachedMediaObjectUrl(uri)) ||
+        (fallbackUrl ? await getCachedMediaObjectUrl(fallbackUrl) : null);
       if (cached) {
         setSrc(cached);
         return;
@@ -160,6 +185,7 @@ export const ResilientMediaAudio: React.FC<ResilientMediaAudioProps> = ({
         <button
           type="button"
           onClick={() => {
+            setTriedFallbackUrl(false);
             setTriedCache(false);
             setFailed(false);
             const base = resolveWebMediaUrl(uri);

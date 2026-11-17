@@ -13,7 +13,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, getAdminSessionToken } from '../lib/api';
 import type { HomepagePromotion } from '../types';
 import { PromotionalBanner } from './PromotionalBanner';
 
@@ -123,8 +123,8 @@ export const AdminPromotionModal: React.FC<AdminPromotionModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if ((userEmail || '').toLowerCase() !== 'tonygists@gmail.com') {
-      setError('Unauthorized: Only tonygists@gmail.com can manage homepage promotions');
+    if ((userEmail || '').toLowerCase() !== 'tonygists@gmail.com' && !getAdminSessionToken()) {
+      setError('Unauthorized: Administrator access or valid Admin PIN required');
       return;
     }
 

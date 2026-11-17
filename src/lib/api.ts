@@ -2,6 +2,9 @@ import type {
   AdminAndroidAppConfig,
   AndroidAppRelease,
   AndroidDownloadAnalytics,
+  AttachmentMetadata,
+  CleanupAuditResult,
+  EntitlementState,
   HomepagePromotion,
   Note,
   PublicAndroidAppConfig,
@@ -10,9 +13,29 @@ import type {
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
 
+const ADMIN_SESSION_STORAGE_KEY = 'tgk_admin_session_token';
+
+export function getAdminSessionToken(): string {
+  try {
+    return sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAdminSessionToken(token: string | null) {
+  try {
+    if (token) sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
+    else sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const execute = async (forceRefresh: boolean) => {
     const token = await getFirebaseIdToken(forceRefresh);
+    const adminSession = getAdminSessionToken();
     const headers: Record<string, string> = {
       ...(options.headers as Record<string, string>),
     };
@@ -21,6 +44,9 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     }
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
+    }
+    if (adminSession) {
+      headers['X-Admin-Session'] = adminSession;
     }
 
     return fetch(path, {
@@ -150,36 +176,187 @@ export const api = {
     });
   },
 
-  uploadMedia(payload: {
-    attachmentId?: string;
-    noteId: string;
-    kind: 'image' | 'drawing' | 'audio';
-    filename: string;
-    mimeType: string;
-    base64Data: string;
-    thumbnailBase64?: string;
-    width?: number | null;
-    height?: number | null;
-    sourcePlatform?: 'android' | 'web';
-  }) {
-    return apiFetch<{
-      id: string;
-      url: string;
-      thumbnailUrl?: string;
+  async uploadMedia(
+    payload: {
+      attachmentId?: string;
+      noteId: string;
+      kind: 'image' | 'drawing' | 'audio';
       filename: string;
       mimeType: string;
-      sizeBytes: number;
-    }>('/api/media', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+      base64Data: string;
+      thumbnailBase64?: string;
+      width?: number | null;
+      height?: number | null;
+      sourcePlatform?: 'android' | 'web';
+    },
+    onProgress?: (percent: number) => void
+  ): Promise<{
+    id: string;
+    attachmentId?: string;
+    url: string;
+    publicUrl?: string;
+    fallbackUrl?: string;
+    relativeUrl?: string;
+    thumbnailUrl?: string;
+    r2ObjectKey?: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+  }> {
+    if (!onProgress) {
+      return apiFetch('/api/attachments', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const token = await getFirebaseIdToken(false);
+    const adminSession = getAdminSessionToken();
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/attachments', true);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      if (adminSession) xhr.setRequestHeader('X-Admin-Session', adminSession);
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let data: any = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(100);
+          resolve(data);
+        } else {
+          const err: any = new Error(data.error || `Upload failed (${xhr.status})`);
+          err.status = xhr.status;
+          err.data = data;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during attachment upload'));
+      xhr.send(JSON.stringify(payload));
     });
   },
 
   deleteMedia(url: string, noteId?: string) {
-    return apiFetch<{ ok: boolean }>('/api/media', {
+    return apiFetch<{ ok: boolean; deletedCount?: number; failedCount?: number }>('/api/media', {
       method: 'DELETE',
       body: JSON.stringify({ url, noteId }),
     });
+  },
+
+  getNoteAttachments(noteId: string) {
+    return apiFetch<{ attachments: AttachmentMetadata[] }>(
+      `/api/notes/${encodeURIComponent(noteId)}/attachments`
+    );
+  },
+
+  deleteNoteFromCloud(
+    noteId: string,
+    attachmentUrls: string[] = [],
+    reason: 'note_deleted' | 'trash_expired' = 'note_deleted'
+  ) {
+    return apiFetch<{ ok: boolean; cleanup: CleanupAuditResult }>(
+      `/api/notes/${encodeURIComponent(noteId)}`,
+      {
+        method: 'DELETE',
+        body: JSON.stringify({ attachmentUrls, reason }),
+      }
+    );
+  },
+
+  emptyTrashInCloud(
+    notes: Array<{ noteId: string; attachmentUrls?: string[] }>,
+    reason: 'trash_emptied' | 'trash_expired' = 'trash_emptied'
+  ) {
+    return apiFetch<{
+      ok: boolean;
+      notesDeleted: number;
+      totalAttachmentsDeleted: number;
+      totalFailed: number;
+    }>('/api/notes/empty-trash', {
+      method: 'POST',
+      body: JSON.stringify({ notes, reason }),
+    });
+  },
+
+  // ==========================================
+  // BILLING, PAYSTACK SUBSCRIPTIONS & ADMIN PIN
+  // ==========================================
+  getBillingStatus() {
+    return apiFetch<EntitlementState>('/api/billing/status', { cache: 'no-store' });
+  },
+
+  initializeBillingCheckout(callbackOrigin?: string) {
+    return apiFetch<{
+      ok: boolean;
+      authorizationUrl: string;
+      accessCode: string;
+      reference: string;
+      planCode: string;
+      amountNgn: number;
+      currency: string;
+    }>('/api/billing/initialize', {
+      method: 'POST',
+      body: JSON.stringify({ callbackOrigin: callbackOrigin || window.location.origin }),
+    });
+  },
+
+  verifyBillingPayment(reference: string) {
+    return apiFetch<{
+      ok: boolean;
+      verified: boolean;
+      message: string;
+      access: EntitlementState;
+    }>('/api/billing/verify', {
+      method: 'POST',
+      body: JSON.stringify({ reference }),
+    });
+  },
+
+  cancelBillingSubscription() {
+    return apiFetch<{
+      ok: boolean;
+      cancelled: boolean;
+      message: string;
+      access: EntitlementState;
+    }>('/api/billing/cancel', {
+      method: 'POST',
+    });
+  },
+
+  async verifyAdminPin(pin: string) {
+    const res = await apiFetch<{
+      ok: boolean;
+      adminSessionToken: string;
+      expiresAt: number;
+      access: EntitlementState;
+    }>('/api/admin/pin/verify', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+    if (res.ok && res.adminSessionToken) {
+      setAdminSessionToken(res.adminSessionToken);
+    }
+    return res;
+  },
+
+  async lockAdminPin() {
+    try {
+      return await apiFetch<{ ok: boolean; access: EntitlementState }>('/api/admin/pin/logout', {
+        method: 'POST',
+      });
+    } finally {
+      setAdminSessionToken(null);
+    }
   },
 
   getMyShares() {
@@ -381,6 +558,8 @@ export const api = {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/admin/apk/upload', true);
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      const adminSession = getAdminSessionToken();
+      if (adminSession) xhr.setRequestHeader('X-Admin-Session', adminSession);
       xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
       xhr.setRequestHeader('X-APK-Filename', encodeURIComponent(file.name));
       xhr.setRequestHeader('X-App-Name', encodeURIComponent(metadata.appName));
@@ -687,7 +866,13 @@ export function blobToBase64(blob: Blob): Promise<string> {
 }
 
 export function isCloudHttpUri(uri: string): boolean {
-  return uri.startsWith('http://') || uri.startsWith('https://') || uri.startsWith('/api/media/');
+  return (
+    uri.startsWith('http://') ||
+    uri.startsWith('https://') ||
+    uri.startsWith('/api/media/') ||
+    uri.startsWith('/api/attachments/') ||
+    uri.startsWith('data:')
+  );
 }
 
 export function isLocalDeviceUri(uri: string): boolean {
