@@ -89,14 +89,29 @@ export const PromotionalBanner: React.FC<PromotionalBannerProps> = ({
 
   if (!previewData && explicitlyDisabled) return null;
 
-  const downloadHref = previewData
-    ? activeData.downloadUrl
-    : '/api/promotions/click';
+  const rawUrl = (activeData.downloadUrl || '').trim();
+  const targetDownloadUrl = /^https?:\/\//i.test(rawUrl)
+    ? rawUrl
+    : DEFAULT_PROMO.downloadUrl;
+
+  const trackPromoClick = () => {
+    if (previewData) return;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        navigator.sendBeacon('/api/promotions/click');
+        return;
+      }
+      fetch('/api/promotions/click', { method: 'POST', keepalive: true }).catch(() => {});
+    } catch {
+      // Non-blocking analytics failure must never block navigation
+    }
+  };
 
   const handleBannerClick = (e: React.MouseEvent) => {
-    // If clicking on an internal anchor or button, let default action trigger
+    // Let native <a> links and <button> elements handle their own navigation without double-opening
     if ((e.target as HTMLElement).closest('button, a')) return;
-    window.open(activeData.downloadUrl, '_blank', 'noopener,noreferrer');
+    trackPromoClick();
+    window.open(targetDownloadUrl, '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -169,11 +184,14 @@ export const PromotionalBanner: React.FC<PromotionalBannerProps> = ({
           {/* Download CTA Button & Security Note */}
           <div className="pt-2 flex flex-col sm:flex-row sm:items-center gap-4">
             <a
-              href={downloadHref}
+              href={targetDownloadUrl}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="font-poppins group/btn inline-flex items-center justify-center gap-3 rounded-2xl bg-gradient-to-r from-amber-400 via-amber-500 to-yellow-500 px-7 py-4 text-sm font-black tracking-wide text-slate-950 shadow-xl shadow-amber-500/25 transition-all duration-200 hover:from-amber-300 hover:to-yellow-400 hover:shadow-amber-400/40 hover:scale-[1.02] active:scale-[0.98]"
+              onClick={(e) => {
+                e.stopPropagation();
+                trackPromoClick();
+              }}
+              className="font-poppins group/btn relative z-20 inline-flex items-center justify-center gap-3 rounded-2xl bg-gradient-to-r from-amber-400 via-amber-500 to-yellow-500 px-7 py-4 text-sm font-black tracking-wide text-slate-950 shadow-xl shadow-amber-500/25 transition-all duration-200 hover:from-amber-300 hover:to-yellow-400 hover:shadow-amber-400/40 hover:scale-[1.02] active:scale-[0.98] cursor-pointer touch-manipulation"
             >
               <Download className="h-5 w-5 transition-transform duration-200 group-hover/btn:-translate-y-0.5" />
               <span>{activeData.buttonText || 'DOWNLOAD NOW'}</span>
@@ -193,23 +211,34 @@ export const PromotionalBanner: React.FC<PromotionalBannerProps> = ({
 
         {/* Right Column: Promotional Graphic / Android Smartphone Mockup */}
         <div className="lg:col-span-5 flex justify-center items-center">
-          {activeData.bannerImageUrl ? (
-            <div className="relative w-full max-w-sm rounded-2xl overflow-hidden border border-amber-500/30 shadow-2xl bg-slate-950/60 group-hover:border-amber-400/60 transition">
-              <img
-                src={activeData.bannerImageUrl}
-                alt={activeData.title}
-                className="w-full h-auto object-cover max-h-80 sm:max-h-96"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" />
-            </div>
-          ) : (
-            /* Professional Android Smartphone Mockup */
-            <div className="relative w-64 sm:w-72 select-none py-2 transition-transform duration-300 group-hover:scale-[1.02]">
-              {/* Gold Glow Behind Device */}
-              <div className="absolute -inset-2 rounded-[42px] bg-gradient-to-tr from-amber-500/25 via-blue-500/20 to-amber-300/25 blur-xl opacity-75 group-hover:opacity-100 transition-opacity" />
+          <a
+            href={targetDownloadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              e.stopPropagation();
+              trackPromoClick();
+            }}
+            aria-label={`${activeData.buttonText || 'DOWNLOAD NOW'} - ${activeData.title}`}
+            className="relative z-20 flex justify-center items-center w-full cursor-pointer touch-manipulation focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-3xl"
+          >
+            {activeData.bannerImageUrl ? (
+              <div className="relative w-full max-w-sm rounded-2xl overflow-hidden border border-amber-500/30 shadow-2xl bg-slate-950/60 group-hover:border-amber-400/60 transition">
+                <img
+                  src={activeData.bannerImageUrl}
+                  alt={activeData.title}
+                  className="w-full h-auto object-cover max-h-80 sm:max-h-96"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" />
+              </div>
+            ) : (
+              /* Professional Android Smartphone Mockup */
+              <div className="relative w-64 sm:w-72 select-none py-2 transition-transform duration-300 group-hover:scale-[1.02]">
+                {/* Gold Glow Behind Device */}
+                <div className="pointer-events-none absolute -inset-2 rounded-[42px] bg-gradient-to-tr from-amber-500/25 via-blue-500/20 to-amber-300/25 blur-xl opacity-75 group-hover:opacity-100 transition-opacity" />
 
-              {/* Smartphone Outer Titanium Frame */}
-              <div className="relative rounded-[40px] border-[4px] border-amber-500/40 bg-[#0B0F19] p-2.5 shadow-2xl shadow-black ring-1 ring-white/10">
+                {/* Smartphone Outer Titanium Frame */}
+                <div className="relative rounded-[40px] border-[4px] border-amber-500/40 bg-[#0B0F19] p-2.5 shadow-2xl shadow-black ring-1 ring-white/10">
                 {/* Smartphone Screen Enclosure */}
                 <div className="relative h-[380px] sm:h-[400px] w-full overflow-hidden rounded-[32px] bg-[#121622] border border-slate-800 flex flex-col justify-between">
                   {/* Status Bar */}
@@ -299,7 +328,8 @@ export const PromotionalBanner: React.FC<PromotionalBannerProps> = ({
                 </div>
               </div>
             </div>
-          )}
+            )}
+          </a>
         </div>
       </div>
     </aside>

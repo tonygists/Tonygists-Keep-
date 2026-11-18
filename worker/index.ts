@@ -775,6 +775,11 @@ export default {
       });
     }
 
+    if (pathname === '/api/promotions/click' && request.method === 'POST') {
+      await env.DB.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run().catch(() => {});
+      return json({ ok: true }, 200, { 'Cache-Control': 'no-store' });
+    }
+
     if (pathname.startsWith('/api/promotions/image/') && request.method === 'GET') {
       const filename = pathname.replace('/api/promotions/image/', '').split('/')[0];
       const key = `promotions/${filename}`;

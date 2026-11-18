@@ -1872,5 +1872,10 @@ export function createApiRouter() {
     res.redirect(targetUrl);
   });
 
+  router.post('/promotions/click', (_req, res) => {
+    db.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run();
+    res.json({ ok: true });
+  });
+
   return router;
 }
