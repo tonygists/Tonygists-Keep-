@@ -99,7 +99,7 @@ export function parseAppRoute(
   const normalized = pathname.replace(/\/+$/, '') || '/';
   const lower = normalized.toLowerCase();
 
-  if (lower === '/') {
+  if (lower === '/' || lower === '/home') {
     return { section: 'notes', labelName: '', modal: null, canonicalPath: '/' };
   }
   if (lower === '/reminders') {

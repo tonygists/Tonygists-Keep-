@@ -12,6 +12,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronUp,
+  Copy,
   Crown,
   Download,
   Edit3,
@@ -45,6 +46,7 @@ import {
   isCloudHttpUri,
   isLocalDeviceUri,
 } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
 import { cacheMediaDataUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 import {
@@ -54,6 +56,7 @@ import {
   updatePendingUploadStatus,
 } from '../lib/offlineAttachments';
 import {
+  buildNoteSectionCopyText,
   findNoteOccurrences,
   splitTextWithHighlights,
   type SearchNavTarget,
@@ -155,6 +158,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
   const [pendingUploads, setPendingUploads] = useState<PendingUploadRecord[]>([]);
   const [localFallbacks, setLocalFallbacks] = useState<Record<string, string>>({});
+  const [editorCopyFeedback, setEditorCopyFeedback] = useState<string | null>(null);
 
   // Reminder draft fields
   const defaultRemDate = useMemo(() => {
@@ -1253,7 +1257,37 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex flex-wrap items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  const occ = noteOccurrences[Math.min(activeOccurrenceIdx, noteOccurrences.length - 1)];
+                  const text = occ?.paragraphText || occ?.snippetMatch || '';
+                  if (!text) return;
+                  const res = await copyTextToClipboard(text);
+                  setEditorCopyFeedback(res.ok ? 'Copied successfully!' : res.error || 'Unable to copy.');
+                  window.setTimeout(() => setEditorCopyFeedback(null), 2500);
+                }}
+                title="Copy matching paragraph"
+                className="px-2 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1 hover:bg-purple-50 dark:hover:bg-purple-900/30 touch-manipulation"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy match</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const text = buildNoteSectionCopyText(liveNote);
+                  const res = await copyTextToClipboard(text);
+                  setEditorCopyFeedback(res.ok ? 'Copied successfully!' : res.error || 'Unable to copy.');
+                  window.setTimeout(() => setEditorCopyFeedback(null), 2500);
+                }}
+                title="Copy entire note section"
+                className="px-2 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1 hover:bg-purple-50 dark:hover:bg-purple-900/30 touch-manipulation"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy section</span>
+              </button>
               <button
                 type="button"
                 onClick={() => jumpToOccurrence(activeOccurrenceIdx - 1)}
@@ -1300,6 +1334,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 </button>
               )}
             </div>
+            {editorCopyFeedback && (
+              <div role="status" className="w-full text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                {editorCopyFeedback}
+              </div>
+            )}
           </div>
         )}
 
@@ -1578,21 +1617,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           {/* Title (highlighted in search mode; tap to edit) */}
           {isSearchActive && !isEditingTitle && title ? (
             <h2
-              role="button"
-              tabIndex={0}
               onClick={() => {
+                const sel = window.getSelection()?.toString();
+                if (sel && sel.length > 0) return;
                 setIsEditingTitle(true);
                 requestAnimationFrame(() => titleInputRef.current?.focus());
               }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setIsEditingTitle(true);
-                  requestAnimationFrame(() => titleInputRef.current?.focus());
-                }
-              }}
-              title="Click to edit title"
-              className="w-full font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white cursor-text break-words"
+              title="Tap to edit title (or select text to copy)"
+              style={{ WebkitUserSelect: 'text', userSelect: 'text', WebkitTouchCallout: 'default' }}
+              className="w-full font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white cursor-text break-words select-text"
             >
               <HighlightedText
                 text={title}
@@ -1657,18 +1690,13 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
               {isSearchActive && !isEditingBody && content ? (
                 <div
-                  role="button"
-                  tabIndex={0}
                   onClick={() => {
+                    const sel = window.getSelection()?.toString();
+                    if (sel && sel.length > 0) return;
                     setIsEditingBody(true);
                     requestAnimationFrame(() => contentRef.current?.focus());
                   }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      setIsEditingBody(true);
-                      requestAnimationFrame(() => contentRef.current?.focus());
-                    }
-                  }}
+                  style={{ WebkitUserSelect: 'text', userSelect: 'text', WebkitTouchCallout: 'default' }}
                   className="min-h-[180px] text-sm sm:text-base text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words leading-relaxed cursor-text select-text"
                 >
                   <HighlightedText

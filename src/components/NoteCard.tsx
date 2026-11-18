@@ -18,7 +18,7 @@ import {
   Users,
 } from 'lucide-react';
 import { isCloudHttpUri, isLocalDeviceUri } from '../lib/api';
-import { copyTextToClipboard } from '../lib/clipboard';
+import { copyTextToClipboard, type CopyResult } from '../lib/clipboard';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
 import {
   buildNoteSectionCopyText,
@@ -28,6 +28,12 @@ import {
 import type { Note, ShareInfo } from '../types';
 import { HighlightedText } from './HighlightedText';
 import { ResilientMediaAudio, ResilientMediaImage } from './MediaElements';
+
+const SELECTABLE_TEXT_STYLE: React.CSSProperties = {
+  WebkitUserSelect: 'text',
+  userSelect: 'text',
+  WebkitTouchCallout: 'default',
+};
 
 interface NoteCardProps {
   note: Note;
@@ -39,7 +45,7 @@ interface NoteCardProps {
   onToggleSelect: (id: string) => void;
   onOpen: (note: Note) => void;
   onOpenSearchMatch?: (note: Note, target: SearchNavTarget) => void;
-  onCopyText?: (text: string) => void;
+  onCopyText?: (text: string) => Promise<CopyResult | boolean | void> | void;
   onTogglePin: (note: Note) => void;
   onChangeColor: (note: Note, hexColor: string) => void;
   onToggleArchive: (note: Note) => void;
@@ -117,17 +123,20 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
   const handleCopy = async (text: string, key: string) => {
     if (!text) return;
+    let res: CopyResult;
     if (onCopyText) {
-      onCopyText(text);
-      setCopiedKey(key);
-      setCopyFeedbackMsg('Copied successfully!');
-      setTimeout(() => {
-        setCopiedKey((cur) => (cur === key ? null : cur));
-        setCopyFeedbackMsg((cur) => (cur === 'Copied successfully!' ? null : cur));
-      }, 2000);
-      return;
+      const externalRes = await onCopyText(text);
+      if (externalRes && typeof externalRes === 'object' && 'ok' in externalRes) {
+        res = externalRes;
+      } else if (externalRes === false) {
+        res = { ok: false, error: 'Unable to copy.' };
+      } else {
+        res = { ok: true };
+      }
+    } else {
+      res = await copyTextToClipboard(text);
     }
-    const res = await copyTextToClipboard(text);
+
     if (res.ok) {
       setCopiedKey(key);
       setCopyFeedbackMsg('Copied successfully!');
@@ -233,15 +242,39 @@ export const NoteCard: React.FC<NoteCardProps> = ({
           {/* Header row: Title + Pin button */}
           <div className="flex items-start justify-between gap-2 min-w-0">
             {note.title ? (
-              <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0 select-text">
-                <HighlightedText
-                  text={note.title}
-                  query={trimmedQuery}
-                  onCopyMatchText={
-                    isSearching ? (matched) => handleCopy(matched, `title-match-${note.id}`) : undefined
-                  }
-                />
-              </h3>
+              <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                <h3
+                  style={SELECTABLE_TEXT_STYLE}
+                  onClick={isSearching ? (e) => e.stopPropagation() : undefined}
+                  className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0 select-text"
+                >
+                  <HighlightedText
+                    text={note.title}
+                    query={trimmedQuery}
+                    onCopyMatchText={
+                      isSearching ? (matched) => handleCopy(matched, `title-match-${note.id}`) : undefined
+                    }
+                  />
+                </h3>
+                {isSearching && note.title.toLowerCase().includes(trimmedQuery.toLowerCase()) && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCopy(note.title, `title-full-${note.id}`);
+                    }}
+                    aria-label="Copy matching title"
+                    title="Copy matching title"
+                    className="min-w-[34px] min-h-[34px] shrink-0 flex items-center justify-center rounded-lg hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 transition-colors touch-manipulation"
+                  >
+                    {copiedKey === `title-full-${note.id}` ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
             ) : (
               <span className="sr-only">Untitled note</span>
             )}
@@ -266,7 +299,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
           {/* Search-aware preview OR standard note text preview */}
           {isSearching && occurrences.length > 1 ? (
-            <div className="space-y-1.5 select-text" onClick={(e) => e.stopPropagation()}>
+            <div
+              style={SELECTABLE_TEXT_STYLE}
+              className="space-y-1.5 select-text"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <span className="text-[11px] font-semibold text-orange-600 dark:text-orange-400 tabular-nums">
                   {occurrences.length} matches in note
@@ -274,7 +311,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 <button
                   type="button"
                   onClick={() => handleCopy(buildNoteSectionCopyText(note), `section-${note.id}`)}
-                  className="inline-flex items-center gap-1 px-2 py-1 min-h-[30px] rounded-lg bg-black/5 dark:bg-white/10 hover:bg-purple-100 dark:hover:bg-purple-900/40 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] rounded-lg bg-black/5 dark:bg-white/10 hover:bg-purple-100 dark:hover:bg-purple-900/40 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors touch-manipulation"
                   title="Copy entire note section"
                 >
                   {copiedKey === `section-${note.id}` ? (
@@ -296,9 +333,13 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                   return (
                     <div
                       key={occKey}
+                      style={SELECTABLE_TEXT_STYLE}
                       className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 bg-black/5 dark:bg-white/10 text-xs text-slate-800 dark:text-slate-200 leading-snug break-words select-text"
                     >
-                      <div className="flex-1 min-w-0 select-text whitespace-pre-wrap">
+                      <div
+                        style={SELECTABLE_TEXT_STYLE}
+                        className="flex-1 min-w-0 select-text whitespace-pre-wrap"
+                      >
                         <span className="inline-block font-semibold text-[10px] text-slate-500 dark:text-slate-400 mr-1.5 tabular-nums">
                           #{occ.occurrenceIndex + 1}
                           {occ.contextLabel ? ` (${occ.contextLabel})` : ''}
@@ -306,6 +347,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                         {occ.hasMoreBefore && <span className="text-slate-400">…</span>}
                         <span>{occ.snippetPrefix}</span>
                         <mark
+                          style={SELECTABLE_TEXT_STYLE}
                           title="Click to copy highlighted match"
                           onClick={(e) => {
                             const sel = window.getSelection()?.toString();
@@ -327,7 +369,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                           onClick={() => handleCopy(occ.paragraphText, `para-${occKey}`)}
                           aria-label="Copy matching paragraph"
                           title="Copy paragraph containing this match"
-                          className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 transition-colors"
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 transition-colors touch-manipulation"
                         >
                           {copiedKey === `para-${occKey}` ? (
                             <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
@@ -344,7 +386,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                             }}
                             aria-label="Open note at match"
                             title="Open note at this match"
-                            className="min-w-[30px] min-h-[34px] flex items-center justify-center rounded-lg hover:bg-purple-100 dark:hover:bg-purple-900/40 text-purple-700 dark:text-purple-300 transition-colors"
+                            className="min-w-[34px] min-h-[38px] flex items-center justify-center rounded-lg hover:bg-purple-100 dark:hover:bg-purple-900/40 text-purple-700 dark:text-purple-300 transition-colors touch-manipulation"
                           >
                             <ArrowUpRight className="w-4 h-4" />
                           </button>
@@ -372,14 +414,22 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               )}
             </div>
           ) : isSearching && contentOccurrences.length === 1 ? (
-            <div className="space-y-1.5 select-text" onClick={(e) => e.stopPropagation()}>
+            <div
+              style={SELECTABLE_TEXT_STYLE}
+              className="space-y-1.5 select-text"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 bg-black/5 dark:bg-white/10">
-                <p className="flex-1 min-w-0 text-xs sm:text-sm text-slate-700 dark:text-slate-200 break-words leading-relaxed select-text whitespace-pre-wrap">
+                <p
+                  style={SELECTABLE_TEXT_STYLE}
+                  className="flex-1 min-w-0 text-xs sm:text-sm text-slate-700 dark:text-slate-200 break-words leading-relaxed select-text whitespace-pre-wrap"
+                >
                   {contentOccurrences[0].hasMoreBefore && (
                     <span className="text-slate-400">…</span>
                   )}
                   <span>{contentOccurrences[0].snippetPrefix}</span>
                   <mark
+                    style={SELECTABLE_TEXT_STYLE}
                     title="Click to copy highlighted match"
                     onClick={(e) => {
                       const sel = window.getSelection()?.toString();
@@ -403,7 +453,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                   }
                   aria-label="Copy matching paragraph"
                   title="Copy paragraph containing this match"
-                  className="min-w-[34px] min-h-[34px] shrink-0 flex items-center justify-center rounded-lg hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 transition-colors"
+                  className="min-w-[38px] min-h-[38px] shrink-0 flex items-center justify-center rounded-lg hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 transition-colors touch-manipulation"
                 >
                   {copiedKey === `single-para-${note.id}` ? (
                     <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
@@ -416,7 +466,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 <button
                   type="button"
                   onClick={() => handleCopy(buildNoteSectionCopyText(note), `section-${note.id}`)}
-                  className="inline-flex items-center gap-1 px-2 py-1 min-h-[30px] rounded-lg bg-black/5 dark:bg-white/10 hover:bg-purple-100 dark:hover:bg-purple-900/40 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] rounded-lg bg-black/5 dark:bg-white/10 hover:bg-purple-100 dark:hover:bg-purple-900/40 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors touch-manipulation"
                   title="Copy entire note section"
                 >
                   {copiedKey === `section-${note.id}` ? (
@@ -438,7 +488,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                       if (selectionActive) onToggleSelect(note.id);
                       else onOpenSearchMatch(note, contentOccurrences[0]);
                     }}
-                    className="text-[11px] font-semibold text-purple-700 dark:text-purple-300 hover:underline px-1.5 py-1"
+                    className="text-[11px] font-semibold text-purple-700 dark:text-purple-300 hover:underline px-2 py-1.5 touch-manipulation"
                   >
                     Open match
                   </button>
@@ -452,7 +502,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             </div>
           ) : (
             note.content && (
-              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words line-clamp-6 leading-relaxed select-text">
+              <p
+                style={SELECTABLE_TEXT_STYLE}
+                onClick={isSearching ? (e) => e.stopPropagation() : undefined}
+                className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words line-clamp-6 leading-relaxed select-text"
+              >
                 <HighlightedText
                   text={note.content}
                   query={trimmedQuery}
@@ -509,39 +563,73 @@ export const NoteCard: React.FC<NoteCardProps> = ({
           {/* Checklist preview */}
           {note.checklist.length > 0 && (!isSearching || occurrences.length <= 1) && (
             <div className="space-y-1.5 pt-0.5">
-              {visibleChecklist.map((item) => (
-                <div
-                  key={item.id}
-                  onClick={(e) => {
-                    if (isSearching && onOpenSearchMatch) {
-                      const match = occurrences.find((o) => o.checklistItemId === item.id);
-                      if (match) {
+              {visibleChecklist.map((item) => {
+                const checklistMatch = isSearching
+                  ? occurrences.find((o) => o.checklistItemId === item.id)
+                  : undefined;
+                return (
+                  <div
+                    key={item.id}
+                    onClick={(e) => {
+                      if (isSearching) {
                         e.stopPropagation();
-                        onOpenSearchMatch(note, match);
                         return;
                       }
-                    }
-                    e.stopPropagation();
-                    onToggleChecklistItem(note, item.id);
-                  }}
-                  className="flex items-start gap-2 text-xs sm:text-sm text-slate-800 dark:text-slate-200 hover:opacity-80"
-                >
-                  {item.isChecked ? (
-                    <CheckSquare className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <Square className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5" />
-                  )}
-                  <span className={`line-clamp-1 break-words select-text ${item.isChecked ? 'line-through opacity-70' : ''}`}>
-                    <HighlightedText
-                      text={item.text || 'Empty item'}
-                      query={trimmedQuery}
-                      onCopyMatchText={
-                        isSearching ? (matched) => handleCopy(matched, `check-match-${item.id}`) : undefined
-                      }
-                    />
-                  </span>
-                </div>
-              ))}
+                      e.stopPropagation();
+                      onToggleChecklistItem(note, item.id);
+                    }}
+                    className="flex items-start gap-2 text-xs sm:text-sm text-slate-800 dark:text-slate-200 hover:opacity-80"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleChecklistItem(note, item.id);
+                      }}
+                      aria-label={item.isChecked ? 'Mark unchecked' : 'Mark checked'}
+                      className="shrink-0 mt-0.5"
+                    >
+                      {item.isChecked ? (
+                        <CheckSquare className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                      )}
+                    </button>
+                    <span
+                      style={SELECTABLE_TEXT_STYLE}
+                      className={`flex-1 min-w-0 line-clamp-2 break-words select-text ${
+                        item.isChecked ? 'line-through opacity-70' : ''
+                      }`}
+                    >
+                      <HighlightedText
+                        text={item.text || 'Empty item'}
+                        query={trimmedQuery}
+                        onCopyMatchText={
+                          isSearching ? (matched) => handleCopy(matched, `check-match-${item.id}`) : undefined
+                        }
+                      />
+                    </span>
+                    {checklistMatch && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCopy(item.text, `check-full-${item.id}`);
+                        }}
+                        aria-label="Copy matching checklist item"
+                        title="Copy matching checklist item"
+                        className="min-w-[34px] min-h-[34px] shrink-0 flex items-center justify-center rounded-lg hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 transition-colors touch-manipulation"
+                      >
+                        {copiedKey === `check-full-${item.id}` ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
               {!isSearching && uncheckedItems.length > 6 && (
                 <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                   +{uncheckedItems.length - 6} more items
