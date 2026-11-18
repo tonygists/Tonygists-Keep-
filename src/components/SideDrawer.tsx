@@ -14,14 +14,6 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {
-  type AppModalRoute,
-  getLabelHref,
-  getModalHref,
-  getSectionHref,
-  HOMEPAGE_EXTERNAL_URL,
-  isModifiedLinkEvent,
-} from '../lib/routes';
 import type { NavSection } from '../types';
 
 interface SideDrawerProps {
@@ -29,7 +21,6 @@ interface SideDrawerProps {
   onClose: () => void;
   activeSection: NavSection;
   activeLabel: string;
-  activeModal?: AppModalRoute | null;
   labels: string[];
   onSelectSection: (section: NavSection, labelName?: string) => void;
   onOpenEditLabels: () => void;
@@ -48,7 +39,6 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   onClose,
   activeSection,
   activeLabel,
-  activeModal = null,
   labels,
   onSelectSection,
   onOpenEditLabels,
@@ -68,28 +58,10 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
         : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
     }`;
 
-  const handleLinkNav = (
-    e: React.MouseEvent<HTMLAnchorElement>,
-    action: () => void
-  ) => {
-    if (isModifiedLinkEvent(e)) {
-      return;
-    }
-    e.preventDefault();
-    action();
-    onClose();
-  };
-
   const content = (
     <div className="flex flex-col h-full bg-white dark:bg-[#171920] text-slate-900 dark:text-slate-100 select-none">
       <div className="flex items-center justify-between px-4 py-4 border-b border-slate-100 dark:border-slate-800">
-        <a
-          href={HOMEPAGE_EXTERNAL_URL}
-          aria-label="Tonygists Keep Homepage"
-          title="Go to Tonygists Keep Homepage"
-          onClick={() => onClose()}
-          className="flex items-center gap-3 rounded-xl px-1 py-0.5 -ml-1 hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 transition-opacity"
-        >
+        <div className="flex items-center gap-3">
           <img
             src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
             alt="Tonygists Keep"
@@ -99,7 +71,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
           <span className="font-display text-lg font-bold tracking-tight">
             Tonygists Keep
           </span>
-        </a>
+        </div>
         <button
           type="button"
           onClick={onClose}
@@ -110,102 +82,129 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
         </button>
       </div>
 
-      <nav className="flex-1 overflow-y-auto py-2 pr-3 space-y-0.5" aria-label="Main navigation">
-        <a
-          href={getSectionHref('notes')}
-          onClick={(e) => handleLinkNav(e, () => onSelectSection('notes'))}
-          className={navBtnClass(!activeModal && activeSection === 'notes')}
+      <nav className="flex-1 overflow-y-auto py-2 pr-3 space-y-0.5">
+        <button
+          type="button"
+          onClick={() => {
+            onSelectSection('notes');
+            onClose();
+          }}
+          className={navBtnClass(activeSection === 'notes')}
         >
           <Lightbulb className="w-5 h-5 shrink-0" />
           <span>Notes</span>
-        </a>
+        </button>
 
-        <a
-          href={getSectionHref('reminders')}
-          onClick={(e) => handleLinkNav(e, () => onSelectSection('reminders'))}
-          className={navBtnClass(!activeModal && activeSection === 'reminders')}
+        <button
+          type="button"
+          onClick={() => {
+            onSelectSection('reminders');
+            onClose();
+          }}
+          className={navBtnClass(activeSection === 'reminders')}
         >
           <Bell className="w-5 h-5 shrink-0" />
           <span>Reminders</span>
-        </a>
+        </button>
 
         <div className="my-2 border-t border-slate-100 dark:border-slate-800 pt-2">
           <div className="flex items-center justify-between px-4 py-1.5">
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
               Labels
             </span>
-            <a
-              href={getModalHref('edit-labels')}
-              onClick={(e) => handleLinkNav(e, onOpenEditLabels)}
+            <button
+              type="button"
+              onClick={() => {
+                onOpenEditLabels();
+                onClose();
+              }}
               className="text-xs font-medium text-purple-700 dark:text-purple-300 hover:underline px-2 py-1 rounded"
             >
               Edit
-            </a>
+            </button>
           </div>
 
-          <a
-            href={getModalHref('edit-labels')}
-            onClick={(e) => handleLinkNav(e, onOpenEditLabels)}
-            className={navBtnClass(activeModal === 'edit-labels')}
+          <button
+            type="button"
+            onClick={() => {
+              onOpenEditLabels();
+              onClose();
+            }}
+            className={navBtnClass(false)}
           >
             <Pencil className="w-5 h-5 shrink-0" />
             <span>Edit labels</span>
-          </a>
+          </button>
 
           {labels.map((label) => (
-            <a
+            <button
               key={label}
-              href={getLabelHref(label)}
-              onClick={(e) => handleLinkNav(e, () => onSelectSection('label', label))}
-              className={navBtnClass(!activeModal && activeSection === 'label' && activeLabel === label)}
+              type="button"
+              onClick={() => {
+                onSelectSection('label', label);
+                onClose();
+              }}
+              className={navBtnClass(activeSection === 'label' && activeLabel === label)}
             >
               <Tag className="w-5 h-5 shrink-0" />
               <span className="truncate">{label}</span>
-            </a>
+            </button>
           ))}
         </div>
 
         <div className="my-2 border-t border-slate-100 dark:border-slate-800 pt-2">
-          <a
-            href={getSectionHref('archive')}
-            onClick={(e) => handleLinkNav(e, () => onSelectSection('archive'))}
-            className={navBtnClass(!activeModal && activeSection === 'archive')}
+          <button
+            type="button"
+            onClick={() => {
+              onSelectSection('archive');
+              onClose();
+            }}
+            className={navBtnClass(activeSection === 'archive')}
           >
             <Archive className="w-5 h-5 shrink-0" />
             <span>Archive</span>
-          </a>
+          </button>
 
-          <a
-            href={getSectionHref('trash')}
-            onClick={(e) => handleLinkNav(e, () => onSelectSection('trash'))}
-            className={navBtnClass(!activeModal && activeSection === 'trash')}
+          <button
+            type="button"
+            onClick={() => {
+              onSelectSection('trash');
+              onClose();
+            }}
+            className={navBtnClass(activeSection === 'trash')}
           >
             <Trash2 className="w-5 h-5 shrink-0" />
             <span>Trash</span>
-          </a>
+          </button>
         </div>
 
         <div className="my-2 border-t border-slate-100 dark:border-slate-800 pt-2">
           {isAdmin && onOpenAdminApk && (
-            <a
-              href={getModalHref('android-app-download-management')}
-              onClick={(e) => handleLinkNav(e, onOpenAdminApk)}
-              className={navBtnClass(activeModal === 'android-app-download-management')}
+            <button
+              type="button"
+              onClick={() => {
+                onOpenAdminApk();
+                onClose();
+              }}
+              className={navBtnClass(false)}
             >
               <Smartphone className="w-5 h-5 shrink-0 text-orange-500" />
               <span className="leading-snug text-left">Android App Download Management</span>
-            </a>
+            </button>
           )}
 
           {isAdmin && onOpenAdminPromotions && (
-            <a
-              href={getModalHref('homepage-promotions')}
-              onClick={(e) => handleLinkNav(e, onOpenAdminPromotions)}
-              className={navBtnClass(activeModal === 'homepage-promotions')}
+            <button
+              type="button"
+              onClick={() => {
+                onOpenAdminPromotions();
+                onClose();
+              }}
+              className={navBtnClass(false)}
             >
               <Megaphone className="w-5 h-5 shrink-0 text-amber-500" />
               <span className="leading-snug text-left">Homepage Promotions</span>
-            </a>
+            </button>
           )}
 
           {hasActiveApk && (
@@ -220,33 +219,42 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
           )}
 
           {onOpenUpgrade && (
-            <a
-              href={getModalHref('premium-access')}
-              onClick={(e) => handleLinkNav(e, onOpenUpgrade)}
-              className={navBtnClass(activeModal === 'premium-access')}
+            <button
+              type="button"
+              onClick={() => {
+                onOpenUpgrade();
+                onClose();
+              }}
+              className={navBtnClass(false)}
             >
               <Crown className="w-5 h-5 shrink-0 text-amber-500" />
               <span>{hasPremiumAccess ? 'Premium & Access' : 'Upgrade to Premium'}</span>
-            </a>
+            </button>
           )}
 
-          <a
-            href={getModalHref('about')}
-            onClick={(e) => handleLinkNav(e, onOpenAbout)}
-            className={navBtnClass(activeModal === 'about')}
+          <button
+            type="button"
+            onClick={() => {
+              onOpenAbout();
+              onClose();
+            }}
+            className={navBtnClass(false)}
           >
             <Info className="w-5 h-5 shrink-0" />
             <span>About Keep</span>
-          </a>
+          </button>
 
-          <a
-            href={getModalHref('settings')}
-            onClick={(e) => handleLinkNav(e, onOpenSettings)}
-            className={navBtnClass(activeModal === 'settings')}
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSettings();
+              onClose();
+            }}
+            className={navBtnClass(false)}
           >
             <Settings className="w-5 h-5 shrink-0" />
             <span>Settings</span>
-          </a>
+          </button>
         </div>
       </nav>
     </div>
