@@ -72,13 +72,9 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     }
   }
 
-  const contentType = res.headers.get('content-type') || '';
   const rawText = await res.text().catch(() => '');
-  const looksLikeHtml =
-    contentType.includes('text/html') || rawText.trim().toLowerCase().startsWith('<!doctype') || rawText.trim().startsWith('<');
-
   let data: any = {};
-  if (rawText && !looksLikeHtml) {
+  if (rawText) {
     try {
       data = JSON.parse(rawText);
     } catch {
@@ -86,16 +82,15 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     }
   }
 
-  if (!res.ok || looksLikeHtml) {
-    const fallbackText = looksLikeHtml
-      ? `API endpoint unavailable (${path} returned HTML instead of JSON)`
-      : rawText
+  if (!res.ok) {
+    const fallbackText =
+      rawText && !rawText.trim().startsWith('<')
         ? rawText.slice(0, 200)
         : res.status === 413
           ? 'File payload is too large for upload'
           : `Request failed (${res.status})`;
     const err: any = new Error(data.error || fallbackText);
-    err.status = looksLikeHtml ? 502 : res.status;
+    err.status = res.status;
     err.data = data;
     throw err;
   }
@@ -431,10 +426,7 @@ export const api = {
   // ==========================================
   async getPublicApk() {
     const res = await fetch('/api/public/apk', { cache: 'no-store' });
-    const contentType = res.headers.get('content-type') || '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      return { release: null, active: false };
-    }
+    if (!res.ok) return { release: null, active: false };
     return res.json() as Promise<{
       release: {
         appName: string;
@@ -658,10 +650,7 @@ export const api = {
   // ==========================================
   async getPublicPromotion() {
     const res = await fetch('/api/public/promotion', { cache: 'no-store' });
-    const contentType = res.headers.get('content-type') || '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      return { promotion: null, active: false };
-    }
+    if (!res.ok) return { promotion: null, active: false };
     return res.json() as Promise<{
       promotion: HomepagePromotion | null;
       active: boolean;

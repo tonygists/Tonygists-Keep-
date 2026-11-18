@@ -9,7 +9,6 @@ interface SignInViewProps {
   error: string | null;
   androidRefreshKey?: number;
   onOpenAbout?: () => void;
-  pendingRouteNotice?: string | null;
 }
 
 export const SignInView: React.FC<SignInViewProps> = ({
@@ -18,7 +17,6 @@ export const SignInView: React.FC<SignInViewProps> = ({
   error,
   androidRefreshKey = 0,
   onOpenAbout,
-  pendingRouteNotice = null,
 }) => {
   return (
     <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-6 sm:px-8 sm:py-8">
@@ -58,12 +56,6 @@ export const SignInView: React.FC<SignInViewProps> = ({
       <main className="max-w-5xl w-full mx-auto my-8 sm:my-10 space-y-8 sm:space-y-10">
         {/* Main Hero / Sign-In Banner */}
         <section className="space-y-5 max-w-3xl">
-          {pendingRouteNotice && (
-            <div className="rounded-xl border border-amber-300/80 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 font-medium">
-              {pendingRouteNotice}
-            </div>
-          )}
-
           <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 dark:text-white leading-tight [text-wrap:balance]">
             Your Tonygists Keep notes, synced in real time across Android and the web.
           </h1>

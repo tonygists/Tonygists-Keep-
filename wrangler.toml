@@ -7,7 +7,6 @@ compatibility_flags = ["nodejs_compat"]
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*"]
 
 
 # Bind your Cloudflare D1 database (run migrations/0001_initial.sql and migrations/0002_android_downloads.sql)
