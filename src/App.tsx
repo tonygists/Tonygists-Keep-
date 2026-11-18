@@ -27,10 +27,9 @@ import { SideDrawer } from './components/SideDrawer';
 import { SignInView } from './components/SignInView';
 import { TopSearchBar } from './components/TopSearchBar';
 import { api, isCloudHttpUri, isLocalDeviceUri, setAdminSessionToken } from './lib/api';
-import { copyTextToClipboard, type CopyResult } from './lib/clipboard';
+import { copyTextToClipboard } from './lib/clipboard';
 import {
   type AppModalRoute,
-  getLabelHref,
   getSectionHref,
   type ParsedAppRoute,
   parseAppRoute,
@@ -187,14 +186,13 @@ export default function App() {
   }, []);
 
   const handleCopySearchText = useCallback(
-    async (text: string): Promise<CopyResult> => {
+    async (text: string) => {
       const res = await copyTextToClipboard(text);
       if (res.ok) {
         showToast('Copied successfully!');
       } else {
         showToast(res.error || 'Clipboard permission denied.');
       }
-      return res;
     },
     [showToast]
   );
@@ -1470,7 +1468,6 @@ export default function App() {
           await renameLabelAcrossNotesInFirestore(fbUser.uid, oldName, newName);
           if (activeSection === 'label' && activeLabel === oldName) {
             setActiveLabel(newName);
-            window.history.replaceState({}, '', getLabelHref(newName));
           }
         }}
         onDeleteLabel={async (name) => {
@@ -1480,7 +1477,6 @@ export default function App() {
           if (activeSection === 'label' && activeLabel === name) {
             setActiveSection('notes');
             setActiveLabel('');
-            window.history.replaceState({}, '', ROUTE_PATHS.home);
           }
         }}
       />

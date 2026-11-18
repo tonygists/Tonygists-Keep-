@@ -81,17 +81,13 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   };
 
   const content = (
-    <div className="flex flex-col h-full bg-white dark:bg-[#171920] text-slate-900 dark:text-slate-100">
+    <div className="flex flex-col h-full bg-white dark:bg-[#171920] text-slate-900 dark:text-slate-100 select-none">
       <div className="flex items-center justify-between px-4 py-4 border-b border-slate-100 dark:border-slate-800">
         <a
           href={HOMEPAGE_EXTERNAL_URL}
           aria-label="Tonygists Keep Homepage"
           title="Go to Tonygists Keep Homepage"
-          onClick={(e) => {
-            if (!isModifiedLinkEvent(e)) {
-              onClose();
-            }
-          }}
+          onClick={() => onClose()}
           className="flex items-center gap-3 rounded-xl px-1 py-0.5 -ml-1 hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 transition-opacity"
         >
           <img
