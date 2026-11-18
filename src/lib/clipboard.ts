@@ -44,8 +44,6 @@ export async function copyTextToClipboard(text: string): Promise<ClipboardCopyRe
   if (typeof document !== 'undefined' && document.body) {
     let textarea: HTMLTextAreaElement | null = null;
     const prevActive = document.activeElement as HTMLElement | null;
-    const prevScrollX = typeof window !== 'undefined' ? window.scrollX : 0;
-    const prevScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
     const selection = typeof window !== 'undefined' ? window.getSelection() : null;
     const prevRanges: Range[] = [];
     if (selection) {
@@ -60,9 +58,8 @@ export async function copyTextToClipboard(text: string): Promise<ClipboardCopyRe
       textarea.setAttribute('readonly', '');
       textarea.setAttribute('aria-hidden', 'true');
       textarea.style.position = 'fixed';
-      textarea.style.top = '50%';
+      textarea.style.top = '0';
       textarea.style.left = '-9999px';
-      textarea.style.fontSize = '16px';
       textarea.style.width = '2em';
       textarea.style.height = '2em';
       textarea.style.padding = '0';
@@ -104,12 +101,6 @@ export async function copyTextToClipboard(text: string): Promise<ClipboardCopyRe
         } catch {
           // Ignore focus restore issues
         }
-      }
-      if (
-        typeof window !== 'undefined' &&
-        (window.scrollX !== prevScrollX || window.scrollY !== prevScrollY)
-      ) {
-        window.scrollTo(prevScrollX, prevScrollY);
       }
     }
   }
