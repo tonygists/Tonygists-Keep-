@@ -10,6 +10,8 @@ export interface SearchNavTarget {
 }
 
 export interface NoteSearchOccurrence extends SearchNavTarget {
+  matchText: string;
+  sectionText: string;
   snippetPrefix: string;
   snippetMatch: string;
   snippetSuffix: string;
@@ -79,12 +81,58 @@ export function splitTextWithHighlights(text: string, query: string): TextSegmen
   return segments;
 }
 
+/**
+ * Extracts the complete enclosing paragraph or section containing [start, end],
+ * preserving all internal line breaks, indentation, and spacing verbatim.
+ */
+export function extractSectionForMatch(text: string, start: number, end: number): string {
+  if (!text) return '';
+  const separatorRegex = /\r?\n[ \t]*\r?\n+/g;
+  let sectionStart = 0;
+  let sectionEnd = text.length;
+
+  let m: RegExpExecArray | null;
+  while ((m = separatorRegex.exec(text)) !== null) {
+    const sepStart = m.index;
+    const sepEnd = m.index + m[0].length;
+    if (sepEnd <= start) {
+      sectionStart = sepEnd;
+    } else if (sepStart >= end) {
+      sectionEnd = sepStart;
+      break;
+    }
+  }
+
+  // Strip only stray leading/trailing blank newlines at section boundaries while keeping internal line breaks & spacing intact
+  return text.slice(sectionStart, sectionEnd).replace(/^(?:\r?\n)+|(?:\r?\n)+$/g, '');
+}
+
+export function buildFullNoteCopyText(note: Note): string {
+  const parts: string[] = [];
+  if (note.title) {
+    parts.push(note.title);
+  }
+  if (note.content) {
+    parts.push(note.content);
+  }
+  if (note.checklist.length > 0) {
+    const listText = note.checklist
+      .map((item) => `[${item.isChecked ? 'x' : ' '}] ${item.text}`)
+      .join('\n');
+    parts.push(listText);
+  }
+  if (note.labels.length > 0) {
+    parts.push(`Labels: ${note.labels.join(', ')}`);
+  }
+  return parts.join('\n\n');
+}
+
 function buildSnippet(
   text: string,
   start: number,
   end: number,
-  beforeChars = 40,
-  afterChars = 64
+  beforeChars = 48,
+  afterChars = 72
 ): {
   snippetPrefix: string;
   snippetMatch: string;
@@ -92,7 +140,7 @@ function buildSnippet(
   hasMoreBefore: boolean;
   hasMoreAfter: boolean;
 } {
-  // Keep snippet focused on the matching line/window
+  // Keep snippet focused on the matching line/window while preserving spaces inside that window
   const lineStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
   const rawNextNewline = text.indexOf('\n', end);
   const lineEnd = rawNextNewline === -1 ? text.length : rawNextNewline;
@@ -116,11 +164,19 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
   const results: NoteSearchOccurrence[] = [];
   let occurrenceIndex = 0;
 
+  const checklistSectionText =
+    note.checklist.length > 0
+      ? note.checklist
+          .map((item) => `[${item.isChecked ? 'x' : ' '}] ${item.text}`)
+          .join('\n')
+      : '';
+
   const scanString = (
     text: string,
     field: SearchNavTarget['field'],
     checklistItemId?: string,
-    contextLabel?: string
+    contextLabel?: string,
+    overrideSectionText?: string
   ) => {
     if (!text) return;
     const lowerText = text.toLowerCase();
@@ -133,6 +189,11 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
       if (foundAt === -1) break;
       const end = foundAt + len;
       const snippet = buildSnippet(text, foundAt, end);
+      const sectionText =
+        overrideSectionText !== undefined
+          ? overrideSectionText
+          : extractSectionForMatch(text, foundAt, end);
+
       results.push({
         noteId: note.id,
         field,
@@ -140,6 +201,8 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
         occurrenceIndex,
         charStart: foundAt,
         charEnd: end,
+        matchText: text.slice(foundAt, end),
+        sectionText,
         contextLabel,
         ...snippet,
       });
@@ -148,13 +211,13 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
     }
   };
 
-  scanString(note.title, 'title', undefined, 'Title');
+  scanString(note.title, 'title', undefined, 'Title', note.title);
   scanString(note.content, 'content');
   for (const item of note.checklist) {
-    scanString(item.text, 'checklist', item.id, 'Checklist');
+    scanString(item.text, 'checklist', item.id, 'Checklist', checklistSectionText || item.text);
   }
   for (const lbl of note.labels) {
-    scanString(lbl, 'label', undefined, 'Label');
+    scanString(lbl, 'label', undefined, 'Label', note.labels.join(', '));
   }
 
   return results;

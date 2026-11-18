@@ -17,7 +17,11 @@ const ADMIN_SESSION_STORAGE_KEY = 'tgk_admin_session_token';
 
 export function getAdminSessionToken(): string {
   try {
-    return sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY) || '';
+    return (
+      localStorage.getItem(ADMIN_SESSION_STORAGE_KEY) ||
+      sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY) ||
+      ''
+    );
   } catch {
     return '';
   }
@@ -25,8 +29,13 @@ export function getAdminSessionToken(): string {
 
 export function setAdminSessionToken(token: string | null) {
   try {
-    if (token) sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
-    else sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+    if (token) {
+      localStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
+      sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+      sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+    }
   } catch {
     // Ignore storage errors
   }
@@ -63,9 +72,13 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     }
   }
 
+  const contentType = res.headers.get('content-type') || '';
   const rawText = await res.text().catch(() => '');
+  const looksLikeHtml =
+    contentType.includes('text/html') || rawText.trim().toLowerCase().startsWith('<!doctype') || rawText.trim().startsWith('<');
+
   let data: any = {};
-  if (rawText) {
+  if (rawText && !looksLikeHtml) {
     try {
       data = JSON.parse(rawText);
     } catch {
@@ -73,15 +86,16 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     }
   }
 
-  if (!res.ok) {
-    const fallbackText =
-      rawText && !rawText.trim().startsWith('<')
+  if (!res.ok || looksLikeHtml) {
+    const fallbackText = looksLikeHtml
+      ? `API endpoint unavailable (${path} returned HTML instead of JSON)`
+      : rawText
         ? rawText.slice(0, 200)
         : res.status === 413
           ? 'File payload is too large for upload'
           : `Request failed (${res.status})`;
     const err: any = new Error(data.error || fallbackText);
-    err.status = res.status;
+    err.status = looksLikeHtml ? 502 : res.status;
     err.data = data;
     throw err;
   }
@@ -417,7 +431,10 @@ export const api = {
   // ==========================================
   async getPublicApk() {
     const res = await fetch('/api/public/apk', { cache: 'no-store' });
-    if (!res.ok) return { release: null, active: false };
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      return { release: null, active: false };
+    }
     return res.json() as Promise<{
       release: {
         appName: string;
@@ -641,7 +658,10 @@ export const api = {
   // ==========================================
   async getPublicPromotion() {
     const res = await fetch('/api/public/promotion', { cache: 'no-store' });
-    if (!res.ok) return { promotion: null, active: false };
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      return { promotion: null, active: false };
+    }
     return res.json() as Promise<{
       promotion: HomepagePromotion | null;
       active: boolean;

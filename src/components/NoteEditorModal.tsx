@@ -12,10 +12,12 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronUp,
+  Copy,
   Crown,
   Download,
   Edit3,
   FileAudio,
+  FileText,
   Highlighter,
   Image as ImageIcon,
   Languages,
@@ -45,6 +47,7 @@ import {
   isCloudHttpUri,
   isLocalDeviceUri,
 } from '../lib/api';
+import { copyTextToClipboard, hasActiveTextSelection } from '../lib/clipboard';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
 import { cacheMediaDataUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 import {
@@ -86,6 +89,8 @@ interface NoteEditorModalProps {
   onShareUpdated: (share: ShareInfo | null) => void;
   onDeleteForever: (note: Note) => void;
   onRequirePremium?: () => void;
+  onCopyText?: (text: string, label?: string) => Promise<void> | void;
+  onNativeCopy?: () => void;
   initialAction?: 'image' | 'drawing' | 'audio' | 'list' | null;
 }
 
@@ -116,6 +121,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   onShareUpdated,
   onDeleteForever,
   onRequirePremium,
+  onCopyText,
+  onNativeCopy,
   initialAction,
 }) => {
   const trimmedQuery = searchQuery.trim();
@@ -136,6 +143,19 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [activeOccurrenceIdx, setActiveOccurrenceIdx] = useState<number>(() =>
     searchTarget && searchTarget.noteId === note.id ? searchTarget.occurrenceIndex : 0
   );
+  const [copiedEditorKey, setCopiedEditorKey] = useState<string | null>(null);
+
+  const handleEditorCopy = async (text: string, key: string, label?: string) => {
+    if (onCopyText) {
+      await onCopyText(text, label);
+    } else {
+      await copyTextToClipboard(text);
+    }
+    setCopiedEditorKey(key);
+    window.setTimeout(() => {
+      setCopiedEditorKey((curr) => (curr === key ? null : curr));
+    }, 1800);
+  };
 
   // Popovers & modals
   const [colorOpen, setColorOpen] = useState(false);
@@ -1272,6 +1292,49 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               >
                 <ChevronDown className="w-4 h-4" />
               </button>
+              {(() => {
+                const currentOcc =
+                  noteOccurrences[Math.min(activeOccurrenceIdx, noteOccurrences.length - 1)];
+                if (!currentOcc) return null;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleEditorCopy(currentOcc.matchText, 'nav-match', 'Highlighted word')
+                      }
+                      title="Copy active matching word"
+                      className="px-2 py-1 rounded-lg bg-white/80 dark:bg-slate-800/90 border border-yellow-300/70 dark:border-yellow-700/60 font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1 hover:bg-white dark:hover:bg-slate-800 touch-manipulation"
+                    >
+                      {copiedEditorKey === 'nav-match' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span className="hidden sm:inline">Copy match</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleEditorCopy(
+                          currentOcc.sectionText || currentOcc.matchText,
+                          'nav-section',
+                          'Paragraph / section'
+                        )
+                      }
+                      title="Copy entire paragraph or section containing this match"
+                      className="px-2 py-1 rounded-lg bg-white/80 dark:bg-slate-800/90 border border-yellow-300/70 dark:border-yellow-700/60 font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1 hover:bg-white dark:hover:bg-slate-800 touch-manipulation"
+                    >
+                      {copiedEditorKey === 'nav-section' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5" />
+                      )}
+                      <span className="hidden sm:inline">Copy section</span>
+                    </button>
+                  </>
+                );
+              })()}
               {!isListMode && (
                 <button
                   type="button"
@@ -1306,6 +1369,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         {/* MAIN SCROLLABLE EDITOR BODY */}
         <div
           ref={scrollBodyRef}
+          onCopy={() => {
+            if (isSearchActive && hasActiveTextSelection()) {
+              onNativeCopy?.();
+            }
+          }}
           className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-4"
         >
           {uploadError && (
@@ -1581,6 +1649,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               role="button"
               tabIndex={0}
               onClick={() => {
+                if (hasActiveTextSelection()) return;
                 setIsEditingTitle(true);
                 requestAnimationFrame(() => titleInputRef.current?.focus());
               }}
@@ -1591,14 +1660,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   requestAnimationFrame(() => titleInputRef.current?.focus());
                 }
               }}
-              title="Click to edit title"
-              className="w-full font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white cursor-text break-words"
+              title="Click highlighted word to copy, or click title to edit"
+              className="w-full font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white cursor-text break-words select-text"
             >
               <HighlightedText
                 text={title}
                 query={trimmedQuery}
                 occurrenceOffset={occurrenceOffsets.title}
                 activeOccurrenceIndex={activeOccurrenceIdx}
+                onCopyMatch={(matched) => handleEditorCopy(matched, 'ed-title-mark', 'Highlighted word')}
               />
             </h2>
           ) : (
@@ -1660,6 +1730,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   role="button"
                   tabIndex={0}
                   onClick={() => {
+                    if (hasActiveTextSelection()) return;
                     setIsEditingBody(true);
                     requestAnimationFrame(() => contentRef.current?.focus());
                   }}
@@ -1676,6 +1747,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     query={trimmedQuery}
                     occurrenceOffset={occurrenceOffsets.content}
                     activeOccurrenceIndex={activeOccurrenceIdx}
+                    onCopyMatch={(matched) => handleEditorCopy(matched, 'ed-body-mark', 'Highlighted word')}
                   />
                 </div>
               ) : (
@@ -1747,18 +1819,28 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         className="flex-1 bg-transparent text-sm sm:text-base placeholder:text-slate-400 focus:outline-none"
                       />
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setEditingChecklistId(item.id)}
-                        className="flex-1 text-left text-sm sm:text-base break-words cursor-text"
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          if (hasActiveTextSelection()) return;
+                          setEditingChecklistId(item.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') setEditingChecklistId(item.id);
+                        }}
+                        className="flex-1 text-left text-sm sm:text-base break-words cursor-text select-text"
                       >
                         <HighlightedText
                           text={item.text || 'Empty item'}
                           query={trimmedQuery}
                           occurrenceOffset={occurrenceOffsets.checklist.get(item.id)}
                           activeOccurrenceIndex={activeOccurrenceIdx}
+                          onCopyMatch={(matched) =>
+                            handleEditorCopy(matched, `ed-cl-${item.id}`, 'Highlighted word')
+                          }
                         />
-                      </button>
+                      </div>
                     )}
                     <div className="flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                       <button
@@ -1841,12 +1923,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       >
                         <CheckSquare className="w-4 h-4" />
                       </button>
-                      <span className="flex-1 text-sm line-through break-words">
+                      <span className="flex-1 text-sm line-through break-words select-text">
                         <HighlightedText
                           text={item.text}
                           query={trimmedQuery}
                           occurrenceOffset={occurrenceOffsets.checklist.get(item.id)}
                           activeOccurrenceIndex={activeOccurrenceIdx}
+                          onCopyMatch={(matched) =>
+                            handleEditorCopy(matched, `ed-cl-done-${item.id}`, 'Highlighted word')
+                          }
                         />
                       </span>
                       <button
@@ -1873,7 +1958,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 </span>
               )}
               {note.labels.length > 0 && (
-                <span className="inline-flex flex-wrap items-center gap-1">
+                <span className="inline-flex flex-wrap items-center gap-1 select-text">
                   Labels:{' '}
                   {note.labels.map((lbl, idx) => (
                     <React.Fragment key={lbl}>
@@ -1883,6 +1968,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         query={trimmedQuery}
                         occurrenceOffset={occurrenceOffsets.labels.get(lbl)}
                         activeOccurrenceIndex={activeOccurrenceIdx}
+                        onCopyMatch={(matched) =>
+                          handleEditorCopy(matched, `ed-lbl-${lbl}`, 'Highlighted label')
+                        }
                       />
                     </React.Fragment>
                   ))}

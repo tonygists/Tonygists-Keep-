@@ -9,6 +9,7 @@ interface SignInViewProps {
   error: string | null;
   androidRefreshKey?: number;
   onOpenAbout?: () => void;
+  pendingRouteNotice?: string | null;
 }
 
 export const SignInView: React.FC<SignInViewProps> = ({
@@ -17,11 +18,17 @@ export const SignInView: React.FC<SignInViewProps> = ({
   error,
   androidRefreshKey = 0,
   onOpenAbout,
+  pendingRouteNotice = null,
 }) => {
   return (
     <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-6 sm:px-8 sm:py-8">
       <header className="max-w-5xl w-full mx-auto flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-3 min-w-0">
+        <a
+          href="https://keep.tonygists.name.ng/"
+          aria-label="Tonygists Keep Homepage"
+          title="Go to Tonygists Keep Homepage"
+          className="flex items-center gap-3 min-w-0 rounded-xl px-1 py-0.5 -ml-1 hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 transition-opacity"
+        >
           <img
             src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
             alt="Tonygists Keep Logo"
@@ -31,7 +38,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
           <span className="font-display text-lg sm:text-xl font-bold tracking-tight whitespace-nowrap truncate">
             Tonygists Keep
           </span>
-        </div>
+        </a>
         <div className="flex items-center gap-3">
           {onOpenAbout && (
             <button
@@ -51,6 +58,12 @@ export const SignInView: React.FC<SignInViewProps> = ({
       <main className="max-w-5xl w-full mx-auto my-8 sm:my-10 space-y-8 sm:space-y-10">
         {/* Main Hero / Sign-In Banner */}
         <section className="space-y-5 max-w-3xl">
+          {pendingRouteNotice && (
+            <div className="rounded-xl border border-amber-300/80 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 font-medium">
+              {pendingRouteNotice}
+            </div>
+          )}
+
           <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 dark:text-white leading-tight [text-wrap:balance]">
             Your Tonygists Keep notes, synced in real time across Android and the web.
           </h1>
