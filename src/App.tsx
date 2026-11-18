@@ -273,23 +273,44 @@ export default function App() {
     };
   }, []);
 
-  // Firebase Auth listener
+  // Firebase Auth listener with error + timeout safeguard so UI never sticks on Loading
   useEffect(() => {
-    const unsub = onAuthStateChanged(firebaseAuth, (user) => {
-      setFbUser(user);
-      setAuthLoading(false);
-      if (!user) {
-        setNotes([]);
-        setPreferences(null);
-        setSharesMap({});
-        setBackendAccess(null);
-        setAttachmentFallbacks({});
-        setEditingNoteId(null);
-        cleanedTrashOnBootRef.current = false;
-        reconciledNotesRef.current.clear();
+    let resolved = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!resolved) {
+        setAuthLoading(false);
       }
-    });
-    return () => unsub();
+    }, 5000);
+
+    const unsub = onAuthStateChanged(
+      firebaseAuth,
+      (user) => {
+        resolved = true;
+        window.clearTimeout(timeoutId);
+        setFbUser(user);
+        setAuthLoading(false);
+        if (!user) {
+          setNotes([]);
+          setPreferences(null);
+          setSharesMap({});
+          setBackendAccess(null);
+          setAttachmentFallbacks({});
+          setEditingNoteId(null);
+          cleanedTrashOnBootRef.current = false;
+          reconciledNotesRef.current.clear();
+        }
+      },
+      (err) => {
+        resolved = true;
+        window.clearTimeout(timeoutId);
+        setAuthError(err?.message || 'Unable to verify authentication session.');
+        setAuthLoading(false);
+      }
+    );
+    return () => {
+      window.clearTimeout(timeoutId);
+      unsub();
+    };
   }, []);
 
   // Real-time Firestore notes & entitlement subscriptions + companion preferences/shares/billing
@@ -931,12 +952,37 @@ export default function App() {
   }
 
   if (!fbUser) {
+    const requestedProtectedLabel = settingsOpen
+      ? 'Settings'
+      : premiumModalOpen
+        ? 'Premium & Access'
+        : editLabelsOpen
+          ? 'Edit Labels'
+          : adminApkOpen
+            ? 'Android App Download Management'
+            : adminPromoOpen
+              ? 'Homepage Promotions'
+              : activeSection === 'reminders'
+                ? 'Reminders'
+                : activeSection === 'archive'
+                  ? 'Archive'
+                  : activeSection === 'trash'
+                    ? 'Trash'
+                    : activeSection === 'label' && activeLabel
+                      ? activeLabel
+                      : null;
+
     return (
       <>
         <SignInView
           onSignIn={handleSignIn}
           isSigningIn={isSigningIn}
           error={authError}
+          pendingRouteNotice={
+            requestedProtectedLabel
+              ? `Sign in with Google to open "${requestedProtectedLabel}" and view your synchronized notes.`
+              : null
+          }
           onOpenAbout={() => navigateToPath(ROUTE_PATHS.about)}
         />
         <AboutKeepModal
