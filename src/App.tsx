@@ -26,7 +26,15 @@ import { SharedNoteView } from './components/SharedNoteView';
 import { SideDrawer } from './components/SideDrawer';
 import { SignInView } from './components/SignInView';
 import { TopSearchBar } from './components/TopSearchBar';
-import { api, isCloudHttpUri, isLocalDeviceUri } from './lib/api';
+import { api, isCloudHttpUri, isLocalDeviceUri, setAdminSessionToken } from './lib/api';
+import { copyTextToClipboard } from './lib/clipboard';
+import {
+  type AppModalRoute,
+  getSectionHref,
+  type ParsedAppRoute,
+  parseAppRoute,
+  ROUTE_PATHS,
+} from './lib/routes';
 import {
   firebaseAuth,
   signInWithGoogleIdentity,
@@ -112,10 +120,14 @@ export default function App() {
     return backendAccess || firestoreEntitlement;
   }, [backendAccess, firestoreEntitlement]);
 
-  // Workspace UI state
+  // Workspace UI & URL route state
+  const initialRoute = useMemo(
+    () => parseAppRoute(window.location.pathname, DEFAULT_LABELS),
+    []
+  );
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [activeSection, setActiveSection] = useState<NavSection>('notes');
-  const [activeLabel, setActiveLabel] = useState('');
+  const [activeSection, setActiveSection] = useState<NavSection>(initialRoute.section);
+  const [activeLabel, setActiveLabel] = useState(initialRoute.labelName);
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<SearchTypeFilter>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -134,12 +146,18 @@ export default function App() {
   const [initialEditorAction, setInitialEditorAction] = useState<
     'image' | 'drawing' | 'audio' | 'list' | null
   >(null);
-  const [editLabelsOpen, setEditLabelsOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [aboutOpen, setAboutOpen] = useState(false);
-  const [adminApkOpen, setAdminApkOpen] = useState(false);
-  const [adminPromoOpen, setAdminPromoOpen] = useState(false);
-  const [premiumModalOpen, setPremiumModalOpen] = useState(false);
+  const [editLabelsOpen, setEditLabelsOpen] = useState(initialRoute.modal === 'edit-labels');
+  const [settingsOpen, setSettingsOpen] = useState(initialRoute.modal === 'settings');
+  const [aboutOpen, setAboutOpen] = useState(initialRoute.modal === 'about');
+  const [adminApkOpen, setAdminApkOpen] = useState(
+    initialRoute.modal === 'android-app-download-management'
+  );
+  const [adminPromoOpen, setAdminPromoOpen] = useState(
+    initialRoute.modal === 'homepage-promotions'
+  );
+  const [premiumModalOpen, setPremiumModalOpen] = useState(
+    initialRoute.modal === 'premium-access'
+  );
   const [premiumInitialTab, setPremiumInitialTab] = useState<'upgrade' | 'pin'>('upgrade');
   const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
@@ -158,6 +176,7 @@ export default function App() {
   const cleanedTrashOnBootRef = useRef(false);
   const reconciledNotesRef = useRef<Set<string>>(new Set());
   const verifiedPaystackRef = useRef<string | null>(null);
+  const allLabelsRef = useRef<string[]>(DEFAULT_LABELS);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -165,6 +184,56 @@ export default function App() {
       setToastMessage((cur) => (cur === msg ? null : cur));
     }, 3500);
   }, []);
+
+  const handleCopySearchText = useCallback(
+    async (text: string) => {
+      const res = await copyTextToClipboard(text);
+      if (res.ok) {
+        showToast('Copied successfully!');
+      } else {
+        showToast(res.error || 'Clipboard permission denied.');
+      }
+    },
+    [showToast]
+  );
+
+  const applyParsedRoute = useCallback((route: ParsedAppRoute) => {
+    if (!route.modal) {
+      setActiveSection(route.section);
+      setActiveLabel(route.labelName);
+      setSelectedIds(new Set());
+    }
+    setEditLabelsOpen(route.modal === 'edit-labels');
+    setSettingsOpen(route.modal === 'settings');
+    setAboutOpen(route.modal === 'about');
+    setAdminApkOpen(route.modal === 'android-app-download-management');
+    setAdminPromoOpen(route.modal === 'homepage-promotions');
+    setPremiumModalOpen(route.modal === 'premium-access');
+  }, []);
+
+  const navigateToPath = useCallback(
+    (path: string, replace = false) => {
+      const parsed = parseAppRoute(path, allLabelsRef.current);
+      applyParsedRoute(parsed);
+      if (window.location.pathname !== parsed.canonicalPath) {
+        if (replace) {
+          window.history.replaceState({}, '', parsed.canonicalPath + window.location.search);
+        } else {
+          window.history.pushState({}, '', parsed.canonicalPath);
+        }
+      }
+    },
+    [applyParsedRoute]
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseAppRoute(window.location.pathname, allLabelsRef.current);
+      applyParsedRoute(parsed);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [applyParsedRoute]);
 
   // Theme application
   useEffect(() => {
@@ -456,8 +525,21 @@ export default function App() {
         if (l.trim()) set.add(l.trim());
       }
     }
-    return Array.from(set);
+    const list = Array.from(set);
+    allLabelsRef.current = list;
+    return list;
   }, [preferences?.customLabels, notes]);
+
+  // Re-resolve label casing if direct URL matched a custom label before labels loaded
+  useEffect(() => {
+    const parsed = parseAppRoute(window.location.pathname, allLabels);
+    if (!parsed.modal && parsed.section === 'label' && parsed.labelName) {
+      setActiveSection('label');
+      if (parsed.labelName !== activeLabel) {
+        setActiveLabel(parsed.labelName);
+      }
+    }
+  }, [allLabels, activeLabel]);
 
   // Browser Reminders Notification Loop
   useEffect(() => {
@@ -505,6 +587,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    setAdminSessionToken(null);
     await signOutGoogleIdentity();
   };
 
@@ -530,7 +613,7 @@ export default function App() {
     if (!fbUser) return;
     if ((type === 'image' || type === 'audio') && !entitlement.hasPremiumAccess) {
       setPremiumInitialTab('upgrade');
-      setPremiumModalOpen(true);
+      navigateToPath(ROUTE_PATHS.premiumAccess);
       return;
     }
     const noteId = crypto.randomUUID();
@@ -847,11 +930,23 @@ export default function App() {
 
   if (!fbUser) {
     return (
-      <SignInView
-        onSignIn={handleSignIn}
-        isSigningIn={isSigningIn}
-        error={authError}
-      />
+      <>
+        <SignInView
+          onSignIn={handleSignIn}
+          isSigningIn={isSigningIn}
+          error={authError}
+          onOpenAbout={() => navigateToPath(ROUTE_PATHS.about)}
+        />
+        <AboutKeepModal
+          isOpen={aboutOpen}
+          onClose={() => {
+            setAboutOpen(false);
+            if (window.location.pathname === ROUTE_PATHS.about) {
+              window.history.pushState({}, '', ROUTE_PATHS.home);
+            }
+          }}
+        />
+      </>
     );
   }
 
@@ -914,6 +1009,61 @@ export default function App() {
       userInfo.email.toLowerCase() === 'tonygists@gmail.com'
   );
 
+  const activeModalRoute: AppModalRoute | null = adminApkOpen
+    ? 'android-app-download-management'
+    : adminPromoOpen
+      ? 'homepage-promotions'
+      : premiumModalOpen
+        ? 'premium-access'
+        : settingsOpen
+          ? 'settings'
+          : aboutOpen
+            ? 'about'
+            : editLabelsOpen
+              ? 'edit-labels'
+              : null;
+
+  const closeRouteModal = () => {
+    setEditLabelsOpen(false);
+    setSettingsOpen(false);
+    setAboutOpen(false);
+    setAdminApkOpen(false);
+    setAdminPromoOpen(false);
+    setPremiumModalOpen(false);
+    const target = getSectionHref(activeSection, activeLabel);
+    if (window.location.pathname !== target) {
+      window.history.pushState({}, '', target);
+    }
+  };
+
+  useEffect(() => {
+    const labelTitle =
+      activeModalRoute === 'android-app-download-management'
+        ? 'Android App Download Management'
+        : activeModalRoute === 'homepage-promotions'
+          ? 'Homepage Promotions'
+          : activeModalRoute === 'premium-access'
+            ? 'Premium & Access'
+            : activeModalRoute === 'about'
+              ? 'About Keep'
+              : activeModalRoute === 'settings'
+                ? 'Settings'
+                : activeModalRoute === 'edit-labels'
+                  ? 'Edit Labels'
+                  : activeSection === 'notes'
+                    ? ''
+                    : sectionTitle;
+    document.title = labelTitle ? `${labelTitle} — Tonygists Keep` : 'Tonygists Keep';
+  }, [activeModalRoute, activeSection, sectionTitle]);
+
+  useEffect(() => {
+    if (!fbUser || !backendAccess) return;
+    if ((adminApkOpen || adminPromoOpen) && !isAdminUser) {
+      showToast('Administrator access required for this section.');
+      closeRouteModal();
+    }
+  }, [fbUser, backendAccess, adminApkOpen, adminPromoOpen, isAdminUser]);
+
   const renderNoteGrid = (list: Note[]) => {
     if (viewMode === 'list') {
       return (
@@ -930,6 +1080,7 @@ export default function App() {
               onToggleSelect={toggleSelect}
               onOpen={handleOpenNoteNormal}
               onOpenSearchMatch={handleOpenSearchMatch}
+              onCopyText={handleCopySearchText}
               onTogglePin={(n) => handlePatchNote(n.id, { isPinned: !n.isPinned }, true)}
               onChangeColor={(n, color) => handlePatchNote(n.id, { color }, true)}
               onToggleArchive={(n) =>
@@ -961,6 +1112,7 @@ export default function App() {
               onToggleSelect={toggleSelect}
               onOpen={handleOpenNoteNormal}
               onOpenSearchMatch={handleOpenSearchMatch}
+              onCopyText={handleCopySearchText}
               onTogglePin={(n) => handlePatchNote(n.id, { isPinned: !n.isPinned }, true)}
               onChangeColor={(n, color) => handlePatchNote(n.id, { color }, true)}
               onToggleArchive={(n) =>
@@ -986,24 +1138,23 @@ export default function App() {
         onClose={() => setDrawerOpen(false)}
         activeSection={activeSection}
         activeLabel={activeLabel}
+        activeModal={activeModalRoute}
         labels={allLabels}
         onSelectSection={(sec, lblName) => {
-          setActiveSection(sec);
-          setActiveLabel(lblName || '');
-          setSelectedIds(new Set());
+          navigateToPath(getSectionHref(sec, lblName || ''));
         }}
-        onOpenEditLabels={() => setEditLabelsOpen(true)}
+        onOpenEditLabels={() => navigateToPath(ROUTE_PATHS.editLabels)}
         isAdmin={isAdminUser}
-        onOpenAdminApk={() => setAdminApkOpen(true)}
-        onOpenAdminPromotions={() => setAdminPromoOpen(true)}
+        onOpenAdminApk={() => navigateToPath(ROUTE_PATHS.androidAdmin)}
+        onOpenAdminPromotions={() => navigateToPath(ROUTE_PATHS.promotionsAdmin)}
         hasActiveApk={hasActiveApk}
         hasPremiumAccess={entitlement.hasPremiumAccess}
         onOpenUpgrade={() => {
           setPremiumInitialTab('upgrade');
-          setPremiumModalOpen(true);
+          navigateToPath(ROUTE_PATHS.premiumAccess);
         }}
-        onOpenAbout={() => setAboutOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenAbout={() => navigateToPath(ROUTE_PATHS.about)}
+        onOpenSettings={() => navigateToPath(ROUTE_PATHS.settings)}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1048,7 +1199,8 @@ export default function App() {
             const next = order[(order.indexOf(activePrefs.theme) + 1) % order.length];
             handleUpdatePreferences({ theme: next });
           }}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => navigateToPath(ROUTE_PATHS.settings)}
+          onOpenAbout={() => navigateToPath(ROUTE_PATHS.about)}
           onSignOut={handleSignOut}
           selectedCount={selectedIds.size}
           onClearSelection={() => setSelectedIds(new Set())}
@@ -1293,7 +1445,7 @@ export default function App() {
           onDeleteForever={handleDeleteForever}
           onRequirePremium={() => {
             setPremiumInitialTab('upgrade');
-            setPremiumModalOpen(true);
+            navigateToPath(ROUTE_PATHS.premiumAccess);
           }}
           initialAction={initialEditorAction}
         />
@@ -1302,7 +1454,7 @@ export default function App() {
       {/* Edit Labels Modal */}
       <EditLabelsModal
         isOpen={editLabelsOpen}
-        onClose={() => setEditLabelsOpen(false)}
+        onClose={closeRouteModal}
         labels={allLabels}
         onCreateLabel={async (name) => {
           const next = Array.from(new Set([...allLabels, name]));
@@ -1332,18 +1484,18 @@ export default function App() {
       {/* Settings Modal */}
       <SettingsModal
         isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeRouteModal}
         user={userInfo}
         preferences={activePrefs}
         entitlement={entitlement}
         notes={notes}
         storageBytes={storageBytes}
         isAdmin={isAdminUser}
-        onOpenAdminApk={() => setAdminApkOpen(true)}
-        onOpenAdminPromotions={() => setAdminPromoOpen(true)}
+        onOpenAdminApk={() => navigateToPath(ROUTE_PATHS.androidAdmin)}
+        onOpenAdminPromotions={() => navigateToPath(ROUTE_PATHS.promotionsAdmin)}
         onOpenUpgrade={(tab = 'upgrade') => {
           setPremiumInitialTab(tab);
-          setPremiumModalOpen(true);
+          navigateToPath(ROUTE_PATHS.premiumAccess);
         }}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
@@ -1352,7 +1504,7 @@ export default function App() {
       {/* Premium Subscription & Admin PIN Modal */}
       <PremiumUpgradeModal
         isOpen={premiumModalOpen}
-        onClose={() => setPremiumModalOpen(false)}
+        onClose={closeRouteModal}
         entitlement={entitlement}
         userEmail={userInfo.email}
         initialTab={premiumInitialTab}
@@ -1372,9 +1524,9 @@ export default function App() {
       {isAdminUser && (
         <AdminApkManagerModal
           isOpen={adminApkOpen}
-          onClose={() => setAdminApkOpen(false)}
+          onClose={closeRouteModal}
           userEmail={userInfo.email}
-          onOpenPromotionManager={() => setAdminPromoOpen(true)}
+          onOpenPromotionManager={() => navigateToPath(ROUTE_PATHS.promotionsAdmin)}
           onConfigUpdated={() => {
             api
               .getPublicApk()
@@ -1388,9 +1540,9 @@ export default function App() {
       {isAdminUser && (
         <AdminPromotionModal
           isOpen={adminPromoOpen}
-          onClose={() => setAdminPromoOpen(false)}
+          onClose={closeRouteModal}
           userEmail={userInfo.email}
-          onOpenApkManager={() => setAdminApkOpen(true)}
+          onOpenApkManager={() => navigateToPath(ROUTE_PATHS.androidAdmin)}
           onPromotionUpdated={() => {
             setPromoRefreshKey((k) => k + 1);
             showToast('Homepage promotion updated successfully!');
@@ -1399,7 +1551,7 @@ export default function App() {
       )}
 
       {/* About Modal */}
-      <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />
+      <AboutKeepModal isOpen={aboutOpen} onClose={closeRouteModal} />
 
       {/* Subtle Toast Banner */}
       {toastMessage && (

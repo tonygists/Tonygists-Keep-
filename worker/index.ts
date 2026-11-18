@@ -605,7 +605,11 @@ export default {
     const pathname = url.pathname;
 
     if (!pathname.startsWith('/api/')) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status === 404 && !pathname.includes('.')) {
+        return env.ASSETS.fetch(new Request(new URL('/index.html', request.url).toString(), request));
+      }
+      return assetRes;
     }
 
     if (pathname === '/api/health' && request.method === 'GET') {
