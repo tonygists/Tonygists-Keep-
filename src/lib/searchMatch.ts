@@ -16,8 +16,6 @@ export interface NoteSearchOccurrence extends SearchNavTarget {
   hasMoreBefore: boolean;
   hasMoreAfter: boolean;
   contextLabel?: string;
-  paragraphText: string;
-  fullFieldText: string;
 }
 
 export interface TextSegment {
@@ -81,57 +79,6 @@ export function splitTextWithHighlights(text: string, query: string): TextSegmen
   return segments;
 }
 
-/**
- * Extracts the complete paragraph containing [charStart, charEnd] (delimited by blank lines),
- * preserving all internal line breaks and spacing. Falls back to the full line or text.
- */
-export function extractParagraphAtOffset(
-  text: string,
-  charStart: number,
-  charEnd: number
-): string {
-  if (!text) return '';
-  const blankLineBreakRegex = /\r?\n[ \t]*\r?\n/g;
-  let blockStart = 0;
-  let blockEnd = text.length;
-  let match: RegExpExecArray | null;
-
-  while ((match = blankLineBreakRegex.exec(text)) !== null) {
-    const sepStart = match.index;
-    const sepEnd = sepStart + match[0].length;
-    if (sepEnd <= charStart) {
-      blockStart = sepEnd;
-    } else if (sepStart >= charEnd) {
-      blockEnd = sepStart;
-      break;
-    }
-  }
-
-  const paragraph = text.slice(blockStart, blockEnd);
-  return paragraph || text;
-}
-
-/**
- * Builds the complete note section text preserving original title, line breaks, spacing,
- * and checklist items for one-tap copying from search results.
- */
-export function buildNoteSectionCopyText(note: Note): string {
-  const parts: string[] = [];
-  if (note.title) {
-    parts.push(note.title);
-  }
-  if (note.content) {
-    parts.push(note.content);
-  }
-  if (note.checklist && note.checklist.length > 0) {
-    const checklistLines = note.checklist.map(
-      (item) => `${item.isChecked ? '[x]' : '[ ]'} ${item.text || ''}`
-    );
-    parts.push(checklistLines.join('\n'));
-  }
-  return parts.join('\n\n');
-}
-
 function buildSnippet(
   text: string,
   start: number,
@@ -186,7 +133,6 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
       if (foundAt === -1) break;
       const end = foundAt + len;
       const snippet = buildSnippet(text, foundAt, end);
-      const paragraphText = extractParagraphAtOffset(text, foundAt, end);
       results.push({
         noteId: note.id,
         field,
@@ -195,8 +141,6 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
         charStart: foundAt,
         charEnd: end,
         contextLabel,
-        paragraphText,
-        fullFieldText: text,
         ...snippet,
       });
       occurrenceIndex += 1;

@@ -17,11 +17,7 @@ const ADMIN_SESSION_STORAGE_KEY = 'tgk_admin_session_token';
 
 export function getAdminSessionToken(): string {
   try {
-    return (
-      localStorage.getItem(ADMIN_SESSION_STORAGE_KEY) ||
-      sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY) ||
-      ''
-    );
+    return sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY) || '';
   } catch {
     return '';
   }
@@ -29,13 +25,8 @@ export function getAdminSessionToken(): string {
 
 export function setAdminSessionToken(token: string | null) {
   try {
-    if (token) {
-      localStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
-      sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
-    } else {
-      localStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
-      sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
-    }
+    if (token) sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
+    else sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
