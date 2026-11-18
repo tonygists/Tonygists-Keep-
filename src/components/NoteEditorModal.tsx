@@ -369,10 +369,24 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       return;
     }
     if (initialAction === 'list') {
-      const raf = requestAnimationFrame(() => newItemInputRef.current?.focus());
+      const raf = requestAnimationFrame(() =>
+        newItemInputRef.current?.focus({ preventScroll: true })
+      );
       return () => cancelAnimationFrame(raf);
     }
   }, [initialAction, note.id, entitlement.hasPremiumAccess, onRequirePremium]);
+
+  // Focus checklist item cleanly without triggering browser scroll-to-top
+  useEffect(() => {
+    if (!isSearchActive || !editingChecklistId) return;
+    const raf = requestAnimationFrame(() => {
+      const target = checklistContainerRef.current?.querySelector<HTMLInputElement>(
+        `input[data-checklist-id="${editingChecklistId}"]`
+      );
+      target?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isSearchActive, editingChecklistId]);
 
   const handleRequestClose = useCallback(async () => {
     const pendingText = newItemText.trim();
@@ -507,7 +521,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       const next = `${before}${insertion}${after}`;
       handleContentChange(next);
       requestAnimationFrame(() => {
-        el.focus();
+        el.focus({ preventScroll: true });
         const cursor = before.length + insertion.length;
         el.setSelectionRange(cursor, cursor);
       });
@@ -580,7 +594,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setChecklist(items);
       onPatchNote(note.id, { checklist: items, content: checklist.length > 0 ? content : '' }, true);
       if (checklist.length === 0) setContent('');
-      requestAnimationFrame(() => newItemInputRef.current?.focus());
+      requestAnimationFrame(() => newItemInputRef.current?.focus({ preventScroll: true }));
     } else {
       setIsListMode(false);
       setIsEditingBody(true);
@@ -1344,7 +1358,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       setIsEditingTitle(false);
                     } else {
                       setIsEditingBody(true);
-                      requestAnimationFrame(() => contentRef.current?.focus());
+                      requestAnimationFrame(() =>
+                        contentRef.current?.focus({ preventScroll: true })
+                      );
                     }
                   }}
                   className="ml-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1"
@@ -1651,13 +1667,17 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               onClick={() => {
                 if (hasActiveTextSelection()) return;
                 setIsEditingTitle(true);
-                requestAnimationFrame(() => titleInputRef.current?.focus());
+                requestAnimationFrame(() =>
+                  titleInputRef.current?.focus({ preventScroll: true })
+                );
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   setIsEditingTitle(true);
-                  requestAnimationFrame(() => titleInputRef.current?.focus());
+                  requestAnimationFrame(() =>
+                    titleInputRef.current?.focus({ preventScroll: true })
+                  );
                 }
               }}
               title="Click highlighted word to copy, or click title to edit"
@@ -1715,7 +1735,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     type="button"
                     onClick={() => {
                       setIsEditingBody(true);
-                      requestAnimationFrame(() => contentRef.current?.focus());
+                      requestAnimationFrame(() =>
+                        contentRef.current?.focus({ preventScroll: true })
+                      );
                     }}
                     className="px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-xs font-medium text-purple-700 dark:text-purple-300 flex items-center gap-1"
                   >
@@ -1732,12 +1754,16 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   onClick={() => {
                     if (hasActiveTextSelection()) return;
                     setIsEditingBody(true);
-                    requestAnimationFrame(() => contentRef.current?.focus());
+                    requestAnimationFrame(() =>
+                      contentRef.current?.focus({ preventScroll: true })
+                    );
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       setIsEditingBody(true);
-                      requestAnimationFrame(() => contentRef.current?.focus());
+                      requestAnimationFrame(() =>
+                        contentRef.current?.focus({ preventScroll: true })
+                      );
                     }
                   }}
                   className="min-h-[180px] text-sm sm:text-base text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words leading-relaxed cursor-text select-text"
@@ -1782,7 +1808,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         data-checklist-id={item.id}
                         value={item.text}
                         placeholder="List item"
-                        autoFocus={isSearchActive && editingChecklistId === item.id}
                         onBlur={() => {
                           if (isSearchActive) setEditingChecklistId(null);
                         }}
@@ -1798,7 +1823,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                               const nextInput = checklistContainerRef.current?.querySelector<HTMLInputElement>(
                                 `input[data-checklist-id="${newId}"]`
                               );
-                              nextInput?.focus();
+                              nextInput?.focus({ preventScroll: true });
                             });
                           } else if (e.key === 'Backspace' && item.text === '') {
                             e.preventDefault();
@@ -1809,9 +1834,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                                 const prevInput = checklistContainerRef.current?.querySelector<HTMLInputElement>(
                                   `input[data-checklist-id="${prevUnchecked.id}"]`
                                 );
-                                prevInput?.focus();
+                                prevInput?.focus({ preventScroll: true });
                               } else {
-                                newItemInputRef.current?.focus();
+                                newItemInputRef.current?.focus({ preventScroll: true });
                               }
                             });
                           }

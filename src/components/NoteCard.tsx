@@ -202,12 +202,12 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             handlePrimaryOpen();
           }
         }}
-        className="cursor-pointer focus:outline-none rounded-2xl overflow-hidden"
+        className="cursor-pointer focus:outline-none rounded-2xl"
       >
         {/* Cloud Image / Drawing thumbnails */}
         {cloudVisualUris.length > 0 && (
           <div
-            className={`grid gap-0.5 ${
+            className={`grid gap-0.5 rounded-t-2xl overflow-hidden ${
               cloudVisualUris.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
             }`}
           >
@@ -256,6 +256,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               {isSearching && titleHasMatch && note.title && (
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => {
                     e.stopPropagation();
                     triggerCopy(note.title, 'title-full', 'Title');
@@ -300,6 +301,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 </span>
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => triggerCopy(buildFullNoteCopyText(note), 'copy-note-all', 'Full note')}
                   title="Copy entire note with line breaks"
                   aria-label="Copy entire note"
@@ -350,6 +352,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                       <div className="flex items-center gap-0.5 shrink-0 pt-0.5">
                         <button
                           type="button"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => triggerCopy(snippetCopyText, matchRowKey, 'Matching result')}
                           title="Copy matching result"
                           aria-label={`Copy matching result #${occ.occurrenceIndex + 1}`}
@@ -363,6 +366,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                         </button>
                         <button
                           type="button"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() =>
                             triggerCopy(occ.sectionText || snippetCopyText, sectionRowKey, 'Paragraph / section')
                           }
@@ -378,6 +382,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                         </button>
                         <button
                           type="button"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => {
                             if (selectionActive) onToggleSelect(note.id);
                             else onOpenSearchMatch(note, occ);
@@ -396,6 +401,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               {occurrences.length > 4 && (
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setShowAllMatches((v) => !v)}
                   className="text-[11px] font-semibold text-purple-700 dark:text-purple-300 hover:underline px-1"
                 >
@@ -436,6 +442,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() =>
                     triggerCopy(
                       `${contentOccurrences[0].snippetPrefix}${contentOccurrences[0].snippetMatch}${contentOccurrences[0].snippetSuffix}`,
@@ -458,6 +465,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() =>
                     triggerCopy(
                       contentOccurrences[0].sectionText || note.content,
@@ -478,6 +486,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => triggerCopy(buildFullNoteCopyText(note), 'single-note', 'Full note')}
                   title="Copy entire note"
                   className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium bg-black/5 dark:bg-white/10 hover:bg-purple-100 dark:hover:bg-purple-900/40 text-slate-700 dark:text-slate-200 transition-colors touch-manipulation"
@@ -562,6 +571,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                     {itemMatches && (
                       <button
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={(e) => {
                           e.stopPropagation();
                           triggerCopy(item.text, clKey, 'Checklist item');
@@ -787,6 +797,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               {isSearching && (
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() =>
                     triggerCopy(buildFullNoteCopyText(note), 'toolbar-copy-note', 'Full note')
                   }

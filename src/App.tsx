@@ -50,6 +50,10 @@ import {
   subscribeToNotes,
   updateNoteInFirestore,
 } from './lib/firestoreNotes';
+import {
+  lockBodyScrollAt,
+  readWindowScrollY,
+} from './lib/scrollLock';
 import type { SearchNavTarget } from './lib/searchMatch';
 import type {
   EntitlementState,
@@ -167,6 +171,9 @@ export default function App() {
   const cleanedTrashOnBootRef = useRef(false);
   const reconciledNotesRef = useRef<Set<string>>(new Set());
   const verifiedPaystackRef = useRef<string | null>(null);
+  const lastScrollYRef = useRef(0);
+  const pointerDownScrollRef = useRef<{ y: number; time: number } | null>(null);
+  const lockedScrollYRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -475,6 +482,65 @@ export default function App() {
     setVisibleCount(PAGE_SIZE);
   }, [activeSection, activeLabel, searchQuery, typeFilter]);
 
+  // Continuously track current scroll position and cancel stale pointer snapshots on real user scroll
+  useEffect(() => {
+    const onScroll = () => {
+      if (lockedScrollYRef.current === null) {
+        lastScrollYRef.current = readWindowScrollY();
+      }
+    };
+    const onUserScrollGesture = () => {
+      if (lockedScrollYRef.current === null) {
+        pointerDownScrollRef.current = null;
+      }
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('wheel', onUserScrollGesture, { passive: true });
+    window.addEventListener('touchmove', onUserScrollGesture, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('wheel', onUserScrollGesture);
+      window.removeEventListener('touchmove', onUserScrollGesture);
+    };
+  }, []);
+
+  const capturePreInteractionScroll = useCallback(() => {
+    if (lockedScrollYRef.current !== null) return;
+    const y = readWindowScrollY();
+    lastScrollYRef.current = y;
+    pointerDownScrollRef.current = { y, time: Date.now() };
+  }, []);
+
+  const getBestSavedScrollY = useCallback(() => {
+    const snap = pointerDownScrollRef.current;
+    if (snap && Date.now() - snap.time < 800) {
+      return snap.y;
+    }
+    return readWindowScrollY() || lastScrollYRef.current;
+  }, []);
+
+  const editingNote = useMemo(
+    () => (editingNoteId ? notes.find((n) => n.id === editingNoteId) || null : null),
+    [editingNoteId, notes]
+  );
+  const isEditorOpen = Boolean(
+    !sharingOverride && !authLoading && fbUser && editingNote
+  );
+
+  // Lock background scroll position while NoteEditorModal is open so opening/editing/closing
+  // a search result never causes the page to jump back to the top.
+  useEffect(() => {
+    if (!isEditorOpen) return;
+    const savedY = lockedScrollYRef.current ?? getBestSavedScrollY();
+    lockedScrollYRef.current = savedY;
+    const unlock = lockBodyScrollAt(savedY);
+    return () => {
+      unlock();
+      lockedScrollYRef.current = null;
+      pointerDownScrollRef.current = null;
+    };
+  }, [isEditorOpen, getBestSavedScrollY]);
+
   // Combined labels list across preferences + live Firestore notes
   const allLabels = useMemo(() => {
     const set = new Set<string>(preferences?.customLabels || DEFAULT_LABELS);
@@ -586,6 +652,7 @@ export default function App() {
       hasPendingWrites: true,
     };
 
+    lockedScrollYRef.current = getBestSavedScrollY();
     setNotes((prev) => [optimistic, ...prev]);
     setInitialEditorAction(
       type === 'image' || type === 'drawing' || type === 'audio' || type === 'list'
@@ -905,8 +972,6 @@ export default function App() {
   const paginatedNotes = filteredNotes.slice(0, visibleCount);
   const hasMore = filteredNotes.length > visibleCount;
 
-  const editingNote = editingNoteId ? notes.find((n) => n.id === editingNoteId) || null : null;
-
   const showPinnedSplit =
     activeSection === 'notes' && !searchQuery && typeFilter === 'all';
   const pinnedNotes = showPinnedSplit ? paginatedNotes.filter((n) => n.isPinned) : [];
@@ -924,12 +989,14 @@ export default function App() {
             : 'Saved';
 
   const handleOpenNoteNormal = (n: Note) => {
+    lockedScrollYRef.current = getBestSavedScrollY();
     setInitialEditorAction(null);
     setSearchNavTarget(null);
     setEditingNoteId(n.id);
   };
 
   const handleOpenSearchMatch = (n: Note, target: SearchNavTarget) => {
+    lockedScrollYRef.current = getBestSavedScrollY();
     setInitialEditorAction(null);
     setSearchNavTarget(target);
     setEditingNoteId(n.id);
@@ -1089,7 +1156,10 @@ export default function App() {
           onBatchTrash={handleBatchTrash}
         />
 
-        <main className="flex-1 px-3 sm:px-6 pb-24 pt-2 max-w-7xl w-full mx-auto space-y-6">
+        <main
+          onPointerDownCapture={capturePreInteractionScroll}
+          className="flex-1 px-3 sm:px-6 pb-24 pt-2 max-w-7xl w-full mx-auto space-y-6"
+        >
           {/* Dynamic Promotional Announcement Banner for TonyGists Keep Android App */}
           {activeSection === 'notes' && !searchQuery && typeFilter === 'all' && (
             <PromotionalBanner
@@ -1303,6 +1373,7 @@ export default function App() {
       {/* Note Editor Modal */}
       {editingNote && (
         <NoteEditorModal
+          key={editingNote.id}
           note={editingNote}
           allLabels={allLabels}
           entitlement={entitlement}

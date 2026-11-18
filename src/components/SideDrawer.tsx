@@ -14,15 +14,33 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {
-  type AppModalRoute,
-  getLabelHref,
-  getModalHref,
-  getSectionHref,
-  HOMEPAGE_EXTERNAL_URL,
-  isModifiedLinkEvent,
-} from '../lib/routes';
 import type { NavSection } from '../types';
+
+type AppModalRoute =
+  | 'edit-labels'
+  | 'android-app-download-management'
+  | 'homepage-promotions'
+  | 'premium-access'
+  | 'about'
+  | 'settings';
+
+const HOMEPAGE_EXTERNAL_URL = 'https://keep.tonygists.name.ng';
+
+function getSectionHref(section: NavSection): string {
+  return section === 'notes' ? '/' : `/?section=${encodeURIComponent(section)}`;
+}
+
+function getLabelHref(label: string): string {
+  return `/?section=label&label=${encodeURIComponent(label)}`;
+}
+
+function getModalHref(modal: AppModalRoute): string {
+  return `/?modal=${encodeURIComponent(modal)}`;
+}
+
+function isModifiedLinkEvent(e: React.MouseEvent<HTMLAnchorElement>): boolean {
+  return Boolean(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0);
+}
 
 interface SideDrawerProps {
   isOpen: boolean;
