@@ -21,12 +21,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
   return (
     <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-6 sm:px-8 sm:py-8">
       <header className="max-w-5xl w-full mx-auto flex flex-wrap items-center justify-between gap-2">
-        <a
-          href="https://keep.tonygists.name.ng/"
-          aria-label="Tonygists Keep Homepage"
-          title="Go to Tonygists Keep Homepage"
-          className="flex items-center gap-3 min-w-0 rounded-xl px-1 py-0.5 -ml-1 hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 transition-opacity"
-        >
+        <div className="flex items-center gap-3 min-w-0">
           <img
             src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
             alt="Tonygists Keep Logo"
@@ -36,7 +31,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
           <span className="font-display text-lg sm:text-xl font-bold tracking-tight whitespace-nowrap truncate">
             Tonygists Keep
           </span>
-        </a>
+        </div>
         <div className="flex items-center gap-3">
           {onOpenAbout && (
             <button
