@@ -1,4 +1,5 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { translateNoteContent } from '../server/translationCore';
 
 interface D1PreparedStatement {
   bind(...values: any[]): D1PreparedStatement;
@@ -602,9 +603,10 @@ export default {
     }
 
     const url = new URL(request.url);
-    const pathname = url.pathname;
+    const rawPathname = url.pathname;
+    const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
-    if (!pathname.startsWith('/api/')) {
+    if (pathname !== '/api' && !pathname.startsWith('/api/')) {
       const assetRes = await env.ASSETS.fetch(request);
       if (assetRes.status === 404 && !pathname.includes('.')) {
         return env.ASSETS.fetch(new Request(new URL('/index.html', request.url).toString(), request));
@@ -2017,6 +2019,47 @@ export default {
         return json({ ok: result.verifiedClean, ...result });
       }
 
+      const r2PubRow = await env.DB.prepare(
+        `SELECT na.id, na.note_id, na.r2_object_key, na.thumbnail_r2_key
+         FROM note_attachments na
+         LEFT JOIN attachment_public_urls apu ON apu.attachment_id = na.id
+         WHERE na.user_id = ? AND apu.public_url = ? LIMIT 1`
+      )
+        .bind(user.uid, mediaUrl)
+        .first<any>()
+        .catch(() => null);
+      if (r2PubRow) {
+        const result = await enqueueAndExecuteWorkerCleanup(
+          env,
+          user.uid,
+          r2PubRow.note_id,
+          [{ attachmentId: r2PubRow.id, r2ObjectKey: r2PubRow.r2_object_key, thumbnailR2Key: r2PubRow.thumbnail_r2_key || '' }],
+          'attachment_deleted'
+        );
+        return json({ ok: result.verifiedClean, ...result });
+      }
+
+      const r2KeyMatch = mediaUrl.match(/\/(attachments\/[^?#]+)/);
+      if (r2KeyMatch) {
+        const candidateKey = decodeURIComponent(r2KeyMatch[1]);
+        if (candidateKey.startsWith(`attachments/${user.uid}/`)) {
+          const byKey = await env.DB.prepare(
+            'SELECT id, note_id, r2_object_key, thumbnail_r2_key FROM note_attachments WHERE user_id = ? AND r2_object_key = ? LIMIT 1'
+          )
+            .bind(user.uid, candidateKey)
+            .first<any>()
+            .catch(() => null);
+          const result = await enqueueAndExecuteWorkerCleanup(
+            env,
+            user.uid,
+            byKey?.note_id || String(body?.noteId || 'media'),
+            [{ attachmentId: byKey?.id || '', r2ObjectKey: candidateKey, thumbnailR2Key: byKey?.thumbnail_r2_key || '' }],
+            'attachment_deleted'
+          );
+          return json({ ok: result.verifiedClean, ...result });
+        }
+      }
+
       const match = mediaUrl.match(/\/api\/media\/([^/]+)\/([^/?#]+)/);
       if (!match) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
       const uid = decodeURIComponent(match[1]);
@@ -2481,68 +2524,44 @@ export default {
       }
     }
 
-    // ---------- TRANSLATE NOTE ROUTE (SERVER-SIDE GEMINI) ----------
-    if (pathname === '/api/translate' && request.method === 'POST') {
+    // ---------- TRANSLATE NOTE ROUTE (SERVER-SIDE GEMINI + REAL MT FALLBACK) ----------
+    if (pathname === '/api/translate' || pathname === '/api/notes/translate') {
+      if (request.method !== 'POST') {
+        return json(
+          { error: `Method ${request.method} not allowed. Use POST ${pathname}.` },
+          405,
+          { Allow: 'POST, OPTIONS' }
+        );
+      }
       if (!user) return json({ error: 'Authentication required' }, 401);
       const body = (await request.json().catch(() => ({}))) as any;
-      const { title, content, checklistItems, targetLanguage } = body;
+      const targetLanguage = body.targetLanguage || body.language || body.targetLang;
       if (!targetLanguage) return json({ error: 'targetLanguage is required' }, 400);
-      if (!env.GEMINI_API_KEY) {
-        return json({ error: 'Translation service is not configured on this server.' }, 503);
+
+      const rawChecklist = Array.isArray(body.checklistItems)
+        ? body.checklistItems
+        : Array.isArray(body.checklist)
+          ? body.checklist.map((c: any) => (typeof c === 'string' ? c : c?.text ?? ''))
+          : [];
+
+      try {
+        const result = await translateNoteContent(
+          {
+            title: body.title ?? '',
+            content: body.content ?? body.text ?? '',
+            checklistItems: rawChecklist.map(String),
+            targetLanguage: String(targetLanguage),
+          },
+          { geminiApiKey: env.GEMINI_API_KEY }
+        );
+        return json(result);
+      } catch (err: any) {
+        const status =
+          typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+            ? err.status
+            : 500;
+        return json({ error: err?.message || 'Translation failed' }, status);
       }
-      const gemRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [
-                {
-                  text: 'Translate the provided note fields accurately into the requested targetLanguage, preserving line breaks and tone. Return JSON matching the schema.',
-                },
-              ],
-            },
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      targetLanguage,
-                      title: String(title || ''),
-                      content: String(content || ''),
-                      checklistItems: Array.isArray(checklistItems) ? checklistItems.map(String) : [],
-                    }),
-                  },
-                ],
-              },
-            ],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: 'OBJECT',
-                properties: {
-                  title: { type: 'STRING' },
-                  content: { type: 'STRING' },
-                  checklistItems: { type: 'ARRAY', items: { type: 'STRING' } },
-                },
-              },
-            },
-          }),
-        }
-      );
-      if (!gemRes.ok) {
-        return json({ error: 'Translation failed' }, 500);
-      }
-      const gemJson = (await gemRes.json()) as any;
-      const text = gemJson?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-      const parsed = JSON.parse(text.trim());
-      return json({
-        title: parsed.title ?? title,
-        content: parsed.content ?? content,
-        checklistItems: Array.isArray(parsed.checklistItems) ? parsed.checklistItems : checklistItems,
-      });
     }
 
     // ---------- PREFERENCES ----------

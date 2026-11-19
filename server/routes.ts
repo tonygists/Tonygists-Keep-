@@ -1,4 +1,3 @@
-import { GoogleGenAI, Type } from '@google/genai';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
@@ -24,6 +23,7 @@ import {
   enqueueAndExecuteR2Cleanup,
   processPendingR2CleanupQueue,
 } from './r2Cleanup';
+import { translateNoteContent } from './translationCore';
 import {
   cancelPaystackSubscription,
   extractAdminSessionToken,
@@ -850,6 +850,30 @@ export function createApiRouter() {
       return;
     }
 
+    const r2KeyMatch = mediaUrl.match(/\/(attachments\/[^?#]+)/);
+    if (r2KeyMatch) {
+      const candidateKey = decodeURIComponent(r2KeyMatch[1]);
+      if (candidateKey.startsWith(`attachments/${user.uid}/`)) {
+        const byKey = db
+          .prepare('SELECT * FROM note_attachments WHERE user_id = ? AND r2_object_key = ? LIMIT 1')
+          .get(user.uid, candidateKey) as any;
+        const result = await enqueueAndExecuteR2Cleanup({
+          uid: user.uid,
+          noteId: byKey?.note_id || String(req.body?.noteId || 'media'),
+          targets: [
+            {
+              attachmentId: byKey?.id || '',
+              r2ObjectKey: candidateKey,
+              thumbnailR2Key: byKey?.thumbnail_r2_key || '',
+            },
+          ],
+          reason: 'attachment_deleted',
+        });
+        res.json({ ok: result.verifiedClean, ...result });
+        return;
+      }
+    }
+
     const match = mediaUrl.match(/\/api\/media\/([^/]+)\/([^/?#]+)/);
     if (!match) {
       res.json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
@@ -1251,68 +1275,53 @@ export function createApiRouter() {
   });
 
   // ==========================================
-  // TRANSLATE NOTE ROUTE (SERVER-SIDE GEMINI)
+  // TRANSLATE NOTE ROUTE (SERVER-SIDE GEMINI + REAL MT FALLBACK)
   // ==========================================
-  router.post(
-    '/translate',
-    requireFirebaseAuth,
-    rateLimit(20, 60_000),
-    async (req: FirebaseAuthedRequest, res) => {
-      try {
-        const { title, content, checklistItems, targetLanguage } = req.body || {};
-        if (!targetLanguage) {
-          res.status(400).json({ error: 'targetLanguage is required' });
-          return;
-        }
-        if (!process.env.GEMINI_API_KEY) {
-          res.status(503).json({ error: 'Translation service is not configured on this server.' });
-          return;
-        }
-
-        const ai = new GoogleGenAI({
-          apiKey: process.env.GEMINI_API_KEY,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: JSON.stringify({
-            targetLanguage,
-            title: String(title || ''),
-            content: String(content || ''),
-            checklistItems: Array.isArray(checklistItems) ? checklistItems.map(String) : [],
-          }),
-          config: {
-            systemInstruction:
-              'Translate the provided note fields accurately into the requested targetLanguage, preserving line breaks and tone. Return JSON matching the schema.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                content: { type: Type.STRING },
-                checklistItems: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-              },
-            },
-          },
-        });
-
-        const parsed = JSON.parse((response.text || '{}').trim());
-        res.json({
-          title: parsed.title ?? title,
-          content: parsed.content ?? content,
-          checklistItems: Array.isArray(parsed.checklistItems)
-            ? parsed.checklistItems
-            : checklistItems,
-        });
-      } catch (err: any) {
-        res.status(500).json({ error: err?.message || 'Translation failed' });
+  const handleTranslateRequest = async (req: FirebaseAuthedRequest, res: express.Response) => {
+    try {
+      const body = req.body || {};
+      const targetLanguage = body.targetLanguage || body.language || body.targetLang;
+      if (!targetLanguage) {
+        res.status(400).json({ error: 'targetLanguage is required' });
+        return;
       }
+
+      const rawChecklist = Array.isArray(body.checklistItems)
+        ? body.checklistItems
+        : Array.isArray(body.checklist)
+          ? body.checklist.map((c: any) => (typeof c === 'string' ? c : c?.text ?? ''))
+          : [];
+
+      const result = await translateNoteContent(
+        {
+          title: body.title ?? '',
+          content: body.content ?? body.text ?? '',
+          checklistItems: rawChecklist.map(String),
+          targetLanguage: String(targetLanguage),
+        },
+        { geminiApiKey: process.env.GEMINI_API_KEY }
+      );
+
+      res.json(result);
+    } catch (err: any) {
+      const status =
+        typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+          ? err.status
+          : 500;
+      res.status(status).json({ error: err?.message || 'Translation failed' });
     }
-  );
+  };
+
+  router.post('/translate', requireFirebaseAuth, rateLimit(30, 60_000), handleTranslateRequest);
+  router.post('/notes/translate', requireFirebaseAuth, rateLimit(30, 60_000), handleTranslateRequest);
+  router.all('/translate', (_req, res) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    res.status(405).json({ error: 'Use POST /api/translate to translate a note.' });
+  });
+  router.all('/notes/translate', (_req, res) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    res.status(405).json({ error: 'Use POST /api/notes/translate to translate a note.' });
+  });
 
   // ==========================================
   // ANDROID APP DOWNLOAD & ADMIN MANAGEMENT

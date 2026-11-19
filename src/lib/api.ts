@@ -417,13 +417,16 @@ export const api = {
     checklistItems: string[];
     targetLanguage: string;
   }) {
-    return apiFetch<{ title: string; content: string; checklistItems: string[] }>(
-      '/api/translate',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
+    return apiFetch<{
+      title: string;
+      content: string;
+      checklistItems: string[];
+      targetLanguage?: string;
+      provider?: string;
+    }>('/api/translate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   // ==========================================

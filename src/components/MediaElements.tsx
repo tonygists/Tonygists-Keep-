@@ -106,7 +106,7 @@ export const ResilientMediaImage: React.FC<ResilientMediaImageProps> = ({
   }
 
   return (
-    <div className="relative w-full h-full">
+    <div className={`relative w-full ${loaded ? '' : 'min-h-[112px]'} flex items-center justify-center`}>
       {!loaded && (
         <div className="absolute inset-0 flex items-center justify-center bg-slate-100/80 dark:bg-slate-800/60 animate-pulse pointer-events-none">
           <Loader2 className="w-5 h-5 animate-spin text-slate-400" />

@@ -1328,6 +1328,9 @@ export default function App() {
           }}
           onCopyText={handleCopyText}
           onNativeCopy={() => showToast('Copied successfully!')}
+          onRegisterFallback={(primary, fallback) =>
+            setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
+          }
           initialAction={initialEditorAction}
         />
       )}

@@ -55,7 +55,8 @@ export const SharedNoteView: React.FC<SharedNoteViewProps> = ({
     }
   };
 
-  const cloudVisuals = note ? [...note.imageUris, ...note.drawingUris].filter(isCloudHttpUri) : [];
+  const cloudImages = note ? note.imageUris.filter(isCloudHttpUri) : [];
+  const cloudDrawings = note ? note.drawingUris.filter(isCloudHttpUri) : [];
   const cloudAudio = note ? note.audioUris.filter(isCloudHttpUri) : [];
 
   return (
@@ -106,13 +107,23 @@ export const SharedNoteView: React.FC<SharedNoteViewProps> = ({
               <span>{canEdit ? 'Can edit' : 'Read-only'}</span>
             </div>
 
-            {cloudVisuals.map((uri, idx) => (
+            {cloudImages.map((uri, idx) => (
               <img
                 key={`${uri}-${idx}`}
                 src={uri}
                 alt={note.title || 'Shared attachment'}
                 referrerPolicy="no-referrer"
                 className="w-full max-h-80 object-cover rounded-xl"
+              />
+            ))}
+
+            {cloudDrawings.map((uri, idx) => (
+              <img
+                key={`drawing-${uri}-${idx}`}
+                src={uri}
+                alt={note.title ? `${note.title} drawing` : 'Shared drawing'}
+                referrerPolicy="no-referrer"
+                className="w-full max-h-80 object-contain rounded-xl bg-white border border-black/10 p-1"
               />
             ))}
 

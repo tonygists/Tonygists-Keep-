@@ -91,20 +91,30 @@ interface NoteEditorModalProps {
   onRequirePremium?: () => void;
   onCopyText?: (text: string, label?: string) => Promise<void> | void;
   onNativeCopy?: () => void;
+  onRegisterFallback?: (primaryUrl: string, fallbackUrl: string) => void;
   initialAction?: 'image' | 'drawing' | 'audio' | 'list' | null;
 }
 
-const LANGUAGES = [
-  'Spanish',
-  'French',
-  'German',
-  'Portuguese',
-  'Italian',
-  'Japanese',
-  'Chinese (Simplified)',
-  'Arabic',
-  'Hindi',
-  'English',
+const LANGUAGES: Array<{ name: string; rtl?: boolean }> = [
+  { name: 'English' },
+  { name: 'Spanish' },
+  { name: 'French' },
+  { name: 'German' },
+  { name: 'Portuguese' },
+  { name: 'Italian' },
+  { name: 'Japanese' },
+  { name: 'Chinese (Simplified)' },
+  { name: 'Chinese (Traditional)' },
+  { name: 'Arabic', rtl: true },
+  { name: 'Hindi' },
+  { name: 'Yoruba' },
+  { name: 'Igbo' },
+  { name: 'Hausa' },
+  { name: 'Russian' },
+  { name: 'Korean' },
+  { name: 'Dutch' },
+  { name: 'Turkish' },
+  { name: 'Swahili' },
 ];
 
 export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
@@ -123,6 +133,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   onRequirePremium,
   onCopyText,
   onNativeCopy,
+  onRegisterFallback,
   initialAction,
 }) => {
   const trimmedQuery = searchQuery.trim();
@@ -165,11 +176,22 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [translateOpen, setTranslateOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [drawingOpen, setDrawingOpen] = useState(initialAction === 'drawing');
+  const [editingDrawingUri, setEditingDrawingUri] = useState<string | null>(null);
   const [audioOpen, setAudioOpen] = useState(
     initialAction === 'audio' && entitlement.hasPremiumAccess
   );
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
+  const [selectedLanguage, setSelectedLanguage] = useState<string | null>(null);
+  const [translationError, setTranslationError] = useState<string | null>(null);
+  const [confirmReplaceOriginal, setConfirmReplaceOriginal] = useState(false);
+  const [translatedResult, setTranslatedResult] = useState<{
+    targetLanguage: string;
+    title: string;
+    content: string;
+    checklistItems: string[];
+    rtl?: boolean;
+  } | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
@@ -197,6 +219,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const newItemInputRef = useRef<HTMLInputElement>(null);
   const checklistContainerRef = useRef<HTMLDivElement>(null);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const translateMenuRef = useRef<HTMLDivElement>(null);
   const hasAutoTriggeredImageRef = useRef(false);
   const uploadingIdsRef = useRef<Set<string>>(new Set());
   const noteRef = useRef(note);
@@ -265,7 +288,12 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setIsListMode(initialAction === 'list' || note.checklist.length > 0);
     setEditingChecklistId(null);
     setDrawingOpen(initialAction === 'drawing');
+    setEditingDrawingUri(null);
     setAudioOpen(initialAction === 'audio' && entitlement.hasPremiumAccess);
+    setTranslateOpen(false);
+    setTranslatedResult(null);
+    setConfirmReplaceOriginal(false);
+    setTranslationError(null);
     hasAutoTriggeredImageRef.current = false;
 
     if (isSearchActive) {
@@ -388,16 +416,38 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     onClose();
   }, [newItemText, checklist, note.id, onPatchNote, onClose]);
 
-  // Escape key closes modal cleanly
+  // Escape key closes modal cleanly (or open translate dropdown first)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !drawingOpen && !audioOpen && !shareOpen && !lightboxUrl) {
-        handleRequestClose();
+      if (e.key === 'Escape') {
+        if (translateOpen) {
+          setTranslateOpen(false);
+          return;
+        }
+        if (!drawingOpen && !audioOpen && !shareOpen && !lightboxUrl) {
+          handleRequestClose();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRequestClose, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
+  }, [handleRequestClose, translateOpen, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
+
+  // Close language dropdown on outside click
+  useEffect(() => {
+    if (!translateOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        translateMenuRef.current &&
+        e.target instanceof Node &&
+        !translateMenuRef.current.contains(e.target)
+      ) {
+        setTranslateOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [translateOpen]);
 
   const scrollToOccurrence = useCallback((idx: number) => {
     const container = scrollBodyRef.current;
@@ -802,9 +852,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   };
 
   const handleSaveDrawing = async (dataUrl: string) => {
+    const replacingUri = editingDrawingUri;
     setUploadError(null);
     setUploading(true);
-    setUploadStatusText('Uploading drawing...');
+    setUploadStatusText(replacingUri ? 'Updating drawing...' : 'Uploading drawing...');
     try {
       const thumbInfo = await createImageThumbnail(dataUrl);
       const attachmentId = crypto.randomUUID();
@@ -826,6 +877,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         await enqueuePendingUpload(record);
         setPendingUploads((prev) => [...prev, record]);
         setUploadStatusText('Drawing queued for upload.');
+        setEditingDrawingUri(null);
         return;
       }
 
@@ -841,16 +893,31 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         height: thumbInfo.height,
         sourcePlatform: 'web',
       });
+      if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
+        setLocalFallbacks((prev) => ({
+          ...prev,
+          [res.publicUrl!]: res.fallbackUrl!,
+        }));
+        onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
+      }
       await cacheMediaDataUrl(res.url, dataUrl);
       if (thumbInfo.thumbnailBase64) {
         await cacheMediaDataUrl(res.url, thumbInfo.thumbnailBase64, true);
       }
-      await onPatchNote(
-        note.id,
-        { drawingUris: [...noteRef.current.drawingUris, res.url] },
-        true
-      );
-      setUploadStatusText('Drawing synced.');
+
+      const currentDrawings = noteRef.current.drawingUris;
+      const nextDrawings =
+        replacingUri && currentDrawings.includes(replacingUri)
+          ? currentDrawings.map((u) => (u === replacingUri ? res.url : u))
+          : [...currentDrawings, res.url];
+
+      await onPatchNote(note.id, { drawingUris: nextDrawings }, true);
+
+      if (replacingUri && replacingUri !== res.url && isCloudHttpUri(replacingUri)) {
+        await api.deleteMedia(replacingUri, note.id).catch(() => {});
+      }
+      setEditingDrawingUri(null);
+      setUploadStatusText(replacingUri ? 'Drawing updated.' : 'Drawing synced.');
       window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
       const msg = err?.message || 'Failed to save drawing';
@@ -1017,7 +1084,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     try {
       const next = noteRef.current[field].filter((u) => u !== uri);
       await onPatchNote(note.id, { [field]: next }, true);
-      if (uri.includes('/api/media/') || uri.includes('/api/attachments/')) {
+      if (isCloudHttpUri(uri)) {
         await api.deleteMedia(uri, note.id).catch(() => {});
       }
     } catch (err: any) {
@@ -1044,9 +1111,23 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   };
 
   const handleTranslate = async (lang: string) => {
+    if (translating) return;
     setTranslateOpen(false);
+    setTranslationError(null);
+    setConfirmReplaceOriginal(false);
+
+    const hasTitle = title.trim().length > 0;
+    const hasContent = content.trim().length > 0;
+    const hasChecklist = checklist.some((c) => c.text.trim().length > 0);
+    if (!hasTitle && !hasContent && !hasChecklist) {
+      setTranslationError(
+        'Note is empty. Add a title, content, or checklist item before translating.'
+      );
+      return;
+    }
+
+    setSelectedLanguage(lang);
     setTranslating(true);
-    setUploadError(null);
     try {
       const res = await api.translateNote({
         title,
@@ -1054,27 +1135,114 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         checklistItems: checklist.map((c) => c.text),
         targetLanguage: lang,
       });
-      setTitle(res.title);
-      setContent(res.content);
-      const nextList = checklist.map((item, idx) => ({
-        ...item,
-        text: res.checklistItems?.[idx] ?? item.text,
+      const langMeta = LANGUAGES.find((l) => l.name === lang);
+      setTranslatedResult({
+        targetLanguage: res.targetLanguage || lang,
+        title: res.title ?? '',
+        content: res.content ?? '',
+        checklistItems: Array.isArray(res.checklistItems)
+          ? res.checklistItems
+          : checklist.map((c) => c.text),
+        rtl: langMeta?.rtl,
+      });
+    } catch (err: any) {
+      setTranslationError(err?.message || 'Translation failed. Please try again.');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const buildTranslatedCopyText = () => {
+    if (!translatedResult) return '';
+    const parts: string[] = [];
+    if (translatedResult.title.trim()) {
+      parts.push(translatedResult.title);
+    }
+    if (translatedResult.content.trim()) {
+      parts.push(translatedResult.content);
+    }
+    if (translatedResult.checklistItems.length > 0) {
+      const lines = checklist.map((item, idx) => {
+        const prefix = item.isChecked ? '[x] ' : '[ ] ';
+        return `${prefix}${translatedResult.checklistItems[idx] ?? item.text}`;
+      });
+      parts.push(lines.join('\n'));
+    }
+    return parts.join('\n\n');
+  };
+
+  const handleConfirmReplaceWithTranslation = async () => {
+    if (!translatedResult) return;
+    const nextTitle = translatedResult.title;
+    const nextContent = translatedResult.content;
+    const nextList = checklist.map((item, idx) => ({
+      ...item,
+      text: translatedResult.checklistItems[idx] ?? item.text,
+    }));
+
+    setTitle(nextTitle);
+    setContent(nextContent);
+    setChecklist(nextList);
+    setTranslatedResult(null);
+    setConfirmReplaceOriginal(false);
+
+    await onPatchNote(
+      note.id,
+      {
+        title: nextTitle,
+        content: nextContent,
+        checklist: nextList,
+      },
+      true
+    );
+  };
+
+  const handleKeepBothVersions = async () => {
+    if (!translatedResult) return;
+    const langLabel = translatedResult.targetLanguage;
+
+    if (isListMode && checklist.length > 0) {
+      const appendedItems: ChecklistItem[] = translatedResult.checklistItems.map((txt, idx) => ({
+        id: crypto.randomUUID(),
+        text: `[${langLabel}] ${txt}`,
+        isChecked: checklist[idx]?.isChecked ?? false,
       }));
+      const nextList = [...checklist, ...appendedItems];
+      const nextTitle =
+        translatedResult.title.trim() &&
+        translatedResult.title.trim() !== title.trim()
+          ? `${title}${title.trim() ? ' / ' : ''}${translatedResult.title}`
+          : title;
+
+      setTitle(nextTitle);
       setChecklist(nextList);
+      setTranslatedResult(null);
+      setConfirmReplaceOriginal(false);
       await onPatchNote(
         note.id,
         {
-          title: res.title,
-          content: res.content,
+          title: nextTitle,
           checklist: nextList,
         },
         true
       );
-    } catch (err: any) {
-      setUploadError(err?.message || 'Translation failed');
-    } finally {
-      setTranslating(false);
+      return;
     }
+
+    const translatedSections: string[] = [];
+    if (translatedResult.title.trim()) {
+      translatedSections.push(translatedResult.title.trim());
+    }
+    if (translatedResult.content.trim()) {
+      translatedSections.push(translatedResult.content);
+    }
+    const block = `--- ${langLabel} Translation ---\n${translatedSections.join('\n\n')}`;
+    const nextContent = content.trim() ? `${content.trimEnd()}\n\n${block}` : block;
+
+    setContent(nextContent);
+    setTranslatedResult(null);
+    setConfirmReplaceOriginal(false);
+    await onPatchNote(note.id, { content: nextContent }, true);
   };
 
   const normalizedColor = normalizeHexColor(note.color);
@@ -1127,30 +1295,55 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           </div>
 
           <div className="flex items-center gap-0.5 sm:gap-1 relative shrink-0">
-            <div className="relative">
+            <div ref={translateMenuRef} className="relative">
               <button
                 type="button"
-                onClick={() => setTranslateOpen((v) => !v)}
-                title="Translate note"
-                className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+                disabled={translating}
+                onClick={() => {
+                  if (!translating) setTranslateOpen((v) => !v);
+                }}
+                title={translating ? 'Translating note...' : 'Translate note'}
+                aria-label="Translate note"
+                aria-expanded={translateOpen}
+                className={`w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-60 ${
+                  translatedResult || translateOpen ? 'text-purple-700 dark:text-purple-300 bg-black/5 dark:bg-white/10' : ''
+                }`}
               >
-                <Languages className="w-5 h-5" />
+                {translating ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <Languages className="w-5 h-5" />
+                )}
               </button>
               {translateOpen && (
-                <div className="absolute right-0 mt-2 w-48 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-50 max-h-64 overflow-y-auto">
-                  <div className="px-3 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                <div
+                  role="menu"
+                  aria-label="Select translation language"
+                  className="absolute right-0 mt-2 w-56 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-50 max-h-72 overflow-y-auto"
+                >
+                  <div className="px-3 py-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
                     Translate note to
                   </div>
-                  {LANGUAGES.map((lang) => (
-                    <button
-                      key={lang}
-                      type="button"
-                      onClick={() => handleTranslate(lang)}
-                      className="w-full px-3 py-2 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      {lang}
-                    </button>
-                  ))}
+                  {LANGUAGES.map((lang) => {
+                    const isActive = selectedLanguage === lang.name;
+                    return (
+                      <button
+                        key={lang.name}
+                        type="button"
+                        role="menuitem"
+                        disabled={translating}
+                        onClick={() => handleTranslate(lang.name)}
+                        className={`w-full px-3 py-2 text-left text-sm flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 ${
+                          isActive
+                            ? 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 font-semibold'
+                            : 'text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        <span className="truncate">{lang.name}</span>
+                        {isActive && <Check className="w-4 h-4 shrink-0" />}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1385,6 +1578,147 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             </div>
           )}
 
+          {translating && (
+            <div className="rounded-2xl border border-purple-200 dark:border-purple-800/70 bg-purple-50/70 dark:bg-purple-950/30 px-4 py-3 flex items-center gap-2.5 text-xs sm:text-sm text-purple-800 dark:text-purple-200">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span>Translating note to {selectedLanguage || 'selected language'}...</span>
+            </div>
+          )}
+
+          {translationError && (
+            <div className="rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+              <span>{translationError}</span>
+              <button
+                type="button"
+                onClick={() => setTranslationError(null)}
+                aria-label="Dismiss translation error"
+              >
+                <X className="w-4 h-4 shrink-0" />
+              </button>
+            </div>
+          )}
+
+          {translatedResult && !translating && (
+            <div className="rounded-2xl border border-purple-200 dark:border-purple-800/70 bg-white/95 dark:bg-[#181A22] shadow-sm p-3.5 sm:p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Languages className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0" />
+                  <span className="font-display font-semibold text-xs sm:text-sm text-purple-800 dark:text-purple-200 truncate">
+                    {translatedResult.targetLanguage} Translation
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTranslatedResult(null);
+                    setConfirmReplaceOriginal(false);
+                  }}
+                  title="Close translation preview"
+                  aria-label="Close translation preview"
+                  className="p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div
+                dir={translatedResult.rtl ? 'rtl' : 'auto'}
+                className="space-y-2 text-slate-900 dark:text-slate-100 select-text"
+              >
+                {translatedResult.title.trim() && (
+                  <h3 className="font-display font-bold text-base sm:text-lg break-words">
+                    {translatedResult.title}
+                  </h3>
+                )}
+                {translatedResult.content.trim() && (
+                  <p className="text-xs sm:text-sm whitespace-pre-wrap break-words leading-relaxed">
+                    {translatedResult.content}
+                  </p>
+                )}
+                {translatedResult.checklistItems.length > 0 && (
+                  <ul className="space-y-1 text-xs sm:text-sm">
+                    {translatedResult.checklistItems.map((itemText, idx) => (
+                      <li key={idx} className="flex items-start gap-2">
+                        <span className="text-purple-600 dark:text-purple-400 font-semibold">
+                          {checklist[idx]?.isChecked ? '☑' : '☐'}
+                        </span>
+                        <span className={checklist[idx]?.isChecked ? 'line-through opacity-70' : ''}>
+                          {itemText}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {confirmReplaceOriginal ? (
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-amber-900 dark:text-amber-200">
+                    Replace the original note with this {translatedResult.targetLanguage} version?
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReplaceOriginal(false)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 font-medium hover:bg-white dark:hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmReplaceWithTranslation}
+                      className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold"
+                    >
+                      Confirm replace
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleEditorCopy(
+                        buildTranslatedCopyText(),
+                        'translated-preview',
+                        'Translated note'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    {copiedEditorKey === 'translated-preview' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Copied!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy translated</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReplaceOriginal(true)}
+                    className="px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Replace original</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleKeepBothVersions}
+                    className="px-3 py-1.5 rounded-xl border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 hover:bg-purple-50 dark:hover:bg-purple-950/40 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Keep both</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Quick Image Picker Prompt when opening via + Image and no image is attached yet */}
           {initialAction === 'image' &&
             visualMedia.length === 0 &&
@@ -1426,30 +1760,35 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {visualMedia.map(({ field, uri }, idx) => {
                 const isCloud = isCloudHttpUri(uri);
+                const isDrawing = field === 'drawingUris';
                 return (
                   <div
                     key={`${uri}-${idx}`}
-                    className="group relative rounded-xl overflow-hidden bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10"
+                    className={`group relative rounded-xl overflow-hidden border border-black/10 dark:border-white/10 ${
+                      isDrawing ? 'bg-white' : 'bg-black/5 dark:bg-white/5'
+                    }`}
                   >
                     {isCloud ? (
                       <ResilientMediaImage
                         uri={uri}
                         fallbackUrl={resolvedFallbacks[uri]}
-                        alt={field === 'drawingUris' ? 'Drawing attachment' : 'Image attachment'}
+                        alt={isDrawing ? 'Drawing attachment' : 'Image attachment'}
                         onLoad={() => {
                           if (isSearchActive && noteOccurrences.length > 0) {
                             scrollToOccurrence(activeOccurrenceIdx);
                           }
                         }}
                         onClick={() => setLightboxUrl(uri)}
-                        className="w-full max-h-64 object-cover cursor-zoom-in"
+                        className={`w-full max-h-64 cursor-zoom-in ${
+                          isDrawing ? 'object-contain bg-white' : 'object-cover'
+                        }`}
                       />
                     ) : (
                       <div className="p-4 flex items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
                         <Smartphone className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
                         <div className="min-w-0">
                           <div className="font-semibold">
-                            {field === 'drawingUris'
+                            {isDrawing
                               ? 'Pending Android drawing sync'
                               : 'Pending Android image sync'}
                           </div>
@@ -1459,7 +1798,26 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         </div>
                       </div>
                     )}
+                    {isDrawing && (
+                      <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/60 text-white text-[10px] font-semibold pointer-events-none">
+                        Drawing
+                      </span>
+                    )}
                     <div className="absolute top-2 right-2 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                      {isCloud && isDrawing && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingDrawingUri(uri);
+                            setDrawingOpen(true);
+                          }}
+                          title="Edit drawing"
+                          aria-label="Edit drawing"
+                          className="p-1.5 rounded-full bg-black/65 text-white hover:bg-purple-600"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {isCloud && (
                         <a
                           href={resolveWebMediaUrl(resolvedFallbacks[uri] || uri)}
@@ -2060,6 +2418,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     type="button"
                     onClick={() => {
                       setAttachOpen(false);
+                      setEditingDrawingUri(null);
                       setDrawingOpen(true);
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-sm flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -2291,19 +2650,39 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
           onClick={() => setLightboxUrl(null)}
         >
-          <button
-            type="button"
-            onClick={() => setLightboxUrl(null)}
-            className="absolute top-4 right-4 p-2 rounded-full bg-white/10 text-white hover:bg-white/20"
-          >
-            <X className="w-6 h-6" />
-          </button>
+          <div className="absolute top-4 right-4 flex items-center gap-2">
+            {note.drawingUris.includes(lightboxUrl) && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const targetUri = lightboxUrl;
+                  setLightboxUrl(null);
+                  setEditingDrawingUri(targetUri);
+                  setDrawingOpen(true);
+                }}
+                className="px-3 py-2 rounded-full bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Edit3 className="w-4 h-4" />
+                Edit drawing
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLightboxUrl(null)}
+              className="p-2 rounded-full bg-white/10 text-white hover:bg-white/20"
+            >
+              <X className="w-6 h-6" />
+            </button>
+          </div>
           <div onClick={(e) => e.stopPropagation()} className="max-w-full max-h-full flex items-center justify-center">
             <ResilientMediaImage
               uri={lightboxUrl}
               fallbackUrl={resolvedFallbacks[lightboxUrl]}
               alt="Full preview"
-              className="max-w-full max-h-[88dvh] rounded-xl object-contain"
+              className={`max-w-full max-h-[88dvh] rounded-xl object-contain ${
+                note.drawingUris.includes(lightboxUrl) ? 'bg-white' : ''
+              }`}
             />
           </div>
         </div>
@@ -2312,8 +2691,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       {/* Drawing Studio */}
       <DrawingCanvasModal
         isOpen={drawingOpen}
-        onClose={() => setDrawingOpen(false)}
+        onClose={() => {
+          setDrawingOpen(false);
+          setEditingDrawingUri(null);
+        }}
         onSaveDrawing={handleSaveDrawing}
+        initialImageUrl={editingDrawingUri}
+        initialFallbackUrl={editingDrawingUri ? resolvedFallbacks[editingDrawingUri] : null}
+        mode={editingDrawingUri ? 'edit' : 'create'}
       />
 
       {/* Audio Recorder */}

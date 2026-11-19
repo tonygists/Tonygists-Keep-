@@ -112,8 +112,11 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     [occurrences]
   );
 
+  const cloudVisualItems = [
+    ...note.imageUris.filter(isCloudHttpUri).map((uri) => ({ uri, isDrawing: false })),
+    ...note.drawingUris.filter(isCloudHttpUri).map((uri) => ({ uri, isDrawing: true })),
+  ];
   const visualUris = [...note.imageUris, ...note.drawingUris];
-  const cloudVisualUris = visualUris.filter(isCloudHttpUri);
   const localVisualCount = visualUris.filter(isLocalDeviceUri).length;
 
   const cloudAudioUris = note.audioUris.filter(isCloudHttpUri);
@@ -205,28 +208,30 @@ export const NoteCard: React.FC<NoteCardProps> = ({
         className="cursor-pointer focus:outline-none rounded-2xl overflow-hidden"
       >
         {/* Cloud Image / Drawing thumbnails */}
-        {cloudVisualUris.length > 0 && (
+        {cloudVisualItems.length > 0 && (
           <div
             className={`grid gap-0.5 ${
-              cloudVisualUris.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+              cloudVisualItems.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
             }`}
           >
-            {cloudVisualUris.slice(0, 4).map((uri, idx) => (
+            {cloudVisualItems.slice(0, 4).map(({ uri, isDrawing }, idx) => (
               <div
                 key={`${uri}-${idx}`}
-                className="relative bg-slate-100 dark:bg-slate-800/60 overflow-hidden aspect-[4/3]"
+                className={`relative overflow-hidden aspect-[4/3] ${
+                  isDrawing ? 'bg-white border-b border-black/5' : 'bg-slate-100 dark:bg-slate-800/60'
+                }`}
               >
                 <ResilientMediaImage
                   uri={uri}
                   fallbackUrl={attachmentFallbacks[uri]}
                   thumb
-                  alt={note.title || 'Note attachment'}
+                  alt={isDrawing ? `${note.title || 'Note'} drawing` : note.title || 'Note attachment'}
                   loading="lazy"
-                  className="w-full h-full object-cover"
+                  className={`w-full h-full ${isDrawing ? 'object-contain' : 'object-cover'}`}
                 />
-                {idx === 3 && cloudVisualUris.length > 4 && (
+                {idx === 3 && cloudVisualItems.length > 4 && (
                   <div className="absolute inset-0 bg-black/55 text-white font-display font-bold text-sm flex items-center justify-center">
-                    +{cloudVisualUris.length - 4}
+                    +{cloudVisualItems.length - 4}
                   </div>
                 )}
               </div>
