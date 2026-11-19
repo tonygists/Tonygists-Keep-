@@ -1,5 +1,4 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose';
-import { translateNoteContent } from '../server/translationCore';
 
 interface D1PreparedStatement {
   bind(...values: any[]): D1PreparedStatement;
@@ -37,7 +36,6 @@ export interface Env {
   BUCKET?: R2Bucket;
   R2_BUCKET?: R2Bucket;
   ASSETS?: Fetcher;
-  GEMINI_API_KEY?: string;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_PLAN_CODE?: string;
@@ -667,7 +665,6 @@ export default {
           bindings: {
             db: Boolean(env.DB),
             r2: Boolean(r2Bucket),
-            geminiConfigured: Boolean(env.GEMINI_API_KEY),
             r2PublicUrl: getWorkerR2PublicBase(env),
           },
         });
@@ -2652,44 +2649,15 @@ export default {
       }
     }
 
-    // ---------- TRANSLATE NOTE ROUTE (SERVER-SIDE GEMINI + REAL MT FALLBACK) ----------
+    // ---------- TRANSLATION REMOVED (NO EXTERNAL TRANSLATION APIS) ----------
     if (pathname === '/api/translate' || pathname === '/api/notes/translate') {
-      if (request.method !== 'POST') {
-        return json(
-          { error: `Method ${request.method} not allowed. Use POST ${pathname}.` },
-          405,
-          { Allow: 'POST, OPTIONS' }
-        );
-      }
-      if (!user) return json({ error: 'Authentication required' }, 401);
-      const body = (await request.json().catch(() => ({}))) as any;
-      const targetLanguage = body.targetLanguage || body.language || body.targetLang;
-      if (!targetLanguage) return json({ error: 'targetLanguage is required' }, 400);
-
-      const rawChecklist = Array.isArray(body.checklistItems)
-        ? body.checklistItems
-        : Array.isArray(body.checklist)
-          ? body.checklist.map((c: any) => (typeof c === 'string' ? c : c?.text ?? ''))
-          : [];
-
-      try {
-        const result = await translateNoteContent(
-          {
-            title: body.title ?? '',
-            content: body.content ?? body.text ?? '',
-            checklistItems: rawChecklist.map(String),
-            targetLanguage: String(targetLanguage),
-          },
-          { geminiApiKey: env.GEMINI_API_KEY }
-        );
-        return json(result);
-      } catch (err: any) {
-        const status =
-          typeof err?.status === 'number' && err.status >= 400 && err.status < 600
-            ? err.status
-            : 500;
-        return json({ error: err?.message || 'Translation failed' }, status);
-      }
+      return json(
+        {
+          error: 'Automatic note translation has been removed so Tonygists Keep operates without external cloud translation APIs.',
+          code: 'FEATURE_REMOVED',
+        },
+        410
+      );
     }
 
     // ---------- PREFERENCES ----------

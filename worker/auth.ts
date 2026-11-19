@@ -5,7 +5,6 @@ export interface WorkerEnv {
   DB: D1Database;
   MEDIA_BUCKET: R2Bucket;
   ASSETS?: Fetcher;
-  GEMINI_API_KEY?: string;
   GOOGLE_CLIENT_ID?: string;
   MEDIA_SIGNING_KEY?: string;
   APP_URL?: string;

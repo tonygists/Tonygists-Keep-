@@ -23,7 +23,6 @@ import {
   enqueueAndExecuteR2Cleanup,
   processPendingR2CleanupQueue,
 } from './r2Cleanup';
-import { translateNoteContent } from './translationCore';
 import {
   cancelPaystackSubscription,
   extractAdminSessionToken,
@@ -1275,52 +1274,19 @@ export function createApiRouter() {
   });
 
   // ==========================================
-  // TRANSLATE NOTE ROUTE (SERVER-SIDE GEMINI + REAL MT FALLBACK)
+  // TRANSLATION REMOVED (NO EXTERNAL TRANSLATION APIS)
   // ==========================================
-  const handleTranslateRequest = async (req: FirebaseAuthedRequest, res: express.Response) => {
-    try {
-      const body = req.body || {};
-      const targetLanguage = body.targetLanguage || body.language || body.targetLang;
-      if (!targetLanguage) {
-        res.status(400).json({ error: 'targetLanguage is required' });
-        return;
-      }
-
-      const rawChecklist = Array.isArray(body.checklistItems)
-        ? body.checklistItems
-        : Array.isArray(body.checklist)
-          ? body.checklist.map((c: any) => (typeof c === 'string' ? c : c?.text ?? ''))
-          : [];
-
-      const result = await translateNoteContent(
-        {
-          title: body.title ?? '',
-          content: body.content ?? body.text ?? '',
-          checklistItems: rawChecklist.map(String),
-          targetLanguage: String(targetLanguage),
-        },
-        { geminiApiKey: process.env.GEMINI_API_KEY }
-      );
-
-      res.json(result);
-    } catch (err: any) {
-      const status =
-        typeof err?.status === 'number' && err.status >= 400 && err.status < 600
-          ? err.status
-          : 500;
-      res.status(status).json({ error: err?.message || 'Translation failed' });
-    }
-  };
-
-  router.post('/translate', requireFirebaseAuth, rateLimit(30, 60_000), handleTranslateRequest);
-  router.post('/notes/translate', requireFirebaseAuth, rateLimit(30, 60_000), handleTranslateRequest);
   router.all('/translate', (_req, res) => {
-    res.setHeader('Allow', 'POST, OPTIONS');
-    res.status(405).json({ error: 'Use POST /api/translate to translate a note.' });
+    res.status(410).json({
+      error: 'Automatic note translation has been removed so Tonygists Keep operates without external cloud translation APIs.',
+      code: 'FEATURE_REMOVED',
+    });
   });
   router.all('/notes/translate', (_req, res) => {
-    res.setHeader('Allow', 'POST, OPTIONS');
-    res.status(405).json({ error: 'Use POST /api/notes/translate to translate a note.' });
+    res.status(410).json({
+      error: 'Automatic note translation has been removed so Tonygists Keep operates without external cloud translation APIs.',
+      code: 'FEATURE_REMOVED',
+    });
   });
 
   // ==========================================

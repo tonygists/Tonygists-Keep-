@@ -94,8 +94,19 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
         : res.status === 413
           ? 'File payload is too large for upload'
           : `Request failed (${res.status})`;
+    const retryHeader = res.headers.get('retry-after');
+    const parsedRetry =
+      typeof data.retryAfterSec === 'number'
+        ? data.retryAfterSec
+        : retryHeader && /^\d+$/.test(retryHeader.trim())
+          ? Number(retryHeader.trim())
+          : undefined;
     const err: any = new Error(data.error || fallbackText);
     err.status = looksLikeHtml ? 502 : res.status;
+    err.code = data.code;
+    err.retryAfterSec = parsedRetry;
+    err.quotaExhausted = Boolean(data.quotaExhausted);
+    err.provider = data.provider;
     err.data = data;
     throw err;
   }
@@ -407,24 +418,6 @@ export const api = {
   updateSharedNote(token: string, payload: any) {
     return apiFetch<{ note: Note }>(`/api/shared/${encodeURIComponent(token)}`, {
       method: 'PATCH',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  translateNote(payload: {
-    title: string;
-    content: string;
-    checklistItems: string[];
-    targetLanguage: string;
-  }) {
-    return apiFetch<{
-      title: string;
-      content: string;
-      checklistItems: string[];
-      targetLanguage?: string;
-      provider?: string;
-    }>('/api/translate', {
-      method: 'POST',
       body: JSON.stringify(payload),
     });
   },

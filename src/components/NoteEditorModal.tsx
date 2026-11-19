@@ -20,7 +20,6 @@ import {
   FileText,
   Highlighter,
   Image as ImageIcon,
-  Languages,
   List,
   Loader2,
   Mic,
@@ -95,28 +94,6 @@ interface NoteEditorModalProps {
   initialAction?: 'image' | 'drawing' | 'audio' | 'list' | null;
 }
 
-const LANGUAGES: Array<{ name: string; rtl?: boolean }> = [
-  { name: 'English' },
-  { name: 'Spanish' },
-  { name: 'French' },
-  { name: 'German' },
-  { name: 'Portuguese' },
-  { name: 'Italian' },
-  { name: 'Japanese' },
-  { name: 'Chinese (Simplified)' },
-  { name: 'Chinese (Traditional)' },
-  { name: 'Arabic', rtl: true },
-  { name: 'Hindi' },
-  { name: 'Yoruba' },
-  { name: 'Igbo' },
-  { name: 'Hausa' },
-  { name: 'Russian' },
-  { name: 'Korean' },
-  { name: 'Dutch' },
-  { name: 'Turkish' },
-  { name: 'Swahili' },
-];
-
 export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   note,
   allLabels,
@@ -173,7 +150,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [labelOpen, setLabelOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [reminderOpen, setReminderOpen] = useState(false);
-  const [translateOpen, setTranslateOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [drawingOpen, setDrawingOpen] = useState(initialAction === 'drawing');
   const [editingDrawingUri, setEditingDrawingUri] = useState<string | null>(null);
@@ -181,17 +157,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     initialAction === 'audio' && entitlement.hasPremiumAccess
   );
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  const [translating, setTranslating] = useState(false);
-  const [selectedLanguage, setSelectedLanguage] = useState<string | null>(null);
-  const [translationError, setTranslationError] = useState<string | null>(null);
-  const [confirmReplaceOriginal, setConfirmReplaceOriginal] = useState(false);
-  const [translatedResult, setTranslatedResult] = useState<{
-    targetLanguage: string;
-    title: string;
-    content: string;
-    checklistItems: string[];
-    rtl?: boolean;
-  } | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
@@ -219,7 +184,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const newItemInputRef = useRef<HTMLInputElement>(null);
   const checklistContainerRef = useRef<HTMLDivElement>(null);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
-  const translateMenuRef = useRef<HTMLDivElement>(null);
   const hasAutoTriggeredImageRef = useRef(false);
   const uploadingIdsRef = useRef<Set<string>>(new Set());
   const noteRef = useRef(note);
@@ -290,10 +254,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setDrawingOpen(initialAction === 'drawing');
     setEditingDrawingUri(null);
     setAudioOpen(initialAction === 'audio' && entitlement.hasPremiumAccess);
-    setTranslateOpen(false);
-    setTranslatedResult(null);
-    setConfirmReplaceOriginal(false);
-    setTranslationError(null);
     hasAutoTriggeredImageRef.current = false;
 
     if (isSearchActive) {
@@ -416,14 +376,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     onClose();
   }, [newItemText, checklist, note.id, onPatchNote, onClose]);
 
-  // Escape key closes modal cleanly (or open translate dropdown first)
+  // Escape key closes modal cleanly
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (translateOpen) {
-          setTranslateOpen(false);
-          return;
-        }
         if (!drawingOpen && !audioOpen && !shareOpen && !lightboxUrl) {
           handleRequestClose();
         }
@@ -431,23 +387,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRequestClose, translateOpen, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
-
-  // Close language dropdown on outside click
-  useEffect(() => {
-    if (!translateOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (
-        translateMenuRef.current &&
-        e.target instanceof Node &&
-        !translateMenuRef.current.contains(e.target)
-      ) {
-        setTranslateOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [translateOpen]);
+  }, [handleRequestClose, drawingOpen, audioOpen, shareOpen, lightboxUrl]);
 
   const scrollToOccurrence = useCallback((idx: number) => {
     const container = scrollBodyRef.current;
@@ -1110,141 +1050,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setReminderOpen(false);
   };
 
-  const handleTranslate = async (lang: string) => {
-    if (translating) return;
-    setTranslateOpen(false);
-    setTranslationError(null);
-    setConfirmReplaceOriginal(false);
-
-    const hasTitle = title.trim().length > 0;
-    const hasContent = content.trim().length > 0;
-    const hasChecklist = checklist.some((c) => c.text.trim().length > 0);
-    if (!hasTitle && !hasContent && !hasChecklist) {
-      setTranslationError(
-        'Note is empty. Add a title, content, or checklist item before translating.'
-      );
-      return;
-    }
-
-    setSelectedLanguage(lang);
-    setTranslating(true);
-    try {
-      const res = await api.translateNote({
-        title,
-        content,
-        checklistItems: checklist.map((c) => c.text),
-        targetLanguage: lang,
-      });
-      const langMeta = LANGUAGES.find((l) => l.name === lang);
-      setTranslatedResult({
-        targetLanguage: res.targetLanguage || lang,
-        title: res.title ?? '',
-        content: res.content ?? '',
-        checklistItems: Array.isArray(res.checklistItems)
-          ? res.checklistItems
-          : checklist.map((c) => c.text),
-        rtl: langMeta?.rtl,
-      });
-    } catch (err: any) {
-      setTranslationError(err?.message || 'Translation failed. Please try again.');
-    } finally {
-      setTranslating(false);
-    }
-  };
-
-  const buildTranslatedCopyText = () => {
-    if (!translatedResult) return '';
-    const parts: string[] = [];
-    if (translatedResult.title.trim()) {
-      parts.push(translatedResult.title);
-    }
-    if (translatedResult.content.trim()) {
-      parts.push(translatedResult.content);
-    }
-    if (translatedResult.checklistItems.length > 0) {
-      const lines = checklist.map((item, idx) => {
-        const prefix = item.isChecked ? '[x] ' : '[ ] ';
-        return `${prefix}${translatedResult.checklistItems[idx] ?? item.text}`;
-      });
-      parts.push(lines.join('\n'));
-    }
-    return parts.join('\n\n');
-  };
-
-  const handleConfirmReplaceWithTranslation = async () => {
-    if (!translatedResult) return;
-    const nextTitle = translatedResult.title;
-    const nextContent = translatedResult.content;
-    const nextList = checklist.map((item, idx) => ({
-      ...item,
-      text: translatedResult.checklistItems[idx] ?? item.text,
-    }));
-
-    setTitle(nextTitle);
-    setContent(nextContent);
-    setChecklist(nextList);
-    setTranslatedResult(null);
-    setConfirmReplaceOriginal(false);
-
-    await onPatchNote(
-      note.id,
-      {
-        title: nextTitle,
-        content: nextContent,
-        checklist: nextList,
-      },
-      true
-    );
-  };
-
-  const handleKeepBothVersions = async () => {
-    if (!translatedResult) return;
-    const langLabel = translatedResult.targetLanguage;
-
-    if (isListMode && checklist.length > 0) {
-      const appendedItems: ChecklistItem[] = translatedResult.checklistItems.map((txt, idx) => ({
-        id: crypto.randomUUID(),
-        text: `[${langLabel}] ${txt}`,
-        isChecked: checklist[idx]?.isChecked ?? false,
-      }));
-      const nextList = [...checklist, ...appendedItems];
-      const nextTitle =
-        translatedResult.title.trim() &&
-        translatedResult.title.trim() !== title.trim()
-          ? `${title}${title.trim() ? ' / ' : ''}${translatedResult.title}`
-          : title;
-
-      setTitle(nextTitle);
-      setChecklist(nextList);
-      setTranslatedResult(null);
-      setConfirmReplaceOriginal(false);
-      await onPatchNote(
-        note.id,
-        {
-          title: nextTitle,
-          checklist: nextList,
-        },
-        true
-      );
-      return;
-    }
-
-    const translatedSections: string[] = [];
-    if (translatedResult.title.trim()) {
-      translatedSections.push(translatedResult.title.trim());
-    }
-    if (translatedResult.content.trim()) {
-      translatedSections.push(translatedResult.content);
-    }
-    const block = `--- ${langLabel} Translation ---\n${translatedSections.join('\n\n')}`;
-    const nextContent = content.trim() ? `${content.trimEnd()}\n\n${block}` : block;
-
-    setContent(nextContent);
-    setTranslatedResult(null);
-    setConfirmReplaceOriginal(false);
-    await onPatchNote(note.id, { content: nextContent }, true);
-  };
-
   const normalizedColor = normalizeHexColor(note.color);
   const colorClasses = getNoteColorClasses(normalizedColor);
 
@@ -1278,75 +1083,21 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             </button>
 
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
-              {translating
-                ? 'Translating...'
-                : uploadStatusText
-                  ? uploadStatusText
-                  : uploading
-                    ? 'Uploading image...'
-                    : saveStatus === 'saving' || note.hasPendingWrites
-                      ? 'Syncing...'
-                      : saveStatus === 'offline'
-                        ? 'Offline (cached)'
-                        : saveStatus === 'error'
-                          ? 'Save error'
-                          : 'Synced'}
+              {uploadStatusText
+                ? uploadStatusText
+                : uploading
+                  ? 'Uploading image...'
+                  : saveStatus === 'saving' || note.hasPendingWrites
+                    ? 'Syncing...'
+                    : saveStatus === 'offline'
+                      ? 'Offline (cached)'
+                      : saveStatus === 'error'
+                        ? 'Save error'
+                        : 'Synced'}
             </span>
           </div>
 
           <div className="flex items-center gap-0.5 sm:gap-1 relative shrink-0">
-            <div ref={translateMenuRef} className="relative">
-              <button
-                type="button"
-                disabled={translating}
-                onClick={() => {
-                  if (!translating) setTranslateOpen((v) => !v);
-                }}
-                title={translating ? 'Translating note...' : 'Translate note'}
-                aria-label="Translate note"
-                aria-expanded={translateOpen}
-                className={`w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-60 ${
-                  translatedResult || translateOpen ? 'text-purple-700 dark:text-purple-300 bg-black/5 dark:bg-white/10' : ''
-                }`}
-              >
-                {translating ? (
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                ) : (
-                  <Languages className="w-5 h-5" />
-                )}
-              </button>
-              {translateOpen && (
-                <div
-                  role="menu"
-                  aria-label="Select translation language"
-                  className="absolute right-0 mt-2 w-56 max-w-[calc(100vw-24px)] rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-50 max-h-72 overflow-y-auto"
-                >
-                  <div className="px-3 py-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                    Translate note to
-                  </div>
-                  {LANGUAGES.map((lang) => {
-                    const isActive = selectedLanguage === lang.name;
-                    return (
-                      <button
-                        key={lang.name}
-                        type="button"
-                        role="menuitem"
-                        disabled={translating}
-                        onClick={() => handleTranslate(lang.name)}
-                        className={`w-full px-3 py-2 text-left text-sm flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 ${
-                          isActive
-                            ? 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 font-semibold'
-                            : 'text-slate-700 dark:text-slate-200'
-                        }`}
-                      >
-                        <span className="truncate">{lang.name}</span>
-                        {isActive && <Check className="w-4 h-4 shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
 
             <button
               type="button"
@@ -1575,147 +1326,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               <button type="button" onClick={() => setUploadError(null)}>
                 <X className="w-4 h-4 shrink-0" />
               </button>
-            </div>
-          )}
-
-          {translating && (
-            <div className="rounded-2xl border border-purple-200 dark:border-purple-800/70 bg-purple-50/70 dark:bg-purple-950/30 px-4 py-3 flex items-center gap-2.5 text-xs sm:text-sm text-purple-800 dark:text-purple-200">
-              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-              <span>Translating note to {selectedLanguage || 'selected language'}...</span>
-            </div>
-          )}
-
-          {translationError && (
-            <div className="rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
-              <span>{translationError}</span>
-              <button
-                type="button"
-                onClick={() => setTranslationError(null)}
-                aria-label="Dismiss translation error"
-              >
-                <X className="w-4 h-4 shrink-0" />
-              </button>
-            </div>
-          )}
-
-          {translatedResult && !translating && (
-            <div className="rounded-2xl border border-purple-200 dark:border-purple-800/70 bg-white/95 dark:bg-[#181A22] shadow-sm p-3.5 sm:p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Languages className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0" />
-                  <span className="font-display font-semibold text-xs sm:text-sm text-purple-800 dark:text-purple-200 truncate">
-                    {translatedResult.targetLanguage} Translation
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTranslatedResult(null);
-                    setConfirmReplaceOriginal(false);
-                  }}
-                  title="Close translation preview"
-                  aria-label="Close translation preview"
-                  className="p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div
-                dir={translatedResult.rtl ? 'rtl' : 'auto'}
-                className="space-y-2 text-slate-900 dark:text-slate-100 select-text"
-              >
-                {translatedResult.title.trim() && (
-                  <h3 className="font-display font-bold text-base sm:text-lg break-words">
-                    {translatedResult.title}
-                  </h3>
-                )}
-                {translatedResult.content.trim() && (
-                  <p className="text-xs sm:text-sm whitespace-pre-wrap break-words leading-relaxed">
-                    {translatedResult.content}
-                  </p>
-                )}
-                {translatedResult.checklistItems.length > 0 && (
-                  <ul className="space-y-1 text-xs sm:text-sm">
-                    {translatedResult.checklistItems.map((itemText, idx) => (
-                      <li key={idx} className="flex items-start gap-2">
-                        <span className="text-purple-600 dark:text-purple-400 font-semibold">
-                          {checklist[idx]?.isChecked ? '☑' : '☐'}
-                        </span>
-                        <span className={checklist[idx]?.isChecked ? 'line-through opacity-70' : ''}>
-                          {itemText}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-
-              {confirmReplaceOriginal ? (
-                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-amber-900 dark:text-amber-200">
-                    Replace the original note with this {translatedResult.targetLanguage} version?
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReplaceOriginal(false)}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 font-medium hover:bg-white dark:hover:bg-slate-800"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleConfirmReplaceWithTranslation}
-                      className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold"
-                    >
-                      Confirm replace
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleEditorCopy(
-                        buildTranslatedCopyText(),
-                        'translated-preview',
-                        'Translated note'
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    {copiedEditorKey === 'translated-preview' ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                        <span>Copied!</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy translated</span>
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmReplaceOriginal(true)}
-                    className="px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Replace original</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleKeepBothVersions}
-                    className="px-3 py-1.5 rounded-xl border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 hover:bg-purple-50 dark:hover:bg-purple-950/40 text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Keep both</span>
-                  </button>
-                </div>
-              )}
             </div>
           )}
 

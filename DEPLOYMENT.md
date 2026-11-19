@@ -19,8 +19,7 @@ Because `keep.tonygists.name.ng` is hosted on Cloudflare Pages, `/functions/api/
 2. **Required Bindings** (Cloudflare Pages Dashboard → Settings → Functions):
    - **D1 database binding**: Variable name `DB` → Database `tonygists-keep-db`
    - **R2 bucket binding**: Variable name `APK_BUCKET` → Bucket `tonygists-keep-storage`
-3. **Required Environment Variables / Secrets** (Cloudflare Pages Dashboard → Settings → Environment variables, Production & Preview):
-   - `GEMINI_API_KEY` *(Secret / Encrypted)* — enables primary Gemini translation (`gemini-4-hydrogen`); when omitted, `/api/translate` uses the server-side MyMemory machine translation fallback.
+3. **Optional Environment Variables / Secrets** (Cloudflare Pages Dashboard → Settings → Environment variables, Production & Preview):
    - `R2_PUBLIC_URL` *(Plaintext)* — `https://download.tonygists.name.ng`
    - *(If using Paystack billing)*: `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY`
 4. **Apply D1 Migrations**:
@@ -52,10 +51,6 @@ The project also includes `wrangler.toml` and `worker/index.ts`:
    - `migrations/0003_attachments_sync_cleanup.sql`: two-way `cloud_notes`, rich `note_attachments` metadata, durable `r2_cleanup_queue`, and `r2_cleanup_audit` verification logs.
    - `migrations/0004_promotions.sql`: homepage announcement/promotion banner configuration.
    - `migrations/0005_premium_r2_billing.sql`: subscriptions, user accounts, admin sessions, and `attachment_public_urls`.
-4. **Set Worker Secret**:
-   ```bash
-   npx wrangler secret put GEMINI_API_KEY
-   ```
 5. **Deploy**:
    ```bash
    npm run build && npx wrangler deploy
