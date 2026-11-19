@@ -8,8 +8,32 @@ Both the **Tonygists Keep Android application** and the **Tonygists Keep Web com
 - **Primary Notes Collection**: `/users/{uid}/notes/{noteId}`
 - **Authentication**: Firebase Authentication with Google Sign-In (`GoogleAuthProvider`), keeping notes, checklists, labels, reminders, pins, archive, and trash synchronized in real time.
 
-## 2. Cloudflare D1, R2 & Workers Setup (GitHub → Cloudflare)
-The project includes `wrangler.toml`, `worker/index.ts`, and SQL migrations in `migrations/`:
+## 2. Cloudflare Deployment (Pages Functions OR Workers + Static Assets)
+
+### Option A: Cloudflare Pages (`keep.tonygists.name.ng` / `tonygists-keep.pages.dev`)
+Because `keep.tonygists.name.ng` is hosted on Cloudflare Pages, `/functions/api/[[path]].ts` and `public/_routes.json` (`include: ["/api/*"]`) route all `/api/*` requests to the server-side Cloudflare handler:
+
+1. **Build settings** (Cloudflare Pages Dashboard → Settings → Builds & deployments):
+   - **Build command**: `npm run build`
+   - **Build output directory**: `dist`
+2. **Required Bindings** (Cloudflare Pages Dashboard → Settings → Functions):
+   - **D1 database binding**: Variable name `DB` → Database `tonygists-keep-db`
+   - **R2 bucket binding**: Variable name `APK_BUCKET` → Bucket `tonygists-keep-storage`
+3. **Required Environment Variables / Secrets** (Cloudflare Pages Dashboard → Settings → Environment variables, Production & Preview):
+   - `GEMINI_API_KEY` *(Secret / Encrypted)* — enables primary Gemini translation (`gemini-4-hydrogen`); when omitted, `/api/translate` uses the server-side MyMemory machine translation fallback.
+   - `R2_PUBLIC_URL` *(Plaintext)* — `https://download.tonygists.name.ng`
+   - *(If using Paystack billing)*: `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY`
+4. **Apply D1 Migrations**:
+   ```bash
+   npx wrangler d1 migrations apply tonygists-keep-db --remote
+   ```
+5. **Deploy**: Push to your connected Git branch or run:
+   ```bash
+   npm run build && npx wrangler pages deploy dist --project-name=tonygists-keep
+   ```
+
+### Option B: Cloudflare Workers with Static Assets (`wrangler.toml`)
+The project also includes `wrangler.toml` and `worker/index.ts`:
 
 1. **Create D1 Database & R2 Bucket** (one-time in Cloudflare):
    ```bash
@@ -25,8 +49,10 @@ The project includes `wrangler.toml`, `worker/index.ts`, and SQL migrations in `
    This applies:
    - `migrations/0001_initial.sql`: user preferences, legacy media index, and shared notes.
    - `migrations/0002_android_downloads.sql`: Android APK configuration, release history, and deduplicated download analytics events.
-   - `migrations/0003_attachments_sync_cleanup.sql`: two-way `cloud_notes`, rich `note_attachments` metadata (`users/{userId}/notes/{noteId}/attachments/{attachmentId}`), durable `r2_cleanup_queue`, and `r2_cleanup_audit` verification logs.
-4. **Set Worker Secret** (if using AI features):
+   - `migrations/0003_attachments_sync_cleanup.sql`: two-way `cloud_notes`, rich `note_attachments` metadata, durable `r2_cleanup_queue`, and `r2_cleanup_audit` verification logs.
+   - `migrations/0004_promotions.sql`: homepage announcement/promotion banner configuration.
+   - `migrations/0005_premium_r2_billing.sql`: subscriptions, user accounts, admin sessions, and `attachment_public_urls`.
+4. **Set Worker Secret**:
    ```bash
    npx wrangler secret put GEMINI_API_KEY
    ```

@@ -33,13 +33,20 @@ interface Fetcher {
 export interface Env {
   DB: D1Database;
   APK_BUCKET: R2Bucket;
-  ASSETS: Fetcher;
+  MEDIA_BUCKET?: R2Bucket;
+  BUCKET?: R2Bucket;
+  R2_BUCKET?: R2Bucket;
+  ASSETS?: Fetcher;
   GEMINI_API_KEY?: string;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_PLAN_CODE?: string;
   R2_PUBLIC_URL?: string;
   ADMIN_PIN_HASHES?: string;
+}
+
+function getWorkerR2Bucket(env: Env): R2Bucket | null {
+  return env.APK_BUCKET || env.MEDIA_BUCKET || env.BUCKET || env.R2_BUCKET || null;
 }
 
 interface FirebaseIdentity {
@@ -202,7 +209,7 @@ async function resolveWorkerUserAccess(env: Env, user: FirebaseIdentity, adminSe
     Boolean(user.emailVerified) && user.email.trim().toLowerCase() === ADMIN_EMAIL;
 
   let isAdminPinSession = false;
-  if (adminSessionToken) {
+  if (adminSessionToken && env.DB) {
     const tokenHash = await sha256Hex(adminSessionToken);
     const sess = await env.DB.prepare(
       `SELECT id FROM admin_sessions WHERE user_id = ? AND token_hash = ? AND is_active = 1 AND expires_at > ? LIMIT 1`
@@ -213,12 +220,14 @@ async function resolveWorkerUserAccess(env: Env, user: FirebaseIdentity, adminSe
     if (sess) isAdminPinSession = true;
   }
 
-  const latestSub = await env.DB.prepare(
-    `SELECT * FROM subscriptions WHERE user_id = ? AND status != 'pending' ORDER BY updated_at DESC LIMIT 1`
-  )
-    .bind(user.uid)
-    .first<any>()
-    .catch(() => null);
+  const latestSub = env.DB
+    ? await env.DB.prepare(
+        `SELECT * FROM subscriptions WHERE user_id = ? AND status != 'pending' ORDER BY updated_at DESC LIMIT 1`
+      )
+        .bind(user.uid)
+        .first<any>()
+        .catch(() => null)
+    : null;
 
   let isSubscriptionActive = Boolean(
     latestSub &&
@@ -227,6 +236,7 @@ async function resolveWorkerUserAccess(env: Env, user: FirebaseIdentity, adminSe
   );
 
   if (
+    env.DB &&
     latestSub &&
     (latestSub.status === 'active' || latestSub.status === 'non_renewing') &&
     Number(latestSub.expiration_date || 0) > 0 &&
@@ -244,20 +254,22 @@ async function resolveWorkerUserAccess(env: Env, user: FirebaseIdentity, adminSe
   const tier = isAdmin ? 'admin' : isSubscriptionActive ? 'premium' : 'free';
   const hasPremiumAccess = isAdmin || isSubscriptionActive;
 
-  await env.DB.prepare(
-    `INSERT INTO user_accounts (uid, email, name, role, has_premium_access, admin_pin_verified, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(uid) DO UPDATE SET
-       email = COALESCE(NULLIF(excluded.email, ''), user_accounts.email),
-       name = COALESCE(NULLIF(excluded.name, ''), user_accounts.name),
-       role = excluded.role,
-       has_premium_access = excluded.has_premium_access,
-       admin_pin_verified = excluded.admin_pin_verified,
-       updated_at = excluded.updated_at`
-  )
-    .bind(user.uid, user.email || '', user.name || '', tier, hasPremiumAccess ? 1 : 0, isAdminPinSession ? 1 : 0, now, now)
-    .run()
-    .catch(() => {});
+  if (env.DB) {
+    await env.DB.prepare(
+      `INSERT INTO user_accounts (uid, email, name, role, has_premium_access, admin_pin_verified, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(uid) DO UPDATE SET
+         email = COALESCE(NULLIF(excluded.email, ''), user_accounts.email),
+         name = COALESCE(NULLIF(excluded.name, ''), user_accounts.name),
+         role = excluded.role,
+         has_premium_access = excluded.has_premium_access,
+         admin_pin_verified = excluded.admin_pin_verified,
+         updated_at = excluded.updated_at`
+    )
+      .bind(user.uid, user.email || '', user.name || '', tier, hasPremiumAccess ? 1 : 0, isAdminPinSession ? 1 : 0, now, now)
+      .run()
+      .catch(() => {});
+  }
 
   return {
     tier,
@@ -409,36 +421,54 @@ async function enqueueAndExecuteWorkerCleanup(
 ) {
   const now = Date.now();
   const auditId = crypto.randomUUID();
+  const r2Bucket = getWorkerR2Bucket(env);
   if (targets.length === 0) {
-    await env.DB.prepare(
-      `INSERT INTO r2_cleanup_audit (id, user_id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, details_json, created_at)
-       VALUES (?, ?, ?, ?, 0, 0, 0, 1, '{}', ?)`
-    )
-      .bind(auditId, uid, noteId, reason, now)
-      .run();
+    if (env.DB) {
+      await env.DB.prepare(
+        `INSERT INTO r2_cleanup_audit (id, user_id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, details_json, created_at)
+         VALUES (?, ?, ?, ?, 0, 0, 0, 1, '{}', ?)`
+      )
+        .bind(auditId, uid, noteId, reason, now)
+        .run()
+        .catch(() => {});
+    }
     return { auditId, noteId, expectedCount: 0, deletedCount: 0, failedCount: 0, verifiedClean: true, failures: [] as any[] };
   }
 
+  if (!r2Bucket) {
+    return {
+      auditId,
+      noteId,
+      expectedCount: targets.length,
+      deletedCount: 0,
+      failedCount: targets.length,
+      verifiedClean: false,
+      failures: targets.map((t) => ({ r2ObjectKey: t.r2ObjectKey, error: 'R2 bucket binding not configured' })),
+    };
+  }
+
   const entries = targets.map((t) => ({ queueId: crypto.randomUUID(), ...t }));
-  await env.DB.batch(
-    entries.map((item) =>
-      env.DB.prepare(
-        `INSERT INTO r2_cleanup_queue (id, user_id, note_id, attachment_id, r2_object_key, thumbnail_r2_key, reason, status, attempts, last_error, next_retry_at, verified_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, NULL, ?, ?)`
-      ).bind(
-        item.queueId,
-        uid,
-        noteId,
-        item.attachmentId || '',
-        item.r2ObjectKey,
-        item.thumbnailR2Key || '',
-        reason,
-        now,
-        now,
-        now
+  if (env.DB) {
+    await env.DB.batch(
+      entries.map((item) =>
+        env.DB!.prepare(
+          `INSERT INTO r2_cleanup_queue (id, user_id, note_id, attachment_id, r2_object_key, thumbnail_r2_key, reason, status, attempts, last_error, next_retry_at, verified_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, NULL, ?, ?)`
+        ).bind(
+          item.queueId,
+          uid,
+          noteId,
+          item.attachmentId || '',
+          item.r2ObjectKey,
+          item.thumbnailR2Key || '',
+          reason,
+          now,
+          now,
+          now
+        )
       )
-    )
-  );
+    ).catch(() => {});
+  }
 
   let deletedCount = 0;
   let failedCount = 0;
@@ -452,46 +482,54 @@ async function enqueueAndExecuteWorkerCleanup(
 
     const mainRes = referencedMain
       ? ({ ok: true } as const)
-      : await deleteR2ObjectAndVerify(env.APK_BUCKET, item.r2ObjectKey);
+      : await deleteR2ObjectAndVerify(r2Bucket, item.r2ObjectKey);
     const thumbRes =
       item.thumbnailR2Key && !referencedThumb
-        ? await deleteR2ObjectAndVerify(env.APK_BUCKET, item.thumbnailR2Key)
+        ? await deleteR2ObjectAndVerify(r2Bucket, item.thumbnailR2Key)
         : ({ ok: true } as const);
 
     const stepTime = Date.now();
     if (mainRes.ok && thumbRes.ok) {
       deletedCount += 1;
-      await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = ?, verified_at = ?, updated_at = ? WHERE id = ?`
-        ).bind(referencedMain ? 'skipped_referenced_elsewhere' : '', stepTime, stepTime, item.queueId),
-        env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR (r2_object_key = ? AND note_id = ?)) AND user_id = ?`).bind(
-          item.attachmentId || '__none__',
-          item.r2ObjectKey,
-          noteId,
-          uid
-        ),
-        env.DB.prepare(`DELETE FROM media_objects WHERE storage_key = ? AND uid = ?`).bind(item.r2ObjectKey, uid),
-      ]);
+      if (env.DB) {
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE r2_cleanup_queue SET status = 'verified_deleted', attempts = attempts + 1, last_error = ?, verified_at = ?, updated_at = ? WHERE id = ?`
+          ).bind(referencedMain ? 'skipped_referenced_elsewhere' : '', stepTime, stepTime, item.queueId),
+          env.DB.prepare(`DELETE FROM note_attachments WHERE (id = ? OR (r2_object_key = ? AND note_id = ?)) AND user_id = ?`).bind(
+            item.attachmentId || '__none__',
+            item.r2ObjectKey,
+            noteId,
+            uid
+          ),
+          env.DB.prepare(`DELETE FROM media_objects WHERE storage_key = ? AND uid = ?`).bind(item.r2ObjectKey, uid),
+        ]).catch(() => {});
+      }
     } else {
       failedCount += 1;
       const errMsg = !mainRes.ok ? mainRes.error : !thumbRes.ok ? thumbRes.error : 'R2 deletion error';
       failures.push({ r2ObjectKey: item.r2ObjectKey, error: errMsg });
-      await env.DB.prepare(
-        `UPDATE r2_cleanup_queue SET status = 'retrying', attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
-      )
-        .bind(errMsg, stepTime + 30_000, stepTime, item.queueId)
-        .run();
+      if (env.DB) {
+        await env.DB.prepare(
+          `UPDATE r2_cleanup_queue SET status = 'retrying', attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
+        )
+          .bind(errMsg, stepTime + 30_000, stepTime, item.queueId)
+          .run()
+          .catch(() => {});
+      }
     }
   }
 
   const verifiedClean = failedCount === 0;
-  await env.DB.prepare(
-    `INSERT INTO r2_cleanup_audit (id, user_id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, details_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(auditId, uid, noteId, reason, targets.length, deletedCount, failedCount, verifiedClean ? 1 : 0, JSON.stringify({ failures }), Date.now())
-    .run();
+  if (env.DB) {
+    await env.DB.prepare(
+      `INSERT INTO r2_cleanup_audit (id, user_id, note_id, trigger_action, expected_count, deleted_count, failed_count, verified_clean, details_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(auditId, uid, noteId, reason, targets.length, deletedCount, failedCount, verifiedClean ? 1 : 0, JSON.stringify({ failures }), Date.now())
+      .run()
+      .catch(() => {});
+  }
 
   return { auditId, noteId, expectedCount: targets.length, deletedCount, failedCount, verifiedClean, failures };
 }
@@ -502,7 +540,7 @@ async function isWorkerObjectReferencedElsewhere(
   excludingAttachmentId: string,
   excludingNoteId: string
 ): Promise<boolean> {
-  if (!objectKey) return false;
+  if (!objectKey || !env.DB) return false;
   if (excludingAttachmentId) {
     const row = await env.DB.prepare(
       `SELECT COUNT(*) AS c FROM note_attachments
@@ -526,6 +564,8 @@ async function isWorkerObjectReferencedElsewhere(
 }
 
 async function processWorkerCleanupQueue(env: Env, uid?: string, forceNow = false) {
+  const r2Bucket = getWorkerR2Bucket(env);
+  if (!env.DB || !r2Bucket) return { processed: 0, verifiedDeleted: 0, stillFailing: 0 };
   const now = Date.now();
   const stmt = uid
     ? env.DB.prepare(
@@ -551,10 +591,10 @@ async function processWorkerCleanupQueue(env: Env, uid?: string, forceNow = fals
 
     const mainRes = referencedMain
       ? ({ ok: true } as const)
-      : await deleteR2ObjectAndVerify(env.APK_BUCKET, row.r2_object_key);
+      : await deleteR2ObjectAndVerify(r2Bucket, row.r2_object_key);
     const thumbRes =
       row.thumbnail_r2_key && !referencedThumb
-        ? await deleteR2ObjectAndVerify(env.APK_BUCKET, row.thumbnail_r2_key)
+        ? await deleteR2ObjectAndVerify(r2Bucket, row.thumbnail_r2_key)
         : ({ ok: true } as const);
     const stepTime = Date.now();
 
@@ -602,21 +642,36 @@ export default {
       });
     }
 
-    const url = new URL(request.url);
-    const rawPathname = url.pathname;
-    const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
+    try {
+      const r2Bucket = getWorkerR2Bucket(env);
+      const url = new URL(request.url);
+      const rawPathname = url.pathname;
+      const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
-    if (pathname !== '/api' && !pathname.startsWith('/api/')) {
-      const assetRes = await env.ASSETS.fetch(request);
-      if (assetRes.status === 404 && !pathname.includes('.')) {
-        return env.ASSETS.fetch(new Request(new URL('/index.html', request.url).toString(), request));
+      if (pathname !== '/api' && !pathname.startsWith('/api/')) {
+        if (!env.ASSETS) {
+          return json({ error: 'Not found' }, 404);
+        }
+        const assetRes = await env.ASSETS.fetch(request);
+        if (assetRes.status === 404 && !pathname.includes('.')) {
+          return env.ASSETS.fetch(new Request(new URL('/index.html', request.url).toString(), request));
+        }
+        return assetRes;
       }
-      return assetRes;
-    }
 
-    if (pathname === '/api/health' && request.method === 'GET') {
-      return json({ ok: true, timestamp: Date.now(), runtime: 'cloudflare-worker' });
-    }
+      if (pathname === '/api/health' && request.method === 'GET') {
+        return json({
+          ok: true,
+          timestamp: Date.now(),
+          runtime: 'cloudflare-worker',
+          bindings: {
+            db: Boolean(env.DB),
+            r2: Boolean(r2Bucket),
+            geminiConfigured: Boolean(env.GEMINI_API_KEY),
+            r2PublicUrl: getWorkerR2PublicBase(env),
+          },
+        });
+      }
 
     // ---------- PUBLIC ANDROID APP CONFIG & DOWNLOAD ----------
     if ((pathname === '/api/android-app' || pathname === '/api/public/apk') && request.method === 'GET') {
@@ -1708,13 +1763,20 @@ export default {
       if (bytes.byteLength === 0) return json({ error: 'Attachment payload is empty' }, 400);
       if (bytes.byteLength > 20 * 1024 * 1024) return json({ error: 'Attachment exceeds 20 MB limit' }, 413);
 
+      if (!r2Bucket) {
+        return json({ error: 'Cloudflare R2 bucket binding (APK_BUCKET) is not configured.' }, 500);
+      }
+
       const attachmentId = body.attachmentId
         ? String(body.attachmentId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_')
         : crypto.randomUUID();
 
-      const existing = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ? AND user_id = ?')
-        .bind(attachmentId, user.uid)
-        .first<any>();
+      const existing = env.DB
+        ? await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ? AND user_id = ?')
+            .bind(attachmentId, user.uid)
+            .first<any>()
+            .catch(() => null)
+        : null;
       if (existing) {
         const sig = await signMediaKey(env, user.uid, existing.id);
         const relativeUrl = `/api/attachments/${encodeURIComponent(existing.id)}?sig=${encodeURIComponent(sig)}`;
@@ -1743,10 +1805,10 @@ export default {
 
       const ext = resolveMimeExtension(String(body.mimeType));
       const r2ObjectKey = `attachments/${user.uid}/${safeNoteId}/${attachmentId}.${ext}`;
-      await env.APK_BUCKET.put(r2ObjectKey, bytes, {
+      await r2Bucket.put(r2ObjectKey, bytes, {
         httpMetadata: { contentType: String(body.mimeType) },
       });
-      const verifiedHead = await env.APK_BUCKET.head(r2ObjectKey);
+      const verifiedHead = await r2Bucket.head(r2ObjectKey);
       if (!verifiedHead) {
         return json({ error: 'R2 upload verification failed: object not found after upload.' }, 500);
       }
@@ -1757,7 +1819,7 @@ export default {
           const thumbBytes = base64ToUint8Array(body.thumbnailBase64);
           if (thumbBytes.byteLength > 0 && thumbBytes.byteLength <= 2 * 1024 * 1024) {
             thumbnailR2Key = `attachments/${user.uid}/${safeNoteId}/${attachmentId}_thumb.webp`;
-            await env.APK_BUCKET.put(thumbnailR2Key, thumbBytes, {
+            await r2Bucket.put(thumbnailR2Key, thumbBytes, {
               httpMetadata: { contentType: 'image/webp' },
             });
           }
@@ -1773,35 +1835,47 @@ export default {
       const now = Date.now();
       const publicUrl = buildWorkerR2PublicUrl(env, r2ObjectKey);
 
-      await env.DB.prepare(
-        `INSERT INTO note_attachments
-          (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
-      )
-        .bind(
-          attachmentId,
-          user.uid,
-          safeNoteId,
-          safeKind,
-          safeFilename,
-          r2ObjectKey,
-          thumbnailR2Key,
-          String(body.mimeType),
-          bytes.byteLength,
-          numWidth,
-          numHeight,
-          safePlatform,
-          now,
-          now
-        )
-        .run();
+      let dbPersisted = false;
+      if (env.DB) {
+        try {
+          await env.DB.prepare(
+            `INSERT INTO note_attachments
+              (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
+          )
+            .bind(
+              attachmentId,
+              user.uid,
+              safeNoteId,
+              safeKind,
+              safeFilename,
+              r2ObjectKey,
+              thumbnailR2Key,
+              String(body.mimeType),
+              bytes.byteLength,
+              numWidth,
+              numHeight,
+              safePlatform,
+              now,
+              now
+            )
+            .run();
 
-      await env.DB.prepare(
-        `INSERT OR REPLACE INTO attachment_public_urls (attachment_id, r2_object_key, public_url, r2_verified, updated_at) VALUES (?, ?, ?, 1, ?)`
-      ).bind(attachmentId, r2ObjectKey, publicUrl, now).run().catch(() => {});
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO attachment_public_urls (attachment_id, r2_object_key, public_url, r2_verified, updated_at) VALUES (?, ?, ?, 1, ?)`
+          ).bind(attachmentId, r2ObjectKey, publicUrl, now).run().catch(() => {});
+          dbPersisted = true;
+        } catch {
+          dbPersisted = false;
+        }
+      }
 
-      const sig = await signMediaKey(env, user.uid, attachmentId);
-      const relativeUrl = `/api/attachments/${encodeURIComponent(attachmentId)}?sig=${encodeURIComponent(sig)}`;
+      const sig = dbPersisted
+        ? await signMediaKey(env, user.uid, attachmentId)
+        : await signMediaKey(env, user.uid, r2ObjectKey);
+      const relativeUrl = dbPersisted
+        ? `/api/attachments/${encodeURIComponent(attachmentId)}?sig=${encodeURIComponent(sig)}`
+        : `/api/r2?key=${encodeURIComponent(r2ObjectKey)}&sig=${encodeURIComponent(sig)}&uid=${encodeURIComponent(user.uid)}`;
       const fallbackUrl = `${url.origin}${relativeUrl}`;
       return json(
         {
@@ -1931,11 +2005,32 @@ export default {
       return json({ attachments: list });
     }
 
+    if (pathname === '/api/r2' && request.method === 'GET') {
+      const r2Key = String(url.searchParams.get('key') || '').replace(/^\/+/, '');
+      const uidParam = String(url.searchParams.get('uid') || '');
+      const sig = url.searchParams.get('sig');
+      if (!r2Key || !r2Bucket) return json({ error: 'Object not found' }, 404);
+      const isOwner = Boolean(user && r2Key.startsWith(`attachments/${user.uid}/`));
+      const isSigned = Boolean(uidParam && r2Key.startsWith(`attachments/${uidParam}/`) && (await verifyMediaSig(env, uidParam, r2Key, sig)));
+      if (!isOwner && !isSigned) return json({ error: 'Access denied' }, 403);
+      const obj = await r2Bucket.get(r2Key);
+      if (!obj) return json({ error: 'Object not found' }, 404);
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': r2Key.endsWith('.webp') ? 'image/webp' : r2Key.endsWith('.jpg') || r2Key.endsWith('.jpeg') ? 'image/jpeg' : 'image/png',
+          'Cache-Control': 'private, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    }
+
     if (pathname.startsWith('/api/attachments/') && request.method === 'GET') {
       const attachmentId = decodeURIComponent(pathname.replace('/api/attachments/', '').split('/')[0]);
       const sig = url.searchParams.get('sig');
       const wantThumb = url.searchParams.get('thumb') === '1';
 
+      if (!env.DB || !r2Bucket) return json({ error: 'Attachment storage unavailable' }, 404);
       const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attachmentId).first<any>();
       if (!row) return json({ error: 'Attachment not found' }, 404);
 
@@ -1944,7 +2039,7 @@ export default {
       if (!isOwner && !isSigned) return json({ error: 'Access denied' }, 403);
 
       const keyToServe = wantThumb && row.thumbnail_r2_key ? row.thumbnail_r2_key : row.r2_object_key;
-      const obj = await env.APK_BUCKET.get(keyToServe);
+      const obj = await r2Bucket.get(keyToServe);
       if (!obj) return json({ error: 'Attachment file not found' }, 404);
 
       return new Response(obj.body, {
@@ -1953,14 +2048,16 @@ export default {
           'Content-Type': wantThumb && row.thumbnail_r2_key ? 'image/webp' : row.mime_type || 'application/octet-stream',
           'Content-Disposition': `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`,
           'Cache-Control': 'private, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
         },
       });
     }
 
     if (pathname.startsWith('/api/attachments/') && request.method === 'DELETE') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
       const attachmentId = decodeURIComponent(pathname.replace('/api/attachments/', '').split('/')[0]);
-      const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attachmentId).first<any>();
+      const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attachmentId).first<any>().catch(() => null);
       if (!row) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
       if (row.user_id !== user.uid) return json({ error: 'Cannot delete attachment owned by another user' }, 403);
 
@@ -1984,9 +2081,12 @@ export default {
       const isSigned = await verifyMediaSig(env, uid, filename, sig);
       if (!isOwner && !isSigned) return json({ error: 'Access denied' }, 403);
 
+      if (!r2Bucket) return json({ error: 'R2 storage unavailable' }, 404);
       const storageKey = `media/${uid}/${filename}`;
-      const row = await env.DB.prepare('SELECT mime_type FROM media_objects WHERE storage_key = ?').bind(storageKey).first<any>();
-      const obj = await env.APK_BUCKET.get(storageKey);
+      const row = env.DB
+        ? await env.DB.prepare('SELECT mime_type FROM media_objects WHERE storage_key = ?').bind(storageKey).first<any>().catch(() => null)
+        : null;
+      const obj = await r2Bucket.get(storageKey);
       if (!obj) return json({ error: 'Media file not found' }, 404);
 
       return new Response(obj.body, {
@@ -1994,6 +2094,7 @@ export default {
         headers: {
           'Content-Type': row?.mime_type || 'application/octet-stream',
           'Cache-Control': 'private, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
         },
       });
     }
@@ -2003,10 +2104,27 @@ export default {
       const body = (await request.json().catch(() => ({}))) as any;
       const mediaUrl = String(body?.url || '');
 
+      const r2ProxyMatch = mediaUrl.match(/\/api\/r2\?(?:[^#]*&)?key=([^&#]+)/);
+      if (r2ProxyMatch) {
+        const candidateKey = decodeURIComponent(r2ProxyMatch[1]).replace(/^\/+/, '');
+        if (!candidateKey.startsWith(`attachments/${user.uid}/`)) {
+          return json({ error: 'Cannot delete attachment owned by another user' }, 403);
+        }
+        const result = await enqueueAndExecuteWorkerCleanup(
+          env,
+          user.uid,
+          String(body?.noteId || 'media'),
+          [{ attachmentId: '', r2ObjectKey: candidateKey }],
+          'attachment_deleted'
+        );
+        return json({ ok: result.verifiedClean, ...result });
+      }
+
       const attMatch = mediaUrl.match(/\/api\/attachments\/([^/?#]+)/);
       if (attMatch) {
+        if (!env.DB) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
         const attId = decodeURIComponent(attMatch[1]);
-        const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attId).first<any>();
+        const row = await env.DB.prepare('SELECT * FROM note_attachments WHERE id = ?').bind(attId).first<any>().catch(() => null);
         if (!row) return json({ ok: true, deletedCount: 0, failedCount: 0, verifiedClean: true });
         if (row.user_id !== user.uid) return json({ error: 'Cannot delete attachment owned by another user' }, 403);
         const result = await enqueueAndExecuteWorkerCleanup(
@@ -2019,15 +2137,17 @@ export default {
         return json({ ok: result.verifiedClean, ...result });
       }
 
-      const r2PubRow = await env.DB.prepare(
-        `SELECT na.id, na.note_id, na.r2_object_key, na.thumbnail_r2_key
-         FROM note_attachments na
-         LEFT JOIN attachment_public_urls apu ON apu.attachment_id = na.id
-         WHERE na.user_id = ? AND apu.public_url = ? LIMIT 1`
-      )
-        .bind(user.uid, mediaUrl)
-        .first<any>()
-        .catch(() => null);
+      const r2PubRow = env.DB
+        ? await env.DB.prepare(
+            `SELECT na.id, na.note_id, na.r2_object_key, na.thumbnail_r2_key
+             FROM note_attachments na
+             LEFT JOIN attachment_public_urls apu ON apu.attachment_id = na.id
+             WHERE na.user_id = ? AND apu.public_url = ? LIMIT 1`
+          )
+            .bind(user.uid, mediaUrl)
+            .first<any>()
+            .catch(() => null)
+        : null;
       if (r2PubRow) {
         const result = await enqueueAndExecuteWorkerCleanup(
           env,
@@ -2043,12 +2163,14 @@ export default {
       if (r2KeyMatch) {
         const candidateKey = decodeURIComponent(r2KeyMatch[1]);
         if (candidateKey.startsWith(`attachments/${user.uid}/`)) {
-          const byKey = await env.DB.prepare(
-            'SELECT id, note_id, r2_object_key, thumbnail_r2_key FROM note_attachments WHERE user_id = ? AND r2_object_key = ? LIMIT 1'
-          )
-            .bind(user.uid, candidateKey)
-            .first<any>()
-            .catch(() => null);
+          const byKey = env.DB
+            ? await env.DB.prepare(
+                'SELECT id, note_id, r2_object_key, thumbnail_r2_key FROM note_attachments WHERE user_id = ? AND r2_object_key = ? LIMIT 1'
+              )
+                .bind(user.uid, candidateKey)
+                .first<any>()
+                .catch(() => null)
+            : null;
           const result = await enqueueAndExecuteWorkerCleanup(
             env,
             user.uid,
@@ -2266,13 +2388,16 @@ export default {
       const subParts = pathname.replace('/api/notes/', '').split('/');
       const noteId = decodeURIComponent(subParts[0]);
       if (subParts[1] === 'attachments' && request.method === 'GET') {
+        if (!env.DB) return json({ attachments: [] });
         const res = await env.DB.prepare('SELECT * FROM note_attachments WHERE user_id = ? AND note_id = ? ORDER BY created_at ASC')
           .bind(user.uid, noteId)
-          .all<any>();
+          .all<any>()
+          .catch(() => ({ results: [] }));
         const list = [];
         for (const r of res.results || []) {
           const sig = await signMediaKey(env, user.uid, r.id);
           const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+          const publicUrl = buildWorkerR2PublicUrl(env, r.r2_object_key);
           list.push({
             id: r.id,
             userId: r.user_id,
@@ -2287,7 +2412,10 @@ export default {
             syncStatus: r.sync_status,
             sourcePlatform: r.source_platform,
             isInTrash: Boolean(r.is_in_trash),
-            url: relativeUrl,
+            publicUrl,
+            url: publicUrl,
+            fallbackUrl: `${url.origin}${relativeUrl}`,
+            relativeUrl,
             thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
             createdAt: r.created_at,
             updatedAt: r.updated_at,
@@ -2634,7 +2762,10 @@ export default {
       }
     }
 
-    return json({ error: 'API route not found' }, 404);
+      return json({ error: 'API route not found' }, 404);
+    } catch (err: any) {
+      return json({ error: err?.message || 'Internal Cloudflare worker error' }, 500);
+    }
   },
 
   async scheduled(_event: any, env: Env, ctx: { waitUntil(p: Promise<any>): void }) {
