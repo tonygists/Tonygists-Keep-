@@ -157,6 +157,41 @@ function buildSnippet(
   };
 }
 
+export interface TextMatchRange {
+  start: number;
+  end: number;
+  matchIndex: number;
+}
+
+export function findTextMatchRanges(text: string, query: string): TextMatchRange[] {
+  if (!text) return [];
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const lowerText = text.toLowerCase();
+  const lowerQuery = trimmed.toLowerCase();
+  const needleLen = lowerQuery.length;
+  const ranges: TextMatchRange[] = [];
+
+  let cursor = 0;
+  let matchIndex = 0;
+
+  while (cursor < text.length) {
+    const foundAt = lowerText.indexOf(lowerQuery, cursor);
+    if (foundAt === -1) break;
+    const end = foundAt + needleLen;
+    ranges.push({
+      start: foundAt,
+      end,
+      matchIndex,
+    });
+    matchIndex += 1;
+    cursor = end;
+  }
+
+  return ranges;
+}
+
 export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurrence[] {
   const trimmed = query.trim();
   if (!trimmed) return [];
@@ -164,9 +199,14 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
   const results: NoteSearchOccurrence[] = [];
   let occurrenceIndex = 0;
 
+  const orderedChecklist = [
+    ...note.checklist.filter((item) => !item.isChecked),
+    ...note.checklist.filter((item) => item.isChecked),
+  ];
+
   const checklistSectionText =
-    note.checklist.length > 0
-      ? note.checklist
+    orderedChecklist.length > 0
+      ? orderedChecklist
           .map((item) => `[${item.isChecked ? 'x' : ' '}] ${item.text}`)
           .join('\n')
       : '';
@@ -213,7 +253,7 @@ export function findNoteOccurrences(note: Note, query: string): NoteSearchOccurr
 
   scanString(note.title, 'title', undefined, 'Title', note.title);
   scanString(note.content, 'content');
-  for (const item of note.checklist) {
+  for (const item of orderedChecklist) {
     scanString(item.text, 'checklist', item.id, 'Checklist', checklistSectionText || item.text);
   }
   for (const lbl of note.labels) {
