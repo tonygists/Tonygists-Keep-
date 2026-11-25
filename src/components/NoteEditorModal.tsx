@@ -196,6 +196,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const scrollBodyRef = useRef<HTMLDivElement>(null);
   const hasAutoTriggeredImageRef = useRef(false);
   const uploadingIdsRef = useRef<Set<string>>(new Set());
+  const autoRetriedIdsRef = useRef<Set<string>>(new Set());
   const noteRef = useRef(note);
   noteRef.current = note;
 
@@ -304,7 +305,21 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
     let cancelled = false;
     getPendingUploadsForNote(note.id).then((list) => {
-      if (!cancelled) setPendingUploads(list);
+      if (cancelled) return;
+      setPendingUploads(list);
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        const retryable = list.filter(
+          (item) =>
+            !autoRetriedIdsRef.current.has(item.id) &&
+            (item.status === 'pending' ||
+              (item.status === 'failed' &&
+                /APK_BUCKET|R2|503|500|Network/i.test(item.error || '')))
+        );
+        for (const rec of retryable) {
+          autoRetriedIdsRef.current.add(rec.id);
+          handleRetryPendingUpload(rec).catch(() => {});
+        }
+      }
     });
 
     // Reconcile cloud attachment metadata & R2 URLs with note URIs (fixes stale Android pending local URIs)

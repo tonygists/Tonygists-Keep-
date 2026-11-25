@@ -31,20 +31,310 @@ interface Fetcher {
 
 export interface Env {
   DB: D1Database;
-  APK_BUCKET: R2Bucket;
+  APK_BUCKET?: R2Bucket;
   MEDIA_BUCKET?: R2Bucket;
   BUCKET?: R2Bucket;
   R2_BUCKET?: R2Bucket;
+  STORAGE_BUCKET?: R2Bucket;
+  KEEP_BUCKET?: R2Bucket;
+  ATTACHMENTS_BUCKET?: R2Bucket;
   ASSETS?: Fetcher;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_PLAN_CODE?: string;
   R2_PUBLIC_URL?: string;
+  R2_ACCOUNT_ID?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CF_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  R2_BUCKET_NAME?: string;
   ADMIN_PIN_HASHES?: string;
+  [key: string]: any;
+}
+
+function isR2BucketLike(val: unknown): val is R2Bucket {
+  if (!val || typeof val !== 'object') return false;
+  const v = val as any;
+  return (
+    typeof v.put === 'function' &&
+    typeof v.get === 'function' &&
+    typeof v.head === 'function' &&
+    typeof v.delete === 'function'
+  );
+}
+
+function readWorkerEnvVar(env: Env, key: string): string {
+  const direct = env && typeof env === 'object' ? (env as any)[key] : undefined;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  try {
+    const procEnv = (globalThis as any)?.process?.env;
+    if (procEnv && typeof procEnv[key] === 'string' && procEnv[key].trim()) {
+      return procEnv[key].trim();
+    }
+  } catch {
+    // Ignore when process.env is unavailable
+  }
+  return '';
+}
+
+function encodeWorkerS3Path(bucket: string, key: string): string {
+  const segments = [bucket, ...key.replace(/^\/+/, '').split('/')].map((seg) =>
+    encodeURIComponent(seg).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  );
+  return `/${segments.join('/')}`;
+}
+
+async function hmacSha256Bytes(key: BufferSource | string, data: string): Promise<ArrayBuffer> {
+  const keyBytes = typeof key === 'string' ? new TextEncoder().encode(key) : key;
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  return crypto.subtle.sign('HMAC', cryptoKey, new TextEncoder().encode(data));
+}
+
+async function sha256BytesHex(data: BufferSource | string): Promise<string> {
+  const raw = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const digest = await crypto.subtle.digest('SHA-256', raw);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function toUint8ArrayBody(
+  value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null
+): Promise<Uint8Array> {
+  if (value == null) return new Uint8Array(0);
+  if (typeof value === 'string') return new TextEncoder().encode(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  const arr = await new Response(value).arrayBuffer();
+  return new Uint8Array(arr);
+}
+
+function createWorkerR2S3Adapter(env: Env): R2Bucket | null {
+  const accountId =
+    readWorkerEnvVar(env, 'R2_ACCOUNT_ID') ||
+    readWorkerEnvVar(env, 'CLOUDFLARE_ACCOUNT_ID') ||
+    readWorkerEnvVar(env, 'CF_ACCOUNT_ID');
+  const accessKeyId = readWorkerEnvVar(env, 'R2_ACCESS_KEY_ID');
+  const secretAccessKey = readWorkerEnvVar(env, 'R2_SECRET_ACCESS_KEY');
+  const bucketName =
+    readWorkerEnvVar(env, 'R2_BUCKET_NAME') || 'tonygists-keep-apk';
+
+  if (!accountId || !accessKeyId || !secretAccessKey || !bucketName) {
+    return null;
+  }
+
+  const signedFetch = async (params: {
+    method: 'HEAD' | 'GET' | 'PUT' | 'DELETE';
+    key: string;
+    body?: Uint8Array;
+    contentType?: string;
+    rangeHeader?: string;
+  }): Promise<Response> => {
+    const host = `${accountId}.r2.cloudflarestorage.com`;
+    const canonicalUri = encodeWorkerS3Path(bucketName, params.key);
+    const endpointUrl = `https://${host}${canonicalUri}`;
+    const now = new Date();
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+    const dateStamp = amzDate.slice(0, 8);
+    const region = 'auto';
+    const service = 's3';
+    const payloadBuf = params.body || new Uint8Array(0);
+    const payloadHash = await sha256BytesHex(payloadBuf as unknown as BufferSource);
+
+    const headerMap: Record<string, string> = {
+      host,
+      'x-amz-content-sha256': payloadHash,
+      'x-amz-date': amzDate,
+    };
+    if (params.contentType) headerMap['content-type'] = params.contentType;
+    if (params.rangeHeader) headerMap['range'] = params.rangeHeader;
+
+    const sortedKeys = Object.keys(headerMap).sort();
+    const canonicalHeaders = sortedKeys.map((k) => `${k}:${headerMap[k]}\n`).join('');
+    const signedHeaders = sortedKeys.join(';');
+    const canonicalRequest = [
+      params.method,
+      canonicalUri,
+      '',
+      canonicalHeaders,
+      signedHeaders,
+      payloadHash,
+    ].join('\n');
+
+    const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
+    const stringToSign = [
+      'AWS4-HMAC-SHA256',
+      amzDate,
+      credentialScope,
+      await sha256BytesHex(canonicalRequest),
+    ].join('\n');
+
+    const kDate = await hmacSha256Bytes(`AWS4${secretAccessKey}`, dateStamp);
+    const kRegion = await hmacSha256Bytes(kDate, region);
+    const kService = await hmacSha256Bytes(kRegion, service);
+    const kSigning = await hmacSha256Bytes(kService, 'aws4_request');
+    const sigBuf = await hmacSha256Bytes(kSigning, stringToSign);
+    const signature = Array.from(new Uint8Array(sigBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    const headers: Record<string, string> = {
+      'x-amz-content-sha256': payloadHash,
+      'x-amz-date': amzDate,
+      Authorization: `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+    };
+    if (params.contentType) headers['Content-Type'] = params.contentType;
+    if (params.rangeHeader) headers['Range'] = params.rangeHeader;
+
+    return fetch(endpointUrl, {
+      method: params.method,
+      headers,
+      body: params.method === 'PUT' ? (payloadBuf as unknown as BodyInit) : undefined,
+    });
+  };
+
+  return {
+    async head(key: string) {
+      const res = await signedFetch({ method: 'HEAD', key });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`R2 HEAD failed (${res.status}) for ${key}`);
+      const size = Number(res.headers.get('content-length') || 0);
+      return { size: Number.isFinite(size) ? size : 0 };
+    },
+    async get(key: string, options?: { range?: { offset?: number; length?: number } }) {
+      let rangeHeader: string | undefined;
+      if (options?.range && typeof options.range.offset === 'number') {
+        const start = Math.max(0, options.range.offset);
+        if (typeof options.range.length === 'number' && options.range.length > 0) {
+          rangeHeader = `bytes=${start}-${start + options.range.length - 1}`;
+        } else {
+          rangeHeader = `bytes=${start}-`;
+        }
+      }
+      const res = await signedFetch({ method: 'GET', key, rangeHeader });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`R2 GET failed (${res.status}) for ${key}`);
+      const size = Number(res.headers.get('content-length') || 0);
+      if (!res.body) return null;
+      return {
+        body: res.body,
+        size: Number.isFinite(size) ? size : 0,
+        httpEtag: res.headers.get('etag') || undefined,
+      };
+    },
+    async put(key: string, value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null, options?: { httpMetadata?: { contentType?: string } }) {
+      const bytes = await toUint8ArrayBody(value);
+      const res = await signedFetch({
+        method: 'PUT',
+        key,
+        body: bytes,
+        contentType: options?.httpMetadata?.contentType,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`R2 PUT failed (${res.status}): ${text.slice(0, 200)}`);
+      }
+      return { key, size: bytes.byteLength };
+    },
+    async delete(keys: string | string[]) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        const res = await signedFetch({ method: 'DELETE', key: k });
+        if (!res.ok && res.status !== 404 && res.status !== 204) {
+          throw new Error(`R2 DELETE failed (${res.status}) for ${k}`);
+        }
+      }
+    },
+  };
+}
+
+const PREFERRED_R2_BINDING_NAMES = [
+  'APK_BUCKET',
+  'MEDIA_BUCKET',
+  'BUCKET',
+  'R2_BUCKET',
+  'STORAGE_BUCKET',
+  'KEEP_BUCKET',
+  'ATTACHMENTS_BUCKET',
+  'NOTES_BUCKET',
+  'TONYGISTS_KEEP_STORAGE',
+  'TONYGISTS_KEEP_APK',
+  'R2',
+  'STORAGE',
+  'FILES',
+];
+
+function resolveWorkerR2(env: Env): { bucket: R2Bucket | null; source: 'binding' | 's3' | 'none' } {
+  if (env && typeof env === 'object') {
+    for (const name of PREFERRED_R2_BINDING_NAMES) {
+      const candidate = (env as any)[name];
+      if (isR2BucketLike(candidate)) {
+        return { bucket: candidate, source: 'binding' };
+      }
+    }
+
+    const discoveredKeys = new Set<string>();
+    try {
+      for (const k of Object.keys(env)) discoveredKeys.add(k);
+    } catch {
+      // Ignore proxy enumeration restrictions
+    }
+    try {
+      for (const k of Object.getOwnPropertyNames(env)) discoveredKeys.add(k);
+    } catch {
+      // Ignore ownPropertyNames restrictions
+    }
+    try {
+      for (const k in env) discoveredKeys.add(k);
+    } catch {
+      // Ignore for-in restrictions
+    }
+
+    const lowerPreferred = new Set(PREFERRED_R2_BINDING_NAMES.map((n) => n.toLowerCase()));
+    for (const k of discoveredKeys) {
+      if (lowerPreferred.has(k.toLowerCase())) {
+        try {
+          const candidate = (env as any)[k];
+          if (isR2BucketLike(candidate)) {
+            return { bucket: candidate, source: 'binding' };
+          }
+        } catch {
+          // Ignore getter errors
+        }
+      }
+    }
+
+    for (const k of discoveredKeys) {
+      try {
+        const candidate = (env as any)[k];
+        if (isR2BucketLike(candidate)) {
+          return { bucket: candidate, source: 'binding' };
+        }
+      } catch {
+        // Ignore getter errors
+      }
+    }
+  }
+
+  const s3Adapter = createWorkerR2S3Adapter(env);
+  if (s3Adapter) {
+    return { bucket: s3Adapter, source: 's3' };
+  }
+
+  return { bucket: null, source: 'none' };
 }
 
 function getWorkerR2Bucket(env: Env): R2Bucket | null {
-  return env.APK_BUCKET || env.MEDIA_BUCKET || env.BUCKET || env.R2_BUCKET || null;
+  return resolveWorkerR2(env).bucket;
 }
 
 interface FirebaseIdentity {
@@ -641,7 +931,8 @@ export default {
     }
 
     try {
-      const r2Bucket = getWorkerR2Bucket(env);
+      const r2Resolution = resolveWorkerR2(env);
+      const r2Bucket = r2Resolution.bucket;
       const url = new URL(request.url);
       const rawPathname = url.pathname;
       const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
@@ -665,6 +956,7 @@ export default {
           bindings: {
             db: Boolean(env.DB),
             r2: Boolean(r2Bucket),
+            r2Source: r2Resolution.source,
             r2PublicUrl: getWorkerR2PublicBase(env),
           },
         });
@@ -980,7 +1272,7 @@ export default {
         currency: 'NGN',
         paystackPublicKey: String(env.PAYSTACK_PUBLIC_KEY || '').trim(),
         paystackConfigured: Boolean(String(env.PAYSTACK_SECRET_KEY || '').trim()),
-        r2Configured: true,
+        r2Configured: Boolean(r2Bucket),
         r2PublicUrl: getWorkerR2PublicBase(env),
       });
     }
@@ -1462,6 +1754,9 @@ export default {
       }
 
       if ((pathname === '/api/admin/apk/upload' || pathname === '/api/admin/android-app/upload') && request.method === 'POST') {
+        if (!r2Bucket) {
+          return json({ error: 'Cloudflare R2 storage binding is not configured in this deployment environment.' }, 503);
+        }
         const rawFilename = decodeURIComponent(request.headers.get('x-apk-filename') || 'tonygists-keep.apk');
         if (!rawFilename.toLowerCase().endsWith('.apk')) {
           return json({ error: 'Only .apk files can be uploaded.' }, 400);
@@ -1499,7 +1794,7 @@ export default {
         const safeFilename = rawFilename.split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
 
         const newObjectKey = `apks/apk_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.apk`;
-        await env.APK_BUCKET.put(newObjectKey, bytes, {
+        await r2Bucket.put(newObjectKey, bytes, {
           httpMetadata: {
             contentType: 'application/vnd.android.package-archive',
             contentDisposition: `attachment; filename="${safeFilename}"`,
@@ -1552,12 +1847,12 @@ export default {
             ).bind(releaseId, appVersion, versionCode, bytes.byteLength, newObjectKey, safeFilename, releaseNotes, isActive ? 1 : 0, user.email, now),
           ]);
         } catch (err: any) {
-          await env.APK_BUCKET.delete(newObjectKey).catch(() => {});
+          await r2Bucket.delete(newObjectKey).catch(() => {});
           return json({ error: err?.message || 'Failed to save APK metadata to D1.' }, 500);
         }
 
         if (oldKey && oldKey !== newObjectKey) {
-          await env.APK_BUCKET.delete(oldKey).catch(() => {});
+          await r2Bucket.delete(oldKey).catch(() => {});
         }
 
         const updated = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
@@ -1593,8 +1888,8 @@ export default {
           ).bind(user.email, now),
           env.DB.prepare('UPDATE android_app_releases SET is_active = 0'),
         ]);
-        if (existing?.r2_object_key) {
-          await env.APK_BUCKET.delete(existing.r2_object_key).catch(() => {});
+        if (r2Bucket && existing?.r2_object_key) {
+          await r2Bucket.delete(existing.r2_object_key).catch(() => {});
         }
         return json({ ok: true });
       }
@@ -1701,6 +1996,9 @@ export default {
       }
 
       if (pathname === '/api/admin/promotion/upload' && request.method === 'POST') {
+        if (!r2Bucket) {
+          return json({ error: 'Cloudflare R2 storage binding is not configured in this deployment environment.' }, 503);
+        }
         const body = (await request.json().catch(() => ({}))) as any;
         if (!body.base64Data) return json({ error: 'base64Data is required' }, 400);
         const bytes = base64ToUint8Array(String(body.base64Data));
@@ -1715,7 +2013,7 @@ export default {
         const storedName = `promo_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.${ext}`;
         const key = `promotions/${storedName}`;
 
-        await env.APK_BUCKET.put(key, bytes, {
+        await r2Bucket.put(key, bytes, {
           httpMetadata: { contentType: body.mimeType || 'image/png' },
         });
 
@@ -1748,7 +2046,7 @@ export default {
         r2ObjectKey,
         publicUrl: buildWorkerR2PublicUrl(env, r2ObjectKey),
         maxBytes: 20 * 1024 * 1024,
-        r2Configured: true,
+        r2Configured: Boolean(r2Bucket),
       });
     }
 
@@ -1782,7 +2080,13 @@ export default {
       if (bytes.byteLength > 20 * 1024 * 1024) return json({ error: 'Attachment exceeds 20 MB limit' }, 413);
 
       if (!r2Bucket) {
-        return json({ error: 'Cloudflare R2 bucket binding (APK_BUCKET) is not configured.' }, 500);
+        return json(
+          {
+            error:
+              'Cloudflare R2 storage binding is unavailable in the active deployment environment. Verify the R2 bucket binding (APK_BUCKET) is attached to your active Production/Preview environment and redeploy.',
+          },
+          503
+        );
       }
 
       const attachmentId = body.attachmentId
@@ -1921,11 +2225,14 @@ export default {
 
     if (pathname === '/api/attachments/confirm' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!r2Bucket) {
+        return json({ error: 'Cloudflare R2 storage binding is not configured in this deployment environment.' }, 503);
+      }
       const body = (await request.json().catch(() => ({}))) as any;
       if (!body.attachmentId || !body.noteId || !body.r2ObjectKey) {
         return json({ error: 'attachmentId, noteId, and r2ObjectKey are required.' }, 400);
       }
-      const headObj = await env.APK_BUCKET.head(String(body.r2ObjectKey));
+      const headObj = await r2Bucket.head(String(body.r2ObjectKey));
       if (!headObj) {
         return json({ error: 'Object does not exist in Cloudflare R2 storage yet.' }, 400);
       }
@@ -1934,33 +2241,35 @@ export default {
       const now = Date.now();
       const publicUrl = buildWorkerR2PublicUrl(env, String(body.r2ObjectKey));
 
-      const existing = await env.DB.prepare('SELECT id FROM note_attachments WHERE id = ? AND user_id = ?').bind(cleanId, user.uid).first<any>();
-      if (existing) {
-        await env.DB.prepare(`UPDATE note_attachments SET sync_status = 'synced', file_size = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
-          .bind(headObj.size, now, cleanId, user.uid).run();
-      } else {
+      if (env.DB) {
+        const existing = await env.DB.prepare('SELECT id FROM note_attachments WHERE id = ? AND user_id = ?').bind(cleanId, user.uid).first<any>();
+        if (existing) {
+          await env.DB.prepare(`UPDATE note_attachments SET sync_status = 'synced', file_size = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
+            .bind(headObj.size, now, cleanId, user.uid).run();
+        } else {
+          await env.DB.prepare(
+            `INSERT INTO note_attachments (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
+          ).bind(
+            cleanId,
+            user.uid,
+            safeNoteId,
+            ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image',
+            String(body.filename || 'attachment').slice(0, 140),
+            String(body.r2ObjectKey),
+            String(body.mimeType || 'image/jpeg'),
+            headObj.size,
+            Number.isFinite(Number(body.width)) ? Math.round(Number(body.width)) : null,
+            Number.isFinite(Number(body.height)) ? Math.round(Number(body.height)) : null,
+            body.sourcePlatform === 'android' ? 'android' : 'web',
+            now,
+            now
+          ).run();
+        }
         await env.DB.prepare(
-          `INSERT INTO note_attachments (id, user_id, note_id, kind, original_filename, r2_object_key, thumbnail_r2_key, mime_type, file_size, width, height, sync_status, source_platform, is_in_trash, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'synced', ?, 0, ?, ?)`
-        ).bind(
-          cleanId,
-          user.uid,
-          safeNoteId,
-          ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image',
-          String(body.filename || 'attachment').slice(0, 140),
-          String(body.r2ObjectKey),
-          String(body.mimeType || 'image/jpeg'),
-          headObj.size,
-          Number.isFinite(Number(body.width)) ? Math.round(Number(body.width)) : null,
-          Number.isFinite(Number(body.height)) ? Math.round(Number(body.height)) : null,
-          body.sourcePlatform === 'android' ? 'android' : 'web',
-          now,
-          now
-        ).run();
+          `INSERT OR REPLACE INTO attachment_public_urls (attachment_id, r2_object_key, public_url, r2_verified, updated_at) VALUES (?, ?, ?, 1, ?)`
+        ).bind(cleanId, String(body.r2ObjectKey), publicUrl, now).run().catch(() => {});
       }
-      await env.DB.prepare(
-        `INSERT OR REPLACE INTO attachment_public_urls (attachment_id, r2_object_key, public_url, r2_verified, updated_at) VALUES (?, ?, ?, 1, ?)`
-      ).bind(cleanId, String(body.r2ObjectKey), publicUrl, now).run().catch(() => {});
 
       const sig = await signMediaKey(env, user.uid, cleanId);
       const relativeUrl = `/api/attachments/${encodeURIComponent(cleanId)}?sig=${encodeURIComponent(sig)}`;
