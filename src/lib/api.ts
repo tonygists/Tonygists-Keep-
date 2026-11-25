@@ -41,7 +41,7 @@ export function setAdminSessionToken(token: string | null) {
   }
 }
 
-async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function apiFetch<T>(path: string, options: RequestInit = {}, timeoutMs = 30_000): Promise<T> {
   const execute = async (forceRefresh: boolean) => {
     const token = await getFirebaseIdToken(forceRefresh);
     const adminSession = getAdminSessionToken();
@@ -58,10 +58,34 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
       headers['X-Admin-Session'] = adminSession;
     }
 
-    return fetch(path, {
-      ...options,
-      headers,
-    });
+    const controller = new AbortController();
+    const callerSignal = options.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const timerId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      return await fetch(path, {
+        ...options,
+        headers,
+        signal: controller.signal,
+      });
+    } catch (err: any) {
+      if (err?.name === 'AbortError' && !callerSignal?.aborted) {
+        const timeoutErr: any = new Error('Request timed out. Please check your connection and try again.');
+        timeoutErr.status = 408;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timerId);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
   };
 
   let res = await execute(false);
@@ -228,47 +252,127 @@ export const api = {
     mimeType: string;
     sizeBytes: number;
   }> {
-    if (!onProgress) {
-      return apiFetch('/api/attachments', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-    }
+    type UploadResult = {
+      id: string;
+      attachmentId?: string;
+      url: string;
+      publicUrl?: string;
+      fallbackUrl?: string;
+      relativeUrl?: string;
+      thumbnailUrl?: string;
+      r2ObjectKey?: string;
+      filename: string;
+      mimeType: string;
+      sizeBytes: number;
+    };
 
-    const token = await getFirebaseIdToken(false);
-    const adminSession = getAdminSessionToken();
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/attachments', true);
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-      if (adminSession) xhr.setRequestHeader('X-Admin-Session', adminSession);
+    const isTransientUploadErr = (err: any) => {
+      const s = Number(err?.status || 0);
+      return (
+        s === 408 ||
+        s === 502 ||
+        s === 503 ||
+        s === 504 ||
+        (!s && /network|timeout|failed to fetch/i.test(String(err?.message || '')))
+      );
+    };
 
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
-        }
-      };
-      xhr.onload = () => {
-        let data: any = {};
-        try {
-          data = JSON.parse(xhr.responseText || '{}');
-        } catch {
-          data = {};
-        }
-        if (xhr.status >= 200 && xhr.status < 300) {
-          onProgress(100);
-          resolve(data);
-        } else {
-          const err: any = new Error(data.error || `Upload failed (${xhr.status})`);
-          err.status = xhr.status;
-          err.data = data;
+    const sendXhr = async (forceRefresh: boolean): Promise<UploadResult> => {
+      const token = await getFirebaseIdToken(forceRefresh);
+      const adminSession = getAdminSessionToken();
+      return new Promise<UploadResult>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/attachments', true);
+        xhr.timeout = 60_000;
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        if (adminSession) xhr.setRequestHeader('X-Admin-Session', adminSession);
+
+        xhr.upload.onprogress = (ev) => {
+          if (onProgress && ev.lengthComputable && ev.total > 0) {
+            onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          const rawText = xhr.responseText || '';
+          const contentType = xhr.getResponseHeader('content-type') || '';
+          const looksLikeHtml =
+            contentType.includes('text/html') ||
+            rawText.trim().toLowerCase().startsWith('<!doctype') ||
+            rawText.trim().startsWith('<');
+          let data: any = {};
+          if (rawText && !looksLikeHtml) {
+            try {
+              data = JSON.parse(rawText);
+            } catch {
+              data = {};
+            }
+          }
+          if (xhr.status >= 200 && xhr.status < 300 && !looksLikeHtml) {
+            onProgress?.(100);
+            resolve(data);
+          } else {
+            const err: any = new Error(
+              looksLikeHtml
+                ? 'API endpoint unavailable (/api/attachments returned HTML instead of JSON)'
+                : data.error ||
+                    (xhr.status === 413
+                      ? 'File payload is too large for upload'
+                      : `Upload failed (${xhr.status})`)
+            );
+            err.status = looksLikeHtml ? 502 : xhr.status;
+            err.code = data.code;
+            err.data = data;
+            reject(err);
+          }
+        };
+        xhr.ontimeout = () => {
+          const err: any = new Error('Upload timed out. Please try again.');
+          err.status = 408;
           reject(err);
+        };
+        xhr.onerror = () => {
+          const err: any = new Error('Network error during attachment upload');
+          err.status = 0;
+          reject(err);
+        };
+        xhr.send(JSON.stringify(payload));
+      });
+    };
+
+    const runOnce = async (): Promise<UploadResult> => {
+      if (!onProgress) {
+        return apiFetch<UploadResult>(
+          '/api/attachments',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          },
+          60_000
+        );
+      }
+      try {
+        return await sendXhr(false);
+      } catch (err: any) {
+        if (err?.status === 401) {
+          const refreshed = await getFirebaseIdToken(true);
+          if (refreshed) {
+            return await sendXhr(true);
+          }
         }
-      };
-      xhr.onerror = () => reject(new Error('Network error during attachment upload'));
-      xhr.send(JSON.stringify(payload));
-    });
+        throw err;
+      }
+    };
+
+    try {
+      return await runOnce();
+    } catch (err: any) {
+      if (isTransientUploadErr(err) && (typeof navigator === 'undefined' || navigator.onLine)) {
+        await new Promise((r) => setTimeout(r, 600));
+        return await runOnce();
+      }
+      throw err;
+    }
   },
 
   deleteMedia(url: string, noteId?: string) {

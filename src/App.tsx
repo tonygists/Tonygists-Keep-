@@ -32,6 +32,14 @@ import { TopSearchBar } from './components/TopSearchBar';
 import { api, isCloudHttpUri, isLocalDeviceUri } from './lib/api';
 import { copyTextToClipboard } from './lib/clipboard';
 import { safeRandomId } from './lib/id';
+import { cacheMediaDataUrl } from './lib/mediaCache';
+import {
+  getAllPendingUploads,
+  releaseUploadLock,
+  removePendingUpload,
+  tryAcquireUploadLock,
+  updatePendingUploadStatus,
+} from './lib/offlineAttachments';
 import {
   firebaseAuth,
   signInWithGoogleIdentity,
@@ -194,6 +202,12 @@ export default function App() {
   const reconciledNotesRef = useRef<Set<string>>(new Set());
   const verifiedPaystackRef = useRef<string | null>(null);
   const activeMatchByNoteRef = useRef<Record<string, number>>({});
+  const notesRef = useRef<Note[]>(notes);
+  notesRef.current = notes;
+  const entitlementRef = useRef<EntitlementState>(entitlement);
+  entitlementRef.current = entitlement;
+  const syncOfflineQueueRef = useRef<(() => Promise<void>) | null>(null);
+  const syncedBootQueueForUidRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -248,6 +262,7 @@ export default function App() {
     const onOnline = () => {
       setIsOnline(true);
       setSaveStatus('saved');
+      syncOfflineQueueRef.current?.().catch(() => {});
     };
     const onOffline = () => {
       setIsOnline(false);
@@ -293,6 +308,7 @@ export default function App() {
           setEditingNoteId(null);
           cleanedTrashOnBootRef.current = false;
           reconciledNotesRef.current.clear();
+          syncedBootQueueForUidRef.current = null;
         }
       },
       (err) => {
@@ -685,8 +701,12 @@ export default function App() {
         await updateNoteInFirestore(fbUser.uid, noteId, patch);
         setSaveStatus(navigator.onLine ? 'saved' : 'offline');
       } catch (err: any) {
-        setSaveStatus('error');
-        showToast(err?.message || 'Failed to sync note update');
+        const newer = pendingPatchesRef.current.get(noteId);
+        pendingPatchesRef.current.set(noteId, newer ? { ...patch, ...newer } : patch);
+        setSaveStatus(navigator.onLine ? 'error' : 'offline');
+        if (navigator.onLine) {
+          showToast(err?.message || 'Failed to sync note update');
+        }
       }
     },
     [fbUser, showToast]
@@ -719,6 +739,99 @@ export default function App() {
     },
     [flushPatch]
   );
+
+  const syncOfflineQueue = useCallback(async () => {
+    if (!fbUser) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    for (const timer of debounceTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    debounceTimersRef.current.clear();
+    const pendingNoteIds = Array.from(pendingPatchesRef.current.keys());
+    for (const id of pendingNoteIds) {
+      await flushPatch(id);
+    }
+
+    const queued = await getAllPendingUploads();
+    if (queued.length === 0) return;
+
+    const currentNotesById = new Map(notesRef.current.map((n) => [n.id, n]));
+    for (const rec of queued) {
+      const targetNote = currentNotesById.get(rec.noteId);
+      if (!targetNote) continue;
+      if (rec.kind !== 'drawing' && !entitlementRef.current.hasPremiumAccess) continue;
+      if (
+        rec.status === 'failed' &&
+        /requires Tonygists Keep Premium|PREMIUM_REQUIRED/i.test(rec.error || '')
+      ) {
+        continue;
+      }
+      if (!tryAcquireUploadLock(rec.id)) continue;
+
+      try {
+        await updatePendingUploadStatus(rec.id, 'uploading');
+        const res = await api.uploadMedia({
+          attachmentId: rec.id,
+          noteId: rec.noteId,
+          kind: rec.kind,
+          filename: rec.filename,
+          mimeType: rec.mimeType,
+          base64Data: rec.base64Data,
+          thumbnailBase64: rec.thumbnailBase64,
+          width: rec.width ?? null,
+          height: rec.height ?? null,
+          sourcePlatform: 'web',
+        });
+
+        if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
+          setAttachmentFallbacks((prev) => ({
+            ...prev,
+            [res.publicUrl!]: res.fallbackUrl!,
+          }));
+        }
+        await cacheMediaDataUrl(res.url, rec.base64Data);
+        if (rec.thumbnailBase64) {
+          await cacheMediaDataUrl(res.url, rec.thumbnailBase64, true);
+        }
+        await removePendingUpload(rec.id);
+
+        const field =
+          rec.kind === 'drawing'
+            ? 'drawingUris'
+            : rec.kind === 'audio'
+              ? 'audioUris'
+              : 'imageUris';
+        const latestNote = notesRef.current.find((n) => n.id === rec.noteId) || targetNote;
+        const mergedUris = Array.from(new Set([...(latestNote[field] || []), res.url]));
+        await handlePatchNote(rec.noteId, { [field]: mergedUris }, true);
+        window.dispatchEvent(
+          new CustomEvent('tgk-pending-uploads-changed', { detail: { noteId: rec.noteId } })
+        );
+      } catch (err: any) {
+        const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+        await updatePendingUploadStatus(
+          rec.id,
+          offline ? 'pending' : 'failed',
+          offline ? 'Offline — queued for upload' : err?.message || 'Upload failed'
+        );
+        window.dispatchEvent(
+          new CustomEvent('tgk-pending-uploads-changed', { detail: { noteId: rec.noteId } })
+        );
+      } finally {
+        releaseUploadLock(rec.id);
+      }
+    }
+  }, [fbUser, flushPatch, handlePatchNote]);
+
+  syncOfflineQueueRef.current = syncOfflineQueue;
+
+  useEffect(() => {
+    if (!fbUser || loadingNotes || !isOnline) return;
+    if (syncedBootQueueForUidRef.current === fbUser.uid) return;
+    syncedBootQueueForUidRef.current = fbUser.uid;
+    syncOfflineQueue().catch(() => {});
+  }, [fbUser, loadingNotes, isOnline, syncOfflineQueue]);
 
   const handleActiveMatchChange = useCallback(
     (noteId: string, occurrenceIndex: number) => {
@@ -1137,22 +1250,23 @@ export default function App() {
           onOpenDrawer={() => setDrawerOpen(true)}
           onSyncNow={() => {
             setIsSyncing(true);
-            api
-              .getMyShares()
-              .then((res) => {
-                const map: Record<string, ShareInfo> = {};
-                for (const s of res.shares) map[s.noteId] = s;
-                setSharesMap(map);
-              })
-              .catch(() => {})
-              .finally(() => {
-                setTimeout(() => setIsSyncing(false), 500);
-                showToast(
-                  isOnline
-                    ? 'Synced with Tonygists Keep Cloud'
-                    : 'Offline — changes queued locally'
-                );
-              });
+            Promise.allSettled([
+              syncOfflineQueue(),
+              api
+                .getMyShares()
+                .then((res) => {
+                  const map: Record<string, ShareInfo> = {};
+                  for (const s of res.shares) map[s.noteId] = s;
+                  setSharesMap(map);
+                }),
+            ]).finally(() => {
+              setTimeout(() => setIsSyncing(false), 500);
+              showToast(
+                isOnline
+                  ? 'Synced with Tonygists Keep Cloud'
+                  : 'Offline — changes queued locally'
+              );
+            });
           }}
           isSyncing={isSyncing}
           saveStatus={saveStatus}

@@ -56,12 +56,36 @@ export interface Env {
 function isR2BucketLike(val: unknown): val is R2Bucket {
   if (!val || typeof val !== 'object') return false;
   const v = val as any;
-  return (
-    typeof v.put === 'function' &&
-    typeof v.get === 'function' &&
-    typeof v.head === 'function' &&
-    typeof v.delete === 'function'
-  );
+  try {
+    // Reject Cloudflare Fetcher (env.ASSETS / service bindings), D1, KV, Durable Objects, and Queue/AI bindings
+    if (
+      typeof v.fetch === 'function' ||
+      typeof v.prepare === 'function' ||
+      typeof v.batch === 'function' ||
+      typeof v.exec === 'function' ||
+      typeof v.dump === 'function' ||
+      typeof v.getWithMetadata === 'function' ||
+      typeof v.idFromName === 'function' ||
+      typeof v.idFromString === 'function' ||
+      typeof v.newUniqueId === 'function' ||
+      typeof v.getByName === 'function'
+    ) {
+      return false;
+    }
+    // Reject Cloudflare workerd JSRPC RpcStub / Fetcher Proxy bindings whose `get` trap synthesizes
+    // a wrapper function for ANY accessed property name (which previously triggered "RPC receiver does not implement 'put'").
+    if (typeof v.__tgk_nonexistent_rpc_probe__ === 'function') {
+      return false;
+    }
+    return (
+      typeof v.put === 'function' &&
+      typeof v.get === 'function' &&
+      typeof v.head === 'function' &&
+      typeof v.delete === 'function'
+    );
+  } catch {
+    return false;
+  }
 }
 
 function readWorkerEnvVar(env: Env, key: string): string {
@@ -273,12 +297,36 @@ const PREFERRED_R2_BINDING_NAMES = [
   'FILES',
 ];
 
+const NON_R2_BINDING_NAMES = new Set([
+  'ASSETS',
+  'DB',
+  'D1',
+  'KV',
+  'AI',
+  'QUEUE',
+  'ANALYTICS',
+  'BROWSER',
+  'VECTORIZE',
+  'HYPERDRIVE',
+  'SEND_EMAIL',
+  'RATE_LIMITER',
+  'IMAGES',
+  'CF_PAGES',
+  'CF_PAGES_BRANCH',
+  'CF_PAGES_COMMIT_SHA',
+  'CF_PAGES_URL',
+]);
+
 function resolveWorkerR2(env: Env): { bucket: R2Bucket | null; source: 'binding' | 's3' | 'none' } {
   if (env && typeof env === 'object') {
     for (const name of PREFERRED_R2_BINDING_NAMES) {
-      const candidate = (env as any)[name];
-      if (isR2BucketLike(candidate)) {
-        return { bucket: candidate, source: 'binding' };
+      try {
+        const candidate = (env as any)[name];
+        if (isR2BucketLike(candidate)) {
+          return { bucket: candidate, source: 'binding' };
+        }
+      } catch {
+        // Ignore getter errors
       }
     }
 
@@ -301,6 +349,7 @@ function resolveWorkerR2(env: Env): { bucket: R2Bucket | null; source: 'binding'
 
     const lowerPreferred = new Set(PREFERRED_R2_BINDING_NAMES.map((n) => n.toLowerCase()));
     for (const k of discoveredKeys) {
+      if (NON_R2_BINDING_NAMES.has(k.toUpperCase())) continue;
       if (lowerPreferred.has(k.toLowerCase())) {
         try {
           const candidate = (env as any)[k];
@@ -314,6 +363,7 @@ function resolveWorkerR2(env: Env): { bucket: R2Bucket | null; source: 'binding'
     }
 
     for (const k of discoveredKeys) {
+      if (NON_R2_BINDING_NAMES.has(k.toUpperCase())) continue;
       try {
         const candidate = (env as any)[k];
         if (isR2BucketLike(candidate)) {
@@ -2292,6 +2342,7 @@ export default {
 
     if (pathname === '/api/attachments' && request.method === 'GET') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ attachments: [] });
       const noteId = url.searchParams.get('noteId');
       const res = noteId
         ? await env.DB.prepare('SELECT * FROM note_attachments WHERE user_id = ? AND note_id = ? ORDER BY created_at ASC')
@@ -2649,6 +2700,7 @@ export default {
 
     if (pathname === '/api/notes' && request.method === 'GET') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
       const since = Number(url.searchParams.get('since') || 0) || 0;
       const rows = since > 0
         ? await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at DESC').bind(user.uid, since).all<any>()
@@ -2658,6 +2710,7 @@ export default {
 
     if (pathname === '/api/notes/sync' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
       const body = (await request.json().catch(() => ({}))) as any;
       if (Array.isArray(body.notes)) {
         for (const n of body.notes) await upsertWorkerNote(user.uid, n);
@@ -2671,6 +2724,7 @@ export default {
 
     if (pathname === '/api/notes/empty-trash' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
       const body = (await request.json().catch(() => ({}))) as any;
       const passedNotes: Array<{ noteId: string; attachmentUrls?: string[] }> = Array.isArray(body.notes) ? body.notes : [];
       const dbTrashed = (await env.DB.prepare('SELECT id FROM cloud_notes WHERE user_id = ? AND is_in_trash = 1').bind(user.uid).all<any>()).results || [];
@@ -2751,12 +2805,14 @@ export default {
         return json({ attachments: list });
       }
       if (request.method === 'PUT') {
+        if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
         const body = (await request.json().catch(() => ({}))) as any;
         const saved = await upsertWorkerNote(user.uid, { ...body, id: noteId });
         if (!saved) return json({ error: 'Valid noteId is required' }, 400);
         return json({ note: mapWorkerCloudNote(saved) });
       }
       if (request.method === 'DELETE') {
+        if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
         const body = (await request.json().catch(() => ({}))) as any;
         const extraUrls: string[] = Array.isArray(body.attachmentUrls) ? body.attachmentUrls.map(String) : [];
         const cloudNote = await env.DB.prepare('SELECT * FROM cloud_notes WHERE user_id = ? AND id = ?').bind(user.uid, noteId).first<any>();
@@ -2783,12 +2839,14 @@ export default {
 
     if (pathname === '/api/cleanup/process' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
       const summary = await processWorkerCleanupQueue(env, user.uid, true);
       return json({ ok: true, ...summary });
     }
 
     if (pathname === '/api/cleanup/status' && request.method === 'GET') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
       const pending = (
         await env.DB.prepare(
           `SELECT id, note_id, attachment_id, r2_object_key, reason, status, attempts, last_error, next_retry_at

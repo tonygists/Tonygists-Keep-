@@ -114,3 +114,15 @@ export async function getAllPendingUploads(): Promise<PendingUploadRecord[]> {
     return [];
   }
 }
+
+export const activeAttachmentUploads = new Set<string>();
+
+export function tryAcquireUploadLock(id: string): boolean {
+  if (activeAttachmentUploads.has(id)) return false;
+  activeAttachmentUploads.add(id);
+  return true;
+}
+
+export function releaseUploadLock(id: string): void {
+  activeAttachmentUploads.delete(id);
+}

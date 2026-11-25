@@ -53,9 +53,12 @@ import { safeRandomId } from '../lib/id';
 import { detectUrlsInText } from '../lib/linkify';
 import { cacheMediaDataUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 import {
+  activeAttachmentUploads,
   enqueuePendingUpload,
   getPendingUploadsForNote,
+  releaseUploadLock,
   removePendingUpload,
+  tryAcquireUploadLock,
   updatePendingUploadStatus,
 } from '../lib/offlineAttachments';
 import {
@@ -303,24 +306,41 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setIsEditingBody(note.content.length === 0 || !hasBodyLinks);
     }
 
+    setUploadError(null);
     let cancelled = false;
     getPendingUploadsForNote(note.id).then((list) => {
       if (cancelled) return;
       setPendingUploads(list);
       if (typeof navigator !== 'undefined' && navigator.onLine) {
-        const retryable = list.filter(
-          (item) =>
-            !autoRetriedIdsRef.current.has(item.id) &&
-            (item.status === 'pending' ||
-              (item.status === 'failed' &&
-                /APK_BUCKET|R2|503|500|Network/i.test(item.error || '')))
-        );
+        const retryable = list.filter((item) => {
+          if (autoRetriedIdsRef.current.has(item.id)) return false;
+          if (item.kind !== 'drawing' && !entitlement.hasPremiumAccess) return false;
+          if (item.status === 'pending') return true;
+          if (item.status === 'uploading') return !activeAttachmentUploads.has(item.id);
+          if (item.status === 'failed') {
+            return !/requires Tonygists Keep Premium|PREMIUM_REQUIRED/i.test(item.error || '');
+          }
+          return false;
+        });
         for (const rec of retryable) {
           autoRetriedIdsRef.current.add(rec.id);
           handleRetryPendingUpload(rec).catch(() => {});
         }
       }
     });
+
+    const onPendingChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.noteId && detail.noteId !== note.id) return;
+      getPendingUploadsForNote(note.id).then((list) => {
+        if (cancelled) return;
+        setPendingUploads(list);
+        if (list.every((p) => p.status !== 'failed')) {
+          setUploadError(null);
+        }
+      });
+    };
+    window.addEventListener('tgk-pending-uploads-changed', onPendingChanged);
 
     // Reconcile cloud attachment metadata & R2 URLs with note URIs (fixes stale Android pending local URIs)
     api
@@ -367,6 +387,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
     return () => {
       cancelled = true;
+      window.removeEventListener('tgk-pending-uploads-changed', onPendingChanged);
     };
   }, [note.id, searchTarget, isSearchActive, initialAction, entitlement.hasPremiumAccess]);
 
@@ -658,7 +679,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const uploadSinglePendingRecord = async (
     record: PendingUploadRecord
   ): Promise<{ url: string | null; error: string | null }> => {
-    if (uploadingIdsRef.current.has(record.id)) {
+    if (uploadingIdsRef.current.has(record.id) || !tryAcquireUploadLock(record.id)) {
       return { url: null, error: null };
     }
     uploadingIdsRef.current.add(record.id);
@@ -730,6 +751,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       return { url: null, error: errMsg };
     } finally {
       uploadingIdsRef.current.delete(record.id);
+      releaseUploadLock(record.id);
     }
   };
 
@@ -757,9 +779,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               ? 'audioUris'
               : 'imageUris';
         const existing = noteRef.current[field];
-        if (!existing.includes(uploadedUrl)) {
-          await onPatchNote(note.id, { [field]: [...existing, uploadedUrl] }, true);
+        const deduped = Array.from(new Set([...existing, uploadedUrl]));
+        if (deduped.length !== existing.length || deduped.some((u, i) => u !== existing[i])) {
+          await onPatchNote(note.id, { [field]: deduped }, true);
         }
+        setUploadError(null);
         setUploadStatusText(
           record.kind === 'audio'
             ? 'Audio synced.'
@@ -768,8 +792,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               : 'Image synced.'
         );
         window.setTimeout(() => setUploadStatusText(null), 3000);
-      } else {
-        setUploadError(error || 'Upload failed – Tap to retry.');
+      } else if (error) {
+        setUploadError(error);
         setUploadStatusText(null);
       }
     } finally {
@@ -841,13 +865,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           anyFailedError = error || 'Upload failed – Tap to retry.';
         }
       }
-      if (nextUris.length !== noteRef.current.imageUris.length) {
-        await onPatchNote(note.id, { imageUris: nextUris }, true);
+      const dedupedUris = Array.from(new Set(nextUris));
+      if (
+        dedupedUris.length !== noteRef.current.imageUris.length ||
+        dedupedUris.some((u, i) => u !== noteRef.current.imageUris[i])
+      ) {
+        await onPatchNote(note.id, { imageUris: dedupedUris }, true);
       }
       if (anyFailedError) {
         setUploadError(anyFailedError);
         setUploadStatusText(null);
       } else if (anySynced) {
+        setUploadError(null);
         setUploadStatusText('Image synced.');
         window.setTimeout(() => setUploadStatusText(null), 3000);
       }
@@ -915,10 +944,13 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       }
 
       const currentDrawings = noteRef.current.drawingUris;
-      const nextDrawings =
-        replacingUri && currentDrawings.includes(replacingUri)
-          ? currentDrawings.map((u) => (u === replacingUri ? res.url : u))
-          : [...currentDrawings, res.url];
+      const nextDrawings = Array.from(
+        new Set(
+          replacingUri && currentDrawings.includes(replacingUri)
+            ? currentDrawings.map((u) => (u === replacingUri ? res.url : u))
+            : [...currentDrawings, res.url]
+        )
+      );
 
       await onPatchNote(note.id, { drawingUris: nextDrawings }, true);
 
@@ -926,6 +958,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         await api.deleteMedia(replacingUri, note.id).catch(() => {});
       }
       setEditingDrawingUri(null);
+      setUploadError(null);
       setUploadStatusText(replacingUri ? 'Drawing updated.' : 'Drawing synced.');
       window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
@@ -1003,9 +1036,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       await cacheMediaDataUrl(res.url, base64Data);
       await onPatchNote(
         note.id,
-        { audioUris: [...noteRef.current.audioUris, res.url] },
+        { audioUris: Array.from(new Set([...noteRef.current.audioUris, res.url])) },
         true
       );
+      setUploadError(null);
       setUploadStatusText('Audio synced.');
       window.setTimeout(() => setUploadStatusText(null), 3000);
     } catch (err: any) {
@@ -1067,13 +1101,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           anyFailedError = error || 'Audio upload failed – Tap to retry.';
         }
       }
-      if (nextUris.length !== noteRef.current.audioUris.length) {
-        await onPatchNote(note.id, { audioUris: nextUris }, true);
+      const dedupedUris = Array.from(new Set(nextUris));
+      if (
+        dedupedUris.length !== noteRef.current.audioUris.length ||
+        dedupedUris.some((u, i) => u !== noteRef.current.audioUris[i])
+      ) {
+        await onPatchNote(note.id, { audioUris: dedupedUris }, true);
       }
       if (anyFailedError) {
         setUploadError(anyFailedError);
         setUploadStatusText(null);
       } else if (anySynced) {
+        setUploadError(null);
         setUploadStatusText('Audio synced.');
         window.setTimeout(() => setUploadStatusText(null), 3000);
       }
