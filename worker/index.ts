@@ -2255,8 +2255,8 @@ export default {
           attachmentId,
           noteId: safeNoteId,
           publicUrl,
-          url: publicUrl,
-          fallbackUrl,
+          url: fallbackUrl,
+          fallbackUrl: publicUrl,
           relativeUrl,
           thumbnailUrl: thumbnailR2Key ? `${relativeUrl}&thumb=1` : '',
           r2ObjectKey,
@@ -2323,6 +2323,7 @@ export default {
 
       const sig = await signMediaKey(env, user.uid, cleanId);
       const relativeUrl = `/api/attachments/${encodeURIComponent(cleanId)}?sig=${encodeURIComponent(sig)}`;
+      const fallbackUrl = `${url.origin}${relativeUrl}`;
       return json({
         ok: true,
         attachment: {
@@ -2330,8 +2331,8 @@ export default {
           attachmentId: cleanId,
           noteId: safeNoteId,
           publicUrl,
-          url: publicUrl,
-          fallbackUrl: `${url.origin}${relativeUrl}`,
+          url: fallbackUrl,
+          fallbackUrl: publicUrl,
           relativeUrl,
           r2ObjectKey: String(body.r2ObjectKey),
           fileSize: headObj.size,
@@ -2356,6 +2357,7 @@ export default {
       for (const r of res.results || []) {
         const sig = await signMediaKey(env, user.uid, r.id);
         const relativeUrl = `/api/attachments/${encodeURIComponent(r.id)}?sig=${encodeURIComponent(sig)}`;
+        const fallbackUrl = `${url.origin}${relativeUrl}`;
         const publicUrl = buildWorkerR2PublicUrl(env, r.r2_object_key);
         list.push({
           id: r.id,
@@ -2372,8 +2374,8 @@ export default {
           sourcePlatform: r.source_platform,
           isInTrash: Boolean(r.is_in_trash),
           publicUrl,
-          url: publicUrl,
-          fallbackUrl: `${url.origin}${relativeUrl}`,
+          url: fallbackUrl,
+          fallbackUrl: publicUrl,
           relativeUrl,
           thumbnailUrl: r.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
           createdAt: r.created_at,
