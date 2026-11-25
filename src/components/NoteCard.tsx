@@ -39,7 +39,7 @@ interface NoteCardProps {
   selectionActive: boolean;
   onToggleSelect: (id: string) => void;
   onOpen: (note: Note) => void;
-  onOpenSearchMatch?: (note: Note, target: SearchNavTarget, preserveLastIndex?: boolean) => void;
+  onOpenSearchMatch?: (note: Note, target: SearchNavTarget) => void;
   onTogglePin: (note: Note) => void;
   onChangeColor: (note: Note, hexColor: string) => void;
   onToggleArchive: (note: Note) => void;
@@ -153,7 +153,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
       return;
     }
     if (isSearching && onOpenSearchMatch && occurrences.length > 0) {
-      onOpenSearchMatch(note, occurrences[0], true);
+      onOpenSearchMatch(note, occurrences[0]);
       return;
     }
     onOpen(note);
@@ -336,14 +336,19 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                           {occ.contextLabel ? ` (${occ.contextLabel})` : ''}
                         </span>
                         {occ.hasMoreBefore && <span className="text-slate-400">…</span>}
-                        <HighlightedText
-                          text={snippetCopyText}
-                          query={trimmedQuery}
-                          detectLinks={occ.field !== 'label'}
-                          onCopyMatch={(matched) =>
-                            triggerCopy(matched, markRowKey, 'Highlighted word')
-                          }
-                        />
+                        <span>{occ.snippetPrefix}</span>
+                        <mark
+                          title="Click or tap to copy highlighted word"
+                          onClick={(e) => {
+                            if (hasActiveTextSelection()) return;
+                            e.stopPropagation();
+                            triggerCopy(occ.snippetMatch, markRowKey, 'Highlighted word');
+                          }}
+                          className="select-text cursor-pointer bg-yellow-300 dark:bg-yellow-400 text-slate-950 font-semibold rounded-xs px-0.5 hover:ring-2 hover:ring-amber-500/80"
+                        >
+                          {occ.snippetMatch}
+                        </mark>
+                        <span>{occ.snippetSuffix}</span>
                         {occ.hasMoreAfter && <span className="text-slate-400">…</span>}
                       </div>
 
@@ -412,13 +417,23 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                   {contentOccurrences[0].hasMoreBefore && (
                     <span className="text-slate-400">…</span>
                   )}
-                  <HighlightedText
-                    text={`${contentOccurrences[0].snippetPrefix}${contentOccurrences[0].snippetMatch}${contentOccurrences[0].snippetSuffix}`}
-                    query={trimmedQuery}
-                    onCopyMatch={(matched) =>
-                      triggerCopy(matched, 'single-mark', 'Highlighted word')
-                    }
-                  />
+                  <span>{contentOccurrences[0].snippetPrefix}</span>
+                  <mark
+                    title="Click or tap to copy highlighted word"
+                    onClick={(e) => {
+                      if (hasActiveTextSelection()) return;
+                      e.stopPropagation();
+                      triggerCopy(
+                        contentOccurrences[0].snippetMatch,
+                        'single-mark',
+                        'Highlighted word'
+                      );
+                    }}
+                    className="select-text cursor-pointer bg-yellow-300 dark:bg-yellow-400 text-slate-950 font-semibold rounded-xs px-0.5 hover:ring-2 hover:ring-amber-500/80"
+                  >
+                    {contentOccurrences[0].snippetMatch}
+                  </mark>
+                  <span>{contentOccurrences[0].snippetSuffix}</span>
                   {contentOccurrences[0].hasMoreAfter && (
                     <span className="text-slate-400">…</span>
                   )}
@@ -667,7 +682,6 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                     <HighlightedText
                       text={note.labels.join(' · ')}
                       query={trimmedQuery}
-                      detectLinks={false}
                       onCopyMatch={
                         isSearching
                           ? (matched) => triggerCopy(matched, 'label-mark', 'Label')

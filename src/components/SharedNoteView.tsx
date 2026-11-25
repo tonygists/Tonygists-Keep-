@@ -3,7 +3,6 @@ import { ArrowLeft, CheckSquare, Lock, Mic, Square } from 'lucide-react';
 import { api, isCloudHttpUri } from '../lib/api';
 import { getNoteColorClasses } from '../lib/colors';
 import type { Note } from '../types';
-import { HighlightedText } from './HighlightedText';
 
 interface SharedNoteViewProps {
   shareToken: string;
@@ -151,9 +150,7 @@ export const SharedNoteView: React.FC<SharedNoteViewProps> = ({
                 className="w-full bg-transparent font-display text-2xl font-bold focus:outline-none"
               />
             ) : (
-              <h1 className="font-display text-2xl font-bold select-text">
-                {note.title ? <HighlightedText text={note.title} query="" /> : 'Untitled note'}
-              </h1>
+              <h1 className="font-display text-2xl font-bold">{note.title || 'Untitled note'}</h1>
             )}
 
             {note.checklist.length > 0 ? (
@@ -178,8 +175,8 @@ export const SharedNoteView: React.FC<SharedNoteViewProps> = ({
                         <Square className="w-4 h-4 text-slate-500" />
                       )}
                     </button>
-                    <span className={`select-text ${item.isChecked ? 'line-through opacity-60 text-sm' : 'text-sm'}`}>
-                      <HighlightedText text={item.text} query="" />
+                    <span className={item.isChecked ? 'line-through opacity-60 text-sm' : 'text-sm'}>
+                      {item.text}
                     </span>
                   </div>
                 ))}
@@ -196,8 +193,8 @@ export const SharedNoteView: React.FC<SharedNoteViewProps> = ({
                 className="w-full bg-transparent text-sm sm:text-base focus:outline-none resize-y"
               />
             ) : (
-              <p className="text-sm sm:text-base whitespace-pre-wrap break-words leading-relaxed select-text">
-                <HighlightedText text={note.content} query="" />
+              <p className="text-sm sm:text-base whitespace-pre-wrap leading-relaxed">
+                {note.content}
               </p>
             )}
           </div>

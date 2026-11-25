@@ -167,7 +167,6 @@ export default function App() {
   const cleanedTrashOnBootRef = useRef(false);
   const reconciledNotesRef = useRef<Set<string>>(new Set());
   const verifiedPaystackRef = useRef<string | null>(null);
-  const activeMatchByNoteRef = useRef<Record<string, number>>({});
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -471,12 +470,9 @@ export default function App() {
     }
   }, [fbUser, preferences, notes, activeSection]);
 
-  // Reset pagination when filters change; clear remembered match indices when search clears
+  // Reset pagination when filters change
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-    if (!searchQuery.trim()) {
-      activeMatchByNoteRef.current = {};
-    }
   }, [activeSection, activeLabel, searchQuery, typeFilter]);
 
   // Combined labels list across preferences + live Firestore notes
@@ -933,30 +929,11 @@ export default function App() {
     setEditingNoteId(n.id);
   };
 
-  const handleOpenSearchMatch = (
-    n: Note,
-    target: SearchNavTarget,
-    preserveLastIndex = false
-  ) => {
+  const handleOpenSearchMatch = (n: Note, target: SearchNavTarget) => {
     setInitialEditorAction(null);
-    const key = `${searchQuery.trim().toLowerCase()}::${n.id}`;
-    const remembered = activeMatchByNoteRef.current[key];
-    setSearchNavTarget(
-      preserveLastIndex && remembered !== undefined
-        ? { ...target, occurrenceIndex: remembered }
-        : target
-    );
+    setSearchNavTarget(target);
     setEditingNoteId(n.id);
   };
-
-  const handleActiveMatchChange = useCallback(
-    (noteId: string, occurrenceIndex: number) => {
-      const q = searchQuery.trim().toLowerCase();
-      if (!q) return;
-      activeMatchByNoteRef.current[`${q}::${noteId}`] = occurrenceIndex;
-    },
-    [searchQuery]
-  );
 
   const isAdminUser = Boolean(
     entitlement.isAdmin ||
@@ -1351,7 +1328,6 @@ export default function App() {
           }}
           onCopyText={handleCopyText}
           onNativeCopy={() => showToast('Copied successfully!')}
-          onActiveMatchChange={handleActiveMatchChange}
           onRegisterFallback={(primary, fallback) =>
             setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
           }

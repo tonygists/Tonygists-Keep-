@@ -16,7 +16,6 @@ import {
   Crown,
   Download,
   Edit3,
-  ExternalLink,
   FileAudio,
   FileText,
   Highlighter,
@@ -49,7 +48,6 @@ import {
 } from '../lib/api';
 import { copyTextToClipboard, hasActiveTextSelection } from '../lib/clipboard';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
-import { detectUrlsInText } from '../lib/linkify';
 import { cacheMediaDataUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 import {
   enqueuePendingUpload,
@@ -59,7 +57,6 @@ import {
 } from '../lib/offlineAttachments';
 import {
   findNoteOccurrences,
-  findTextMatchRanges,
   splitTextWithHighlights,
   type SearchNavTarget,
 } from '../lib/searchMatch';
@@ -93,7 +90,6 @@ interface NoteEditorModalProps {
   onRequirePremium?: () => void;
   onCopyText?: (text: string, label?: string) => Promise<void> | void;
   onNativeCopy?: () => void;
-  onActiveMatchChange?: (noteId: string, occurrenceIndex: number) => void;
   onRegisterFallback?: (primaryUrl: string, fallbackUrl: string) => void;
   initialAction?: 'image' | 'drawing' | 'audio' | 'list' | null;
 }
@@ -114,7 +110,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   onRequirePremium,
   onCopyText,
   onNativeCopy,
-  onActiveMatchChange,
   onRegisterFallback,
   initialAction,
 }) => {
@@ -129,13 +124,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   );
   const [newItemText, setNewItemText] = useState('');
 
-  // Search highlight, hyperlink view & edit-mode states
-  const [isEditingTitle, setIsEditingTitle] = useState(
-    () => !isSearchActive && detectUrlsInText(note.title).length === 0
-  );
-  const [isEditingBody, setIsEditingBody] = useState(
-    () => !isSearchActive && (note.content.length === 0 || detectUrlsInText(note.content).length === 0)
-  );
+  // Search highlight & edit-mode states
+  const [isEditingTitle, setIsEditingTitle] = useState(!isSearchActive);
+  const [isEditingBody, setIsEditingBody] = useState(!isSearchActive);
   const [editingChecklistId, setEditingChecklistId] = useState<string | null>(null);
   const [activeOccurrenceIdx, setActiveOccurrenceIdx] = useState<number>(() =>
     searchTarget && searchTarget.noteId === note.id ? searchTarget.occurrenceIndex : 0
@@ -214,22 +205,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     [liveNote, isSearchActive, trimmedQuery]
   );
 
-  const effectiveActiveIdx =
-    noteOccurrences.length > 0
-      ? Math.min(Math.max(0, activeOccurrenceIdx), noteOccurrences.length - 1)
-      : 0;
-
-  const titleLinks = useMemo(() => detectUrlsInText(title), [title]);
-  const bodyLinks = useMemo(() => detectUrlsInText(content), [content]);
-  const uniqueBodyLinks = useMemo(() => {
-    const seen = new Set<string>();
-    return bodyLinks.filter((link) => {
-      if (seen.has(link.href)) return false;
-      seen.add(link.href);
-      return true;
-    });
-  }, [bodyLinks]);
-
   const occurrenceOffsets = useMemo(() => {
     if (!isSearchActive) {
       return {
@@ -249,12 +224,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     const contentOffset = cursor;
     cursor += countMatches(content);
 
-    const orderedChecklist = [
-      ...checklist.filter((item) => !item.isChecked),
-      ...checklist.filter((item) => item.isChecked),
-    ];
     const checklistMap = new Map<string, number>();
-    for (const item of orderedChecklist) {
+    for (const item of checklist) {
       checklistMap.set(item.id, cursor);
       cursor += countMatches(item.text);
     }
@@ -273,7 +244,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     };
   }, [isSearchActive, trimmedQuery, title, content, checklist, note.labels]);
 
-  // Reset draft & reconcile attachments when opening a different note
+  // Reset search/edit state whenever opening a different note or search target
   useEffect(() => {
     setTitle(note.title);
     setContent(note.content);
@@ -285,8 +256,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setAudioOpen(initialAction === 'audio' && entitlement.hasPremiumAccess);
     hasAutoTriggeredImageRef.current = false;
 
-    const hasTitleLinks = detectUrlsInText(note.title).length > 0;
-    const hasBodyLinks = detectUrlsInText(note.content).length > 0;
     if (isSearchActive) {
       const targetIdx =
         searchTarget && searchTarget.noteId === note.id
@@ -297,8 +266,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setIsEditingBody(false);
     } else {
       setActiveOccurrenceIdx(0);
-      setIsEditingTitle(!hasTitleLinks);
-      setIsEditingBody(note.content.length === 0 || !hasBodyLinks);
+      setIsEditingTitle(true);
+      setIsEditingBody(true);
     }
 
     let cancelled = false;
@@ -439,33 +408,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     container.scrollTo({ top: desiredTop, behavior: 'smooth' });
   }, []);
 
-  // Keep active occurrence index bounded and persisted during active search
-  useEffect(() => {
-    if (!isSearchActive) return;
-    if (noteOccurrences.length > 0 && activeOccurrenceIdx >= noteOccurrences.length) {
-      setActiveOccurrenceIdx(noteOccurrences.length - 1);
-    }
-  }, [isSearchActive, noteOccurrences.length, activeOccurrenceIdx]);
-
-  useEffect(() => {
-    if (isSearchActive && noteOccurrences.length > 0) {
-      onActiveMatchChange?.(note.id, effectiveActiveIdx);
-    }
-  }, [isSearchActive, note.id, effectiveActiveIdx, noteOccurrences.length, onActiveMatchChange]);
-
-  // Auto-size body textarea to keep mirror backdrop and scroll container aligned 1:1
-  useEffect(() => {
-    const el = contentRef.current;
-    if (!el || !isEditingBody || isListMode) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.max(180, el.scrollHeight)}px`;
-  }, [content, isEditingBody, isListMode]);
-
   // Scroll reliably to the active search match after render & layout settle
   useEffect(() => {
     if (!isSearchActive || noteOccurrences.length === 0) return;
 
-    const clampedIdx = effectiveActiveIdx;
+    const clampedIdx = Math.min(activeOccurrenceIdx, noteOccurrences.length - 1);
     let cancelled = false;
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
@@ -487,7 +434,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   }, [
     note.id,
     isSearchActive,
-    effectiveActiveIdx,
+    activeOccurrenceIdx,
     noteOccurrences.length,
     isEditingBody,
     isEditingTitle,
@@ -1263,7 +1210,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
                 Match{' '}
                 <span className="font-semibold tabular-nums">
-                  {effectiveActiveIdx + 1} of {noteOccurrences.length}
+                  {Math.min(activeOccurrenceIdx + 1, noteOccurrences.length)} of{' '}
+                  {noteOccurrences.length}
                 </span>{' '}
                 for &ldquo;{trimmedQuery}&rdquo;
               </span>
@@ -1272,7 +1220,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
-                onClick={() => jumpToOccurrence(effectiveActiveIdx - 1)}
+                onClick={() => jumpToOccurrence(activeOccurrenceIdx - 1)}
                 title="Previous match"
                 aria-label="Previous match"
                 className="p-1.5 rounded-lg hover:bg-yellow-200/70 dark:hover:bg-yellow-900/50 text-slate-700 dark:text-slate-200"
@@ -1281,7 +1229,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => jumpToOccurrence(effectiveActiveIdx + 1)}
+                onClick={() => jumpToOccurrence(activeOccurrenceIdx + 1)}
                 title="Next match"
                 aria-label="Next match"
                 className="p-1.5 rounded-lg hover:bg-yellow-200/70 dark:hover:bg-yellow-900/50 text-slate-700 dark:text-slate-200"
@@ -1289,7 +1237,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 <ChevronDown className="w-4 h-4" />
               </button>
               {(() => {
-                const currentOcc = noteOccurrences[effectiveActiveIdx];
+                const currentOcc =
+                  noteOccurrences[Math.min(activeOccurrenceIdx, noteOccurrences.length - 1)];
                 if (!currentOcc) return null;
                 return (
                   <>
@@ -1436,7 +1385,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         alt={isDrawing ? 'Drawing attachment' : 'Image attachment'}
                         onLoad={() => {
                           if (isSearchActive && noteOccurrences.length > 0) {
-                            scrollToOccurrence(effectiveActiveIdx);
+                            scrollToOccurrence(activeOccurrenceIdx);
                           }
                         }}
                         onClick={() => setLightboxUrl(uri)}
@@ -1662,8 +1611,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             </div>
           )}
 
-          {/* Title (highlighted & linkified when viewing/searching; tap non-link text to edit) */}
-          {(isSearchActive || titleLinks.length > 0) && !isEditingTitle && title ? (
+          {/* Title (highlighted in search mode; tap to edit) */}
+          {isSearchActive && !isEditingTitle && title ? (
             <h2
               role="button"
               tabIndex={0}
@@ -1679,23 +1628,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   requestAnimationFrame(() => titleInputRef.current?.focus());
                 }
               }}
-              title={
-                isSearchActive
-                  ? 'Click highlighted word to copy, or click text to edit'
-                  : 'Click link to open, or click text to edit'
-              }
+              title="Click highlighted word to copy, or click title to edit"
               className="w-full font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white cursor-text break-words select-text"
             >
               <HighlightedText
                 text={title}
                 query={trimmedQuery}
                 occurrenceOffset={occurrenceOffsets.title}
-                activeOccurrenceIndex={effectiveActiveIdx}
-                onCopyMatch={
-                  isSearchActive
-                    ? (matched) => handleEditorCopy(matched, 'ed-title-mark', 'Highlighted word')
-                    : undefined
-                }
+                activeOccurrenceIndex={activeOccurrenceIdx}
+                onCopyMatch={(matched) => handleEditorCopy(matched, 'ed-title-mark', 'Highlighted word')}
               />
             </h2>
           ) : (
@@ -1705,14 +1646,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               value={title}
               onChange={(e) => handleTitleChange(e.target.value)}
               onBlur={() => {
-                if (isSearchActive || titleLinks.length > 0) setIsEditingTitle(false);
+                if (isSearchActive) setIsEditingTitle(false);
               }}
               placeholder="Title"
               className="w-full bg-transparent font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
             />
           )}
 
-          {/* Complete Original Body (highlighted + clickable links view; tap to edit) OR Checklist */}
+          {/* Complete Original Body (highlighted view during search navigation; tap to edit) OR Checklist */}
           {!isListMode ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2 pb-1 border-b border-black/5 dark:border-white/10">
@@ -1737,39 +1678,22 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </button>
                 </div>
 
-                {(isSearchActive || bodyLinks.length > 0) && content && (
+                {isSearchActive && !isEditingBody && content && (
                   <button
                     type="button"
                     onClick={() => {
-                      if (isEditingBody) {
-                        setIsEditingBody(false);
-                      } else {
-                        setIsEditingBody(true);
-                        requestAnimationFrame(() => contentRef.current?.focus());
-                      }
+                      setIsEditingBody(true);
+                      requestAnimationFrame(() => contentRef.current?.focus());
                     }}
                     className="px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-xs font-medium text-purple-700 dark:text-purple-300 flex items-center gap-1"
                   >
-                    {isEditingBody ? (
-                      <>
-                        {isSearchActive ? (
-                          <Highlighter className="w-3.5 h-3.5 text-orange-500" />
-                        ) : (
-                          <ExternalLink className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        )}
-                        {isSearchActive ? 'Show highlights' : 'View clickable links'}
-                      </>
-                    ) : (
-                      <>
-                        <Edit3 className="w-3.5 h-3.5" />
-                        Edit note
-                      </>
-                    )}
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Tap text to edit
                   </button>
                 )}
               </div>
 
-              {(isSearchActive || bodyLinks.length > 0) && !isEditingBody && content ? (
+              {isSearchActive && !isEditingBody && content ? (
                 <div
                   role="button"
                   tabIndex={0}
@@ -1790,117 +1714,26 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     text={content}
                     query={trimmedQuery}
                     occurrenceOffset={occurrenceOffsets.content}
-                    activeOccurrenceIndex={effectiveActiveIdx}
-                    onCopyMatch={
-                      isSearchActive
-                        ? (matched) => handleEditorCopy(matched, 'ed-body-mark', 'Highlighted word')
-                        : undefined
-                    }
+                    activeOccurrenceIndex={activeOccurrenceIdx}
+                    onCopyMatch={(matched) => handleEditorCopy(matched, 'ed-body-mark', 'Highlighted word')}
                   />
                 </div>
               ) : (
-                <div className="space-y-2">
-                  <div className="relative">
-                    {isSearchActive && content && (
-                      <div
-                        aria-hidden="true"
-                        className="pointer-events-none select-none w-full min-h-[180px] p-0 border-0 font-sans text-sm sm:text-base text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words leading-relaxed overflow-hidden"
-                      >
-                        {(() => {
-                          const ranges = findTextMatchRanges(content, trimmedQuery);
-                          if (ranges.length === 0) return content;
-                          const nodes: React.ReactNode[] = [];
-                          let cursor = 0;
-                          for (const r of ranges) {
-                            if (r.start > cursor) {
-                              nodes.push(
-                                <React.Fragment key={`bg-t-${cursor}`}>
-                                  {content.slice(cursor, r.start)}
-                                </React.Fragment>
-                              );
-                            }
-                            const gIdx = occurrenceOffsets.content + r.matchIndex;
-                            const isActive = gIdx === effectiveActiveIdx;
-                            nodes.push(
-                              <mark
-                                key={`bg-m-${r.start}`}
-                                data-note-occurrence={gIdx}
-                                className={
-                                  isActive
-                                    ? 'bg-amber-300 dark:bg-amber-400 text-slate-950'
-                                    : 'bg-yellow-200 dark:bg-yellow-300 text-slate-950'
-                                }
-                              >
-                                {content.slice(r.start, r.end)}
-                              </mark>
-                            );
-                            cursor = r.end;
-                          }
-                          if (cursor < content.length) {
-                            nodes.push(
-                              <React.Fragment key={`bg-t-${cursor}`}>
-                                {content.slice(cursor)}
-                              </React.Fragment>
-                            );
-                          }
-                          if (content.endsWith('\n')) {
-                            nodes.push('\u200b');
-                          }
-                          return nodes;
-                        })()}
-                      </div>
-                    )}
-                    <textarea
-                      ref={contentRef}
-                      value={content}
-                      onChange={(e) => handleContentChange(e.target.value)}
-                      placeholder="Note"
-                      rows={8}
-                      className={`${
-                        isSearchActive && content
-                          ? 'absolute inset-0 h-full text-transparent caret-slate-900 dark:caret-white selection:bg-blue-500/25 overflow-hidden resize-none'
-                          : 'relative min-h-[180px] text-slate-800 dark:text-slate-100 resize-y'
-                      } w-full p-0 border-0 font-sans bg-transparent text-sm sm:text-base placeholder:text-slate-400 leading-relaxed focus:outline-none`}
-                    />
-                  </div>
-
-                  {uniqueBodyLinks.length > 0 && (
-                    <div className="rounded-xl bg-black/5 dark:bg-white/10 px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
-                      <span className="font-semibold text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 shrink-0">
-                        <ExternalLink className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        Detected {uniqueBodyLinks.length === 1 ? 'link' : 'links'}:
-                      </span>
-                      {uniqueBodyLinks.map((link) => (
-                        <a
-                          key={link.href}
-                          href={link.href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => {
-                            if (hasActiveTextSelection()) {
-                              e.preventDefault();
-                              return;
-                            }
-                            e.stopPropagation();
-                          }}
-                          className="text-blue-700 dark:text-blue-400 underline underline-offset-2 hover:text-blue-800 dark:hover:text-blue-300 break-all"
-                        >
-                          {link.rawUrl}
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <textarea
+                  ref={contentRef}
+                  value={content}
+                  onChange={(e) => handleContentChange(e.target.value)}
+                  placeholder="Note"
+                  rows={8}
+                  className="w-full min-h-[180px] bg-transparent text-sm sm:text-base text-slate-800 dark:text-slate-100 placeholder:text-slate-400 leading-relaxed focus:outline-none resize-y"
+                />
               )}
             </div>
           ) : (
             <div ref={checklistContainerRef} className="space-y-2">
               {uncheckedItems.map((item) => {
                 const idx = checklist.findIndex((c) => c.id === item.id);
-                const itemHasLinks = detectUrlsInText(item.text).length > 0;
-                const isEditingItem =
-                  editingChecklistId === item.id ||
-                  (!isSearchActive && !itemHasLinks);
+                const isEditingItem = !isSearchActive || editingChecklistId === item.id;
                 return (
                   <div key={item.id} className="flex items-center gap-2 group">
                     <button
@@ -1917,11 +1750,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         data-checklist-id={item.id}
                         value={item.text}
                         placeholder="List item"
-                        autoFocus={editingChecklistId === item.id}
+                        autoFocus={isSearchActive && editingChecklistId === item.id}
                         onBlur={() => {
-                          if (isSearchActive || detectUrlsInText(item.text).length > 0) {
-                            setEditingChecklistId(null);
-                          }
+                          if (isSearchActive) setEditingChecklistId(null);
                         }}
                         onChange={(e) => handleUpdateItemText(item.id, e.target.value)}
                         onKeyDown={(e) => {
@@ -1972,12 +1803,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                           text={item.text || 'Empty item'}
                           query={trimmedQuery}
                           occurrenceOffset={occurrenceOffsets.checklist.get(item.id)}
-                          activeOccurrenceIndex={effectiveActiveIdx}
-                          onCopyMatch={
-                            isSearchActive
-                              ? (matched) =>
-                                  handleEditorCopy(matched, `ed-cl-${item.id}`, 'Highlighted word')
-                              : undefined
+                          activeOccurrenceIndex={activeOccurrenceIdx}
+                          onCopyMatch={(matched) =>
+                            handleEditorCopy(matched, `ed-cl-${item.id}`, 'Highlighted word')
                           }
                         />
                       </div>
@@ -2068,16 +1896,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                           text={item.text}
                           query={trimmedQuery}
                           occurrenceOffset={occurrenceOffsets.checklist.get(item.id)}
-                          activeOccurrenceIndex={effectiveActiveIdx}
-                          onCopyMatch={
-                            isSearchActive
-                              ? (matched) =>
-                                  handleEditorCopy(
-                                    matched,
-                                    `ed-cl-done-${item.id}`,
-                                    'Highlighted word'
-                                  )
-                              : undefined
+                          activeOccurrenceIndex={activeOccurrenceIdx}
+                          onCopyMatch={(matched) =>
+                            handleEditorCopy(matched, `ed-cl-done-${item.id}`, 'Highlighted word')
                           }
                         />
                       </span>
@@ -2114,13 +1935,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         text={lbl}
                         query={trimmedQuery}
                         occurrenceOffset={occurrenceOffsets.labels.get(lbl)}
-                        activeOccurrenceIndex={effectiveActiveIdx}
-                        detectLinks={false}
-                        onCopyMatch={
-                          isSearchActive
-                            ? (matched) =>
-                                handleEditorCopy(matched, `ed-lbl-${lbl}`, 'Highlighted label')
-                            : undefined
+                        activeOccurrenceIndex={activeOccurrenceIdx}
+                        onCopyMatch={(matched) =>
+                          handleEditorCopy(matched, `ed-lbl-${lbl}`, 'Highlighted label')
                         }
                       />
                     </React.Fragment>
