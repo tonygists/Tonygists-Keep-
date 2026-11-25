@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Globe, Lock, ShieldOff, Users, X } from 'lucide-react';
 import { api } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import type { Note, ShareInfo } from '../types';
 
 interface ShareNoteModalProps {
@@ -80,9 +81,13 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
 
   const handleCopy = async () => {
     if (!shareUrl) return;
-    await navigator.clipboard.writeText(shareUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    const res = await copyTextToClipboard(shareUrl);
+    if (res.ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } else {
+      setError(res.error || 'Unable to copy share link automatically. Please copy it manually.');
+    }
   };
 
   return (

@@ -672,6 +672,9 @@ export default {
 
     // ---------- PUBLIC ANDROID APP CONFIG & DOWNLOAD ----------
     if ((pathname === '/api/android-app' || pathname === '/api/public/apk') && request.method === 'GET') {
+      if (!env.DB) {
+        return json({ active: false, config: null, release: null }, 200, { 'Cache-Control': 'no-store' });
+      }
       const cfg = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
       const valid =
         cfg &&
@@ -720,6 +723,9 @@ export default {
     }
 
     if ((pathname === '/api/android-app/download' || pathname === '/api/download/apk') && request.method === 'GET') {
+      if (!env.DB) {
+        return json({ error: 'Tonygists Keep Android download is currently unavailable.' }, 404);
+      }
       const cfg = await env.DB.prepare('SELECT * FROM android_app_config WHERE id = ?').bind('active').first<any>();
       if (!cfg || !cfg.is_active) {
         return json({ error: 'Tonygists Keep Android download is currently unavailable.' }, 404);
@@ -738,6 +744,9 @@ export default {
       if (!cfg.r2_object_key) {
         return json({ error: 'No APK file configured.' }, 404);
       }
+      if (!r2Bucket) {
+        return json({ error: 'Cloudflare R2 storage binding is not configured.' }, 503);
+      }
 
       const rangeHeader = request.headers.get('Range');
       let r2Obj: R2ObjectBody | null = null;
@@ -747,7 +756,7 @@ export default {
       if (rangeHeader) {
         const match = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
         if (match) {
-          const headObj = await env.APK_BUCKET.get(cfg.r2_object_key, { range: { offset: 0, length: 1 } });
+          const headObj = await r2Bucket.get(cfg.r2_object_key, { range: { offset: 0, length: 1 } });
           if (!headObj) return json({ error: 'APK file not found in R2 storage.' }, 404);
           const totalSize = headObj.size;
           const start = parseInt(match[1], 10);
@@ -756,7 +765,7 @@ export default {
             return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${totalSize}` } });
           }
           const len = end - start + 1;
-          r2Obj = await env.APK_BUCKET.get(cfg.r2_object_key, { range: { offset: start, length: len } });
+          r2Obj = await r2Bucket.get(cfg.r2_object_key, { range: { offset: start, length: len } });
           status = 206;
           headers.set('Content-Range', `bytes ${start}-${end}/${totalSize}`);
           headers.set('Content-Length', String(len));
@@ -765,7 +774,7 @@ export default {
       }
 
       if (!r2Obj) {
-        r2Obj = await env.APK_BUCKET.get(cfg.r2_object_key);
+        r2Obj = await r2Bucket.get(cfg.r2_object_key);
         if (!r2Obj) return json({ error: 'APK file not found in R2 storage.' }, 404);
         headers.set('Content-Length', String(r2Obj.size));
         await recordDownload(request, env.DB, cfg, r2Obj.size);
@@ -783,6 +792,11 @@ export default {
 
     // ---------- PUBLIC HOMEPAGE PROMOTIONS & REDIRECT ----------
     if (pathname === '/api/public/promotion' && request.method === 'GET') {
+      if (!env.DB) {
+        return json({ promotion: null, active: false, config: null }, 200, {
+          'Cache-Control': 'no-store',
+        });
+      }
       let row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>();
       if (!row) {
         const now = Date.now();
@@ -824,8 +838,12 @@ export default {
     }
 
     if (pathname === '/api/promotions/click' && request.method === 'GET') {
-      const row = await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>().catch(() => null);
-      await env.DB.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run().catch(() => {});
+      const row = env.DB
+        ? await env.DB.prepare("SELECT * FROM homepage_promotions WHERE id = 'active'").first<any>().catch(() => null)
+        : null;
+      if (env.DB) {
+        await env.DB.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run().catch(() => {});
+      }
       const targetUrl = row?.download_url || 'https://appstore.tonygists.name.ng/app/keep';
       return new Response(null, {
         status: 302,
@@ -834,14 +852,17 @@ export default {
     }
 
     if (pathname === '/api/promotions/click' && request.method === 'POST') {
-      await env.DB.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run().catch(() => {});
+      if (env.DB) {
+        await env.DB.prepare("UPDATE homepage_promotions SET clicks_count = clicks_count + 1 WHERE id = 'active'").run().catch(() => {});
+      }
       return json({ ok: true }, 200, { 'Cache-Control': 'no-store' });
     }
 
     if (pathname.startsWith('/api/promotions/image/') && request.method === 'GET') {
+      if (!r2Bucket) return json({ error: 'Promotion image storage is unavailable' }, 404);
       const filename = pathname.replace('/api/promotions/image/', '').split('/')[0];
       const key = `promotions/${filename}`;
-      const obj = await env.APK_BUCKET.get(key);
+      const obj = await r2Bucket.get(key);
       if (!obj) return json({ error: 'Promotion image not found' }, 404);
       return new Response(obj.body, {
         status: 200,
@@ -2663,6 +2684,9 @@ export default {
     // ---------- PREFERENCES ----------
     if (pathname === '/api/preferences') {
       if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) {
+        return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
+      }
       if (request.method === 'GET') {
         let row = await env.DB.prepare('SELECT * FROM user_preferences WHERE uid = ?').bind(user.uid).first<any>();
         const now = Date.now();

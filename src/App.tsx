@@ -31,6 +31,7 @@ import { SignInView } from './components/SignInView';
 import { TopSearchBar } from './components/TopSearchBar';
 import { api, isCloudHttpUri, isLocalDeviceUri } from './lib/api';
 import { copyTextToClipboard } from './lib/clipboard';
+import { safeRandomId } from './lib/id';
 import {
   firebaseAuth,
   signInWithGoogleIdentity,
@@ -66,10 +67,27 @@ const DEFAULT_LABELS = ['Personal', 'Work', 'Ideas', 'Shopping'];
 const PAGE_SIZE = 60;
 
 export default function App() {
-  const sharedToken = useMemo(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('shared');
+  const initialUrlState = useMemo(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const secParam = params.get('section');
+      const section: NavSection =
+        secParam === 'reminders' || secParam === 'archive' || secParam === 'trash' || secParam === 'label'
+          ? secParam
+          : 'notes';
+      const label = section === 'label' ? params.get('label') || '' : '';
+      const modal = params.get('modal') || '';
+      return {
+        shared: params.get('shared'),
+        section,
+        label,
+        modal,
+      };
+    } catch {
+      return { shared: null, section: 'notes' as NavSection, label: '', modal: '' };
+    }
   }, []);
+  const sharedToken = initialUrlState.shared;
 
   const [authLoading, setAuthLoading] = useState(true);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -118,8 +136,8 @@ export default function App() {
 
   // Workspace UI state
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [activeSection, setActiveSection] = useState<NavSection>('notes');
-  const [activeLabel, setActiveLabel] = useState('');
+  const [activeSection, setActiveSection] = useState<NavSection>(initialUrlState.section);
+  const [activeLabel, setActiveLabel] = useState(initialUrlState.label);
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<SearchTypeFilter>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -138,12 +156,18 @@ export default function App() {
   const [initialEditorAction, setInitialEditorAction] = useState<
     'image' | 'drawing' | 'audio' | 'list' | null
   >(null);
-  const [editLabelsOpen, setEditLabelsOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [aboutOpen, setAboutOpen] = useState(false);
-  const [adminApkOpen, setAdminApkOpen] = useState(false);
-  const [adminPromoOpen, setAdminPromoOpen] = useState(false);
-  const [premiumModalOpen, setPremiumModalOpen] = useState(false);
+  const [editLabelsOpen, setEditLabelsOpen] = useState(initialUrlState.modal === 'edit-labels');
+  const [settingsOpen, setSettingsOpen] = useState(initialUrlState.modal === 'settings');
+  const [aboutOpen, setAboutOpen] = useState(initialUrlState.modal === 'about');
+  const [adminApkOpen, setAdminApkOpen] = useState(
+    initialUrlState.modal === 'android-app-download-management'
+  );
+  const [adminPromoOpen, setAdminPromoOpen] = useState(
+    initialUrlState.modal === 'homepage-promotions'
+  );
+  const [premiumModalOpen, setPremiumModalOpen] = useState(
+    initialUrlState.modal === 'premium-access'
+  );
   const [premiumInitialTab, setPremiumInitialTab] = useState<'upgrade' | 'pin'>('upgrade');
   const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
@@ -158,7 +182,9 @@ export default function App() {
   // Sync & connectivity state
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const [isSyncing, setIsSyncing] = useState(false);
-  const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
   const [sharingOverride, setSharingOverride] = useState<string | null>(sharedToken);
 
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
@@ -198,17 +224,22 @@ export default function App() {
   useEffect(() => {
     const mode = preferences?.theme || 'system';
     const root = document.documentElement;
+    const hasMatchMedia = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
     const apply = () => {
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const prefersDark = hasMatchMedia
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+        : false;
       const shouldDark = mode === 'dark' || (mode === 'system' && prefersDark);
       root.classList.toggle('dark', shouldDark);
     };
     apply();
 
-    if (mode === 'system') {
+    if (mode === 'system' && hasMatchMedia) {
       const mql = window.matchMedia('(prefers-color-scheme: dark)');
-      mql.addEventListener('change', apply);
-      return () => mql.removeEventListener('change', apply);
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', apply);
+        return () => mql.removeEventListener('change', apply);
+      }
     }
   }, [preferences?.theme]);
 
@@ -230,23 +261,53 @@ export default function App() {
     };
   }, []);
 
-  // Firebase Auth listener
+  // Firebase Auth listener with timeout and error fallback so loading never hangs indefinitely
   useEffect(() => {
-    const unsub = onAuthStateChanged(firebaseAuth, (user) => {
-      setFbUser(user);
+    if (!firebaseAuth) {
+      setAuthError('Authentication service could not initialize in this browser. Please refresh or try another browser.');
       setAuthLoading(false);
-      if (!user) {
-        setNotes([]);
-        setPreferences(null);
-        setSharesMap({});
-        setBackendAccess(null);
-        setAttachmentFallbacks({});
-        setEditingNoteId(null);
-        cleanedTrashOnBootRef.current = false;
-        reconciledNotesRef.current.clear();
+      return;
+    }
+
+    let resolved = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        setAuthLoading(false);
       }
-    });
-    return () => unsub();
+    }, 8000);
+
+    const unsub = onAuthStateChanged(
+      firebaseAuth,
+      (user) => {
+        resolved = true;
+        window.clearTimeout(timeoutId);
+        setFbUser(user);
+        setAuthLoading(false);
+        if (!user) {
+          setNotes([]);
+          setPreferences(null);
+          setSharesMap({});
+          setBackendAccess(null);
+          setAttachmentFallbacks({});
+          setEditingNoteId(null);
+          cleanedTrashOnBootRef.current = false;
+          reconciledNotesRef.current.clear();
+        }
+      },
+      (err) => {
+        resolved = true;
+        window.clearTimeout(timeoutId);
+        console.error('Firebase Auth state listener error:', err);
+        setAuthError('Unable to verify sign-in status. You can sign in again below.');
+        setAuthLoading(false);
+      }
+    );
+
+    return () => {
+      window.clearTimeout(timeoutId);
+      unsub();
+    };
   }, []);
 
   // Real-time Firestore notes & entitlement subscriptions + companion preferences/shares/billing
@@ -564,7 +625,7 @@ export default function App() {
       setPremiumModalOpen(true);
       return;
     }
-    const noteId = crypto.randomUUID();
+    const noteId = safeRandomId();
     const initialLabels =
       activeSection === 'label' && activeLabel ? [activeLabel] : [];
     const now = Date.now();
@@ -657,6 +718,15 @@ export default function App() {
       }
     },
     [flushPatch]
+  );
+
+  const handleActiveMatchChange = useCallback(
+    (noteId: string, occurrenceIndex: number) => {
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return;
+      activeMatchByNoteRef.current[`${q}::${noteId}`] = occurrenceIndex;
+    },
+    [searchQuery]
   );
 
   const handleCloseEditor = async () => {
@@ -948,15 +1018,6 @@ export default function App() {
     );
     setEditingNoteId(n.id);
   };
-
-  const handleActiveMatchChange = useCallback(
-    (noteId: string, occurrenceIndex: number) => {
-      const q = searchQuery.trim().toLowerCase();
-      if (!q) return;
-      activeMatchByNoteRef.current[`${q}::${noteId}`] = occurrenceIndex;
-    },
-    [searchQuery]
-  );
 
   const isAdminUser = Boolean(
     entitlement.isAdmin ||

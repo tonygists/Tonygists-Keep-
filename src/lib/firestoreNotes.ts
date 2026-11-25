@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import type { ChecklistItem, EntitlementState, Note } from '../types';
 import { normalizeHexColor } from './colors';
+import { safeRandomId } from './id';
 import { androidDb, db, defaultDb, handleFirestoreError, OperationType } from './firebase';
 
 function toEpochMs(value: unknown, fallback = Date.now()): number {
@@ -398,7 +399,7 @@ export async function createNoteInFirestore(
   uid: string,
   initial: Partial<Note> & { id?: string } = {}
 ): Promise<string> {
-  const noteId = initial.id || crypto.randomUUID();
+  const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
 
   const payload = {

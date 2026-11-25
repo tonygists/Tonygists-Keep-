@@ -18,7 +18,14 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-export const firebaseAuth = getAuth(app);
+
+let resolvedAuth: ReturnType<typeof getAuth> | null = null;
+try {
+  resolvedAuth = getAuth(app);
+} catch (err) {
+  console.error('Firebase Auth initialization warning:', err);
+}
+export const firebaseAuth = resolvedAuth as ReturnType<typeof getAuth>;
 
 export const ANDROID_FIRESTORE_DB_ID =
   (firebaseConfig as any).firestoreDatabaseId ||
@@ -53,7 +60,9 @@ async function testFirestoreConnection() {
     // Non-blocking connectivity check
   }
 }
-testFirestoreConnection();
+if (typeof window !== 'undefined') {
+  testFirestoreConnection();
+}
 
 export enum OperationType {
   CREATE = 'create',

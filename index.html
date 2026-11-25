@@ -18,7 +18,33 @@
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Montserrat:ital,wght@0,400..900;1,400..900&family=Plus+Jakarta+Sans:wght@500;600;700&family=Poppins:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-[#F8F9FA] text-slate-900 dark:bg-[#121318] dark:text-slate-100 antialiased selection:bg-purple-200 dark:selection:bg-purple-800/60">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="initial-boot-loader"
+        style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:'DM Sans',system-ui,-apple-system,sans-serif;"
+      >
+        <div style="display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;">
+          <img
+            src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
+            alt="Tonygists Keep"
+            width="48"
+            height="48"
+            style="width:48px;height:48px;border-radius:16px;object-fit:cover;box-shadow:0 2px 8px rgba(0,0,0,0.08);"
+          />
+          <span style="font-size:14px;color:#64748b;font-weight:500;">
+            Loading Tonygists Keep...
+          </span>
+        </div>
+      </div>
+    </div>
+    <noscript>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;text-align:center;">
+        <div>
+          <h1 style="font-size:20px;font-weight:700;margin-bottom:8px;">JavaScript is required</h1>
+          <p style="font-size:14px;color:#64748b;">Please enable JavaScript in your browser to use Tonygists Keep.</p>
+        </div>
+      </div>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

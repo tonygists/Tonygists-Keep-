@@ -49,6 +49,7 @@ import {
 } from '../lib/api';
 import { copyTextToClipboard, hasActiveTextSelection } from '../lib/clipboard';
 import { getNoteColorClasses, KEEP_COLORS, normalizeHexColor } from '../lib/colors';
+import { safeRandomId } from '../lib/id';
 import { detectUrlsInText } from '../lib/linkify';
 import { cacheMediaDataUrl, resolveWebMediaUrl } from '../lib/mediaCache';
 import {
@@ -398,7 +399,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if (pendingText) {
       const next: ChecklistItem[] = [
         ...checklist,
-        { id: crypto.randomUUID(), text: pendingText, isChecked: false },
+        { id: safeRandomId(), text: pendingText, isChecked: false },
       ];
       setChecklist(next);
       setNewItemText('');
@@ -568,7 +569,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     const next: ChecklistItem[] = [
       ...checklist,
       {
-        id: crypto.randomUUID(),
+        id: safeRandomId(),
         text,
         isChecked: false,
       },
@@ -616,7 +617,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         checklist.length > 0
           ? checklist
           : lines.map((line) => ({
-              id: crypto.randomUUID(),
+              id: safeRandomId(),
               text: line,
               isChecked: false,
             }));
@@ -628,7 +629,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setIsListMode(false);
       setIsEditingBody(true);
       const allItems = newItemText.trim()
-        ? [...checklist, { id: crypto.randomUUID(), text: newItemText.trim(), isChecked: false }]
+        ? [...checklist, { id: safeRandomId(), text: newItemText.trim(), isChecked: false }]
         : checklist;
       setNewItemText('');
       const plain = allItems.map((i) => i.text).filter(Boolean).join('\n');
@@ -795,7 +796,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       for (const file of Array.from(files)) {
         if (file.size === 0) continue;
         const compressed = await compressImageFile(file);
-        const attachmentId = crypto.randomUUID();
+        const attachmentId = safeRandomId();
         const record: PendingUploadRecord = {
           id: attachmentId,
           noteId: note.id,
@@ -851,7 +852,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setUploadStatusText(replacingUri ? 'Updating drawing...' : 'Uploading drawing...');
     try {
       const thumbInfo = await createImageThumbnail(dataUrl);
-      const attachmentId = crypto.randomUUID();
+      const attachmentId = safeRandomId();
 
       if (!navigator.onLine) {
         const record: PendingUploadRecord = {
@@ -947,7 +948,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               ? 'wav'
               : 'webm';
       const filename = customFilename || `voice-memo-${Date.now()}.${ext}`;
-      const attachmentId = crypto.randomUUID();
+      const attachmentId = safeRandomId();
 
       if (!navigator.onLine) {
         const record: PendingUploadRecord = {
@@ -1024,7 +1025,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           throw new Error(`${file.name} exceeds the 20 MB audio upload limit.`);
         }
         const base64Data = await blobToBase64(file);
-        const attachmentId = crypto.randomUUID();
+        const attachmentId = safeRandomId();
         const record: PendingUploadRecord = {
           id: attachmentId,
           noteId: note.id,
@@ -1927,7 +1928,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
                             e.preventDefault();
-                            const newId = crypto.randomUUID();
+                            const newId = safeRandomId();
                             const copy = [...checklist];
                             copy.splice(idx + 1, 0, { id: newId, text: '', isChecked: false });
                             commitChecklist(copy, true);
