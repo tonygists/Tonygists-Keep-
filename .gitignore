@@ -6,9 +6,3 @@ coverage/
 *.log
 .env*
 !.env.example
-data/
-*.db
-*.db-shm
-*.db-wal
-.aistudio/
-.wrangler/
