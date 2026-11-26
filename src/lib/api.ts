@@ -985,12 +985,32 @@ export function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+export function inferAudioMimeType(filename: string, rawMime?: string): string {
+  const cleanRaw = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  if (cleanRaw && cleanRaw !== 'application/octet-stream' && cleanRaw.startsWith('audio/')) {
+    return cleanRaw;
+  }
+  const lowerName = String(filename || '').toLowerCase();
+  if (lowerName.endsWith('.mp3')) return 'audio/mpeg';
+  if (lowerName.endsWith('.m4a') || lowerName.endsWith('.mp4')) return 'audio/mp4';
+  if (lowerName.endsWith('.aac')) return 'audio/aac';
+  if (lowerName.endsWith('.wav')) return 'audio/wav';
+  if (lowerName.endsWith('.ogg') || lowerName.endsWith('.oga')) return 'audio/ogg';
+  if (lowerName.endsWith('.opus')) return 'audio/opus';
+  if (lowerName.endsWith('.webm')) return 'audio/webm';
+  if (lowerName.endsWith('.flac')) return 'audio/flac';
+  if (lowerName.endsWith('.3gp')) return 'audio/3gpp';
+  if (lowerName.endsWith('.amr')) return 'audio/amr';
+  return cleanRaw && cleanRaw !== 'application/octet-stream' ? cleanRaw : 'audio/mpeg';
+}
+
 export function isCloudHttpUri(uri: string): boolean {
   return (
     uri.startsWith('http://') ||
     uri.startsWith('https://') ||
     uri.startsWith('/api/media/') ||
     uri.startsWith('/api/attachments/') ||
+    uri.startsWith('/api/r2') ||
     uri.startsWith('data:')
   );
 }

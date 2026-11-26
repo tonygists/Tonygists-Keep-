@@ -395,6 +395,8 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   return payload;
 }
 
+const inFlightNoteCreations = new Map<string, Promise<void>>();
+
 export async function createNoteInFirestore(
   uid: string,
   initial: Partial<Note> & { id?: string } = {}
@@ -428,19 +430,26 @@ export async function createNoteInFirestore(
     updatedAt: serverTimestamp(),
   };
 
-  try {
-    await setDoc(doc(androidDb, 'users', uid, 'notes', noteId), payload, { merge: true });
-    noteDbTracker.set(noteId, new Set(['android']));
-    return noteId;
-  } catch (primaryError) {
+  const runCreate = async () => {
     try {
-      await setDoc(doc(defaultDb, 'users', uid, 'notes', noteId), payload, { merge: true });
-      noteDbTracker.set(noteId, new Set(['default']));
-      return noteId;
-    } catch {
-      handleFirestoreError(primaryError, OperationType.CREATE, path);
+      await setDoc(doc(androidDb, 'users', uid, 'notes', noteId), payload, { merge: true });
+      noteDbTracker.set(noteId, new Set(['android']));
+    } catch (primaryError) {
+      try {
+        await setDoc(doc(defaultDb, 'users', uid, 'notes', noteId), payload, { merge: true });
+        noteDbTracker.set(noteId, new Set(['default']));
+      } catch {
+        handleFirestoreError(primaryError, OperationType.CREATE, path);
+      }
     }
-  }
+  };
+
+  const creationPromise = runCreate().finally(() => {
+    inFlightNoteCreations.delete(noteId);
+  });
+  inFlightNoteCreations.set(noteId, creationPromise);
+  await creationPromise;
+  return noteId;
 }
 
 export async function updateNoteInFirestore(
@@ -448,6 +457,10 @@ export async function updateNoteInFirestore(
   noteId: string,
   patch: Partial<Note>
 ): Promise<void> {
+  const pendingCreate = inFlightNoteCreations.get(noteId);
+  if (pendingCreate) {
+    await pendingCreate.catch(() => {});
+  }
   const path = `users/${uid}/notes/${noteId}`;
   const payload = sanitizeNotePayload(uid, patch);
   const targets = getTargetDbsForNote(noteId);

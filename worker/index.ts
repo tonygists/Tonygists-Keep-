@@ -715,19 +715,46 @@ async function recordDownload(request: Request, db: D1Database, cfg: any, bytesS
   }
 }
 
-function resolveMimeExtension(mimeType: string): string {
-  const lower = String(mimeType || '').toLowerCase();
+function resolveMimeExtension(mimeType: string, filename = '', safeKind = 'image'): string {
+  const lower = String(mimeType || '').split(';')[0].trim().toLowerCase();
   if (lower === 'image/png') return 'png';
   if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
   if (lower === 'image/webp') return 'webp';
   if (lower === 'image/gif') return 'gif';
   if (lower === 'image/svg+xml') return 'svg';
+  if (lower.includes('heic') || lower.includes('heif')) return 'heic';
   if (lower.includes('webm')) return 'webm';
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'm4a';
   if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
-  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
   if (lower.includes('wav')) return 'wav';
-  return 'bin';
+  if (lower.includes('flac')) return 'flac';
+  if (lower.includes('3gpp')) return '3gp';
+  if (lower.includes('amr')) return 'amr';
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx !== -1) {
+    const ext = filename.slice(dotIdx + 1).toLowerCase();
+    if (/^[a-z0-9]{2,5}$/.test(ext)) return ext;
+  }
+  return safeKind === 'audio' ? 'mp3' : 'bin';
+}
+
+function inferContentTypeFromKey(key: string): string {
+  const lower = key.toLowerCase();
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'audio/mp4';
+  if (lower.endsWith('.webm')) return 'audio/webm';
+  if (lower.endsWith('.ogg') || lower.endsWith('.opus')) return 'audio/ogg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.3gp')) return 'audio/3gpp';
+  if (lower.endsWith('.amr')) return 'audio/amr';
+  return 'application/octet-stream';
 }
 
 interface WorkerCleanupTarget {
@@ -2079,16 +2106,10 @@ export default {
       const safeNoteId = String(body.noteId || '').split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
       if (!safeNoteId) return json({ error: 'Valid noteId is required' }, 400);
       const safeKind = ['image', 'drawing', 'audio'].includes(body.kind) ? body.kind : 'image';
-      if (safeKind !== 'drawing') {
-        const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
-        if (!access.hasPremiumAccess) {
-          return json({ error: 'Image and audio attachments require Tonygists Keep Premium (₦1,000/month) or Administrator access.', code: 'PREMIUM_REQUIRED' }, 403);
-        }
-      }
       const cleanId = body.attachmentId
         ? String(body.attachmentId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_')
         : crypto.randomUUID();
-      const ext = resolveMimeExtension(String(body.mimeType || 'image/png'));
+      const ext = resolveMimeExtension(String(body.mimeType || 'image/png'), String(body.filename || ''), safeKind);
       const r2ObjectKey = `attachments/${user.uid}/${safeNoteId}/${cleanId}.${ext}`;
       return json({
         ok: true,
@@ -2109,21 +2130,12 @@ export default {
       const safeNoteId = String(body.noteId).split('/').pop()!.replace(/[^a-zA-Z0-9._-]/g, '_');
       if (!safeNoteId) return json({ error: 'Valid noteId is required' }, 400);
 
+      const cleanMimeType = String(body.mimeType).split(';')[0].trim().toLowerCase() || String(body.mimeType);
       const safeKind = ['image', 'drawing', 'audio'].includes(body.kind)
         ? body.kind
-        : String(body.mimeType).toLowerCase().startsWith('audio/')
+        : cleanMimeType.startsWith('audio/')
           ? 'audio'
           : 'image';
-
-      if (safeKind !== 'drawing') {
-        const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
-        if (!access.hasPremiumAccess) {
-          return json({
-            error: 'Image and audio attachments require Tonygists Keep Premium (₦1,000/month) or Administrator access.',
-            code: 'PREMIUM_REQUIRED',
-          }, 403);
-        }
-      }
 
       const bytes = base64ToUint8Array(String(body.base64Data));
       if (bytes.byteLength === 0) return json({ error: 'Attachment payload is empty' }, 400);
@@ -2159,8 +2171,8 @@ export default {
           attachmentId: existing.id,
           noteId: existing.note_id,
           publicUrl,
-          url: publicUrl,
-          fallbackUrl,
+          url: fallbackUrl,
+          fallbackUrl: publicUrl,
           relativeUrl,
           thumbnailUrl: existing.thumbnail_r2_key ? `${relativeUrl}&thumb=1` : '',
           r2ObjectKey: existing.r2_object_key,
@@ -2175,10 +2187,11 @@ export default {
         });
       }
 
-      const ext = resolveMimeExtension(String(body.mimeType));
+      const safeFilename = String(body.filename || 'attachment').split('/').pop()!.slice(0, 140);
+      const ext = resolveMimeExtension(cleanMimeType, safeFilename, safeKind);
       const r2ObjectKey = `attachments/${user.uid}/${safeNoteId}/${attachmentId}.${ext}`;
       await r2Bucket.put(r2ObjectKey, bytes, {
-        httpMetadata: { contentType: String(body.mimeType) },
+        httpMetadata: { contentType: cleanMimeType || String(body.mimeType) },
       });
       const verifiedHead = await r2Bucket.head(r2ObjectKey);
       if (!verifiedHead) {
@@ -2203,7 +2216,6 @@ export default {
       const numWidth = Number.isFinite(Number(body.width)) && Number(body.width) > 0 ? Math.round(Number(body.width)) : null;
       const numHeight = Number.isFinite(Number(body.height)) && Number(body.height) > 0 ? Math.round(Number(body.height)) : null;
       const safePlatform = body.sourcePlatform === 'android' ? 'android' : 'web';
-      const safeFilename = String(body.filename || 'attachment').split('/').pop()!.slice(0, 140);
       const now = Date.now();
       const publicUrl = buildWorkerR2PublicUrl(env, r2ObjectKey);
 
@@ -2223,7 +2235,7 @@ export default {
               safeFilename,
               r2ObjectKey,
               thumbnailR2Key,
-              String(body.mimeType),
+              cleanMimeType || String(body.mimeType),
               bytes.byteLength,
               numWidth,
               numHeight,
@@ -2393,16 +2405,26 @@ export default {
       const isOwner = Boolean(user && r2Key.startsWith(`attachments/${user.uid}/`));
       const isSigned = Boolean(uidParam && r2Key.startsWith(`attachments/${uidParam}/`) && (await verifyMediaSig(env, uidParam, r2Key, sig)));
       if (!isOwner && !isSigned) return json({ error: 'Access denied' }, 403);
-      const obj = await r2Bucket.get(r2Key);
+      const rangeHeader = request.headers.get('range');
+      const obj = await (r2Bucket as any).get(r2Key, rangeHeader ? { range: request.headers } : undefined);
       if (!obj) return json({ error: 'Object not found' }, 404);
-      return new Response(obj.body, {
-        status: 200,
-        headers: {
-          'Content-Type': r2Key.endsWith('.webp') ? 'image/webp' : r2Key.endsWith('.jpg') || r2Key.endsWith('.jpeg') ? 'image/jpeg' : 'image/png',
-          'Cache-Control': 'private, max-age=31536000, immutable',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+      const inferredType = obj.httpMetadata?.contentType || inferContentTypeFromKey(r2Key);
+      const headers: Record<string, string> = {
+        'Content-Type': inferredType,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Access-Control-Allow-Origin': '*',
+      };
+      if (obj.range && typeof obj.size === 'number') {
+        const offset = Number(obj.range.offset ?? 0);
+        const length = Number(obj.range.length ?? Math.max(0, obj.size - offset));
+        const end = Math.max(offset, offset + length - 1);
+        headers['Content-Range'] = `bytes ${offset}-${end}/${obj.size}`;
+        headers['Content-Length'] = String(length);
+        return new Response(obj.body, { status: 206, headers });
+      }
+      if (typeof obj.size === 'number') headers['Content-Length'] = String(obj.size);
+      return new Response(obj.body, { status: 200, headers });
     }
 
     if (pathname.startsWith('/api/attachments/') && request.method === 'GET') {
@@ -2419,18 +2441,27 @@ export default {
       if (!isOwner && !isSigned) return json({ error: 'Access denied' }, 403);
 
       const keyToServe = wantThumb && row.thumbnail_r2_key ? row.thumbnail_r2_key : row.r2_object_key;
-      const obj = await r2Bucket.get(keyToServe);
+      const rangeHeader = request.headers.get('range');
+      const obj = await (r2Bucket as any).get(keyToServe, rangeHeader ? { range: request.headers } : undefined);
       if (!obj) return json({ error: 'Attachment file not found' }, 404);
 
-      return new Response(obj.body, {
-        status: 200,
-        headers: {
-          'Content-Type': wantThumb && row.thumbnail_r2_key ? 'image/webp' : row.mime_type || 'application/octet-stream',
-          'Content-Disposition': `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`,
-          'Cache-Control': 'private, max-age=31536000, immutable',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+      const headers: Record<string, string> = {
+        'Content-Type': wantThumb && row.thumbnail_r2_key ? 'image/webp' : row.mime_type || inferContentTypeFromKey(keyToServe),
+        'Content-Disposition': `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Access-Control-Allow-Origin': '*',
+      };
+      if (obj.range && typeof obj.size === 'number') {
+        const offset = Number(obj.range.offset ?? 0);
+        const length = Number(obj.range.length ?? Math.max(0, obj.size - offset));
+        const end = Math.max(offset, offset + length - 1);
+        headers['Content-Range'] = `bytes ${offset}-${end}/${obj.size}`;
+        headers['Content-Length'] = String(length);
+        return new Response(obj.body, { status: 206, headers });
+      }
+      if (typeof obj.size === 'number') headers['Content-Length'] = String(obj.size);
+      return new Response(obj.body, { status: 200, headers });
     }
 
     if (pathname.startsWith('/api/attachments/') && request.method === 'DELETE') {

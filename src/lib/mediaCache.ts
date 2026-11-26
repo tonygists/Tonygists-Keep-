@@ -23,8 +23,8 @@ export function normalizeMediaCacheKey(uri: string, thumb = false): string {
 export function resolveWebMediaUrl(uri: string, opts?: { thumb?: boolean }): string {
   if (!uri) return '';
   let resolved = uri;
-  // Rewrite cross-origin /api/media/* or /api/attachments/* URLs (e.g. from another preview domain) to current origin
-  const match = uri.match(/^https?:\/\/[^/]+(\/api\/(?:media|attachments)\/.+)$/);
+  // Rewrite cross-origin /api/media/*, /api/attachments/*, or /api/r2 URLs to current origin
+  const match = uri.match(/^https?:\/\/[^/]+(\/api\/(?:media\/|attachments\/|r2).*)$/);
   if (match) {
     resolved = match[1];
   }

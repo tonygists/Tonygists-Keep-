@@ -292,9 +292,11 @@ export function createApiRouter() {
     if (normalizedMime.includes('mpeg') || normalizedMime.includes('mp3')) return 'mp3';
     if (normalizedMime.includes('webm')) return 'webm';
     if (normalizedMime.includes('mp4') || normalizedMime.includes('m4a') || normalizedMime.includes('aac')) return 'm4a';
-    if (normalizedMime.includes('ogg')) return 'ogg';
+    if (normalizedMime.includes('ogg') || normalizedMime.includes('opus')) return 'ogg';
     if (normalizedMime.includes('wav')) return 'wav';
     if (normalizedMime.includes('flac')) return 'flac';
+    if (normalizedMime.includes('3gpp')) return '3gp';
+    if (normalizedMime.includes('amr')) return 'amr';
     if (/^[a-z0-9]{2,5}$/.test(nameExt)) return nameExt;
     return safeKind === 'audio' ? 'mp3' : 'png';
   }
@@ -344,30 +346,11 @@ export function createApiRouter() {
   }
 
   function checkMediaKindEntitlement(
-    req: FirebaseAuthedRequest,
-    res: express.Response,
-    kind: string,
-    mimeType: string
+    _req: FirebaseAuthedRequest,
+    _res: express.Response,
+    _kind: string,
+    _mimeType: string
   ): boolean {
-    const normalizedMime = String(mimeType || '').toLowerCase();
-    const inferredKind = ['image', 'drawing', 'audio'].includes(kind)
-      ? kind
-      : normalizedMime.startsWith('audio/')
-        ? 'audio'
-        : 'image';
-
-    // Drawings and text are free; Image & Audio attachments require Premium or Admin access
-    if (inferredKind === 'drawing') return true;
-
-    const access = resolveUserAccess(req.firebaseUser!, extractAdminSessionToken(req));
-    if (!access.hasPremiumAccess) {
-      res.status(403).json({
-        error: 'Image and audio attachments require Tonygists Keep Premium (₦1,000/month) or Administrator access.',
-        code: 'PREMIUM_REQUIRED',
-        requiredTier: 'premium',
-      });
-      return false;
-    }
     return true;
   }
 
@@ -679,18 +662,51 @@ export function createApiRouter() {
 
     const keyToServe = wantThumb && row.thumbnail_r2_key ? row.thumbnail_r2_key : row.r2_object_key;
     const contentType = wantThumb && row.thumbnail_r2_key ? 'image/webp' : row.mime_type || 'application/octet-stream';
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+
+    const parseByteRange = (totalSize: number): { start: number; end: number } | null => {
+      if (!rangeHeader || !rangeHeader.startsWith('bytes=') || totalSize <= 0) return null;
+      const spec = rangeHeader.slice(6).split(',')[0].trim();
+      const [rawStart, rawEnd] = spec.split('-');
+      let start = rawStart ? Number(rawStart) : 0;
+      let end = rawEnd ? Number(rawEnd) : totalSize - 1;
+      if (rawStart === '' && rawEnd) {
+        const suffixLen = Number(rawEnd);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+        start = Math.max(0, totalSize - suffixLen);
+        end = totalSize - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+        return null;
+      }
+      end = Math.min(end, totalSize - 1);
+      return { start, end };
+    };
 
     if (isR2S3Configured()) {
       try {
         const obj = await getR2Object(keyToServe);
         if (obj) {
-          res.setHeader('Content-Type', obj.contentType || contentType);
+          const buf = Buffer.isBuffer(obj.body) ? obj.body : Buffer.from(obj.body as any);
+          const resolvedType = obj.contentType || contentType;
+          res.setHeader('Content-Type', resolvedType);
           res.setHeader(
             'Content-Disposition',
             `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`
           );
+          res.setHeader('Accept-Ranges', 'bytes');
           res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
-          res.send(obj.body);
+          const parsedRange = parseByteRange(buf.byteLength);
+          if (parsedRange) {
+            const chunk = buf.subarray(parsedRange.start, parsedRange.end + 1);
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${buf.byteLength}`);
+            res.setHeader('Content-Length', String(chunk.byteLength));
+            res.send(chunk);
+            return;
+          }
+          res.setHeader('Content-Length', String(buf.byteLength));
+          res.send(buf);
           return;
         }
       } catch {
@@ -703,12 +719,23 @@ export function createApiRouter() {
       res.status(404).json({ error: 'Attachment file not found' });
       return;
     }
+    const stat = fs.statSync(filePath);
     res.setHeader('Content-Type', contentType);
     res.setHeader(
       'Content-Disposition',
       `inline; filename="${encodeURIComponent(row.original_filename || attachmentId)}"`
     );
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    const parsedRange = parseByteRange(stat.size);
+    if (parsedRange) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${stat.size}`);
+      res.setHeader('Content-Length', String(parsedRange.end - parsedRange.start + 1));
+      fs.createReadStream(filePath, { start: parsedRange.start, end: parsedRange.end }).pipe(res);
+      return;
+    }
+    res.setHeader('Content-Length', String(stat.size));
     fs.createReadStream(filePath).pipe(res);
   });
 

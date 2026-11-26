@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, FileAudio, Mic, Pause, Play, Square, Trash2, X } from 'lucide-react';
+import { inferAudioMimeType } from '../lib/api';
 
 interface AudioRecorderModalProps {
   isOpen: boolean;
@@ -216,7 +217,7 @@ export const AudioRecorderModal: React.FC<AudioRecorderModalProps> = ({
     }
   };
 
-  const handleFileChosen = (files: FileList | null) => {
+  const handleFileChosen = (files: FileList | File[] | null) => {
     const file = files?.[0];
     if (!file) return;
     setError(null);
@@ -229,7 +230,7 @@ export const AudioRecorderModal: React.FC<AudioRecorderModalProps> = ({
       return;
     }
     if (audioUrl) URL.revokeObjectURL(audioUrl);
-    const detectedMime = file.type || 'audio/mpeg';
+    const detectedMime = inferAudioMimeType(file.name, file.type);
     setMimeType(detectedMime);
     setSelectedFilename(file.name);
     setAudioBlob(file);
@@ -360,11 +361,12 @@ export const AudioRecorderModal: React.FC<AudioRecorderModalProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="audio/*"
+          accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.flac,.opus,.webm,.3gp,.amr"
           className="hidden"
           onChange={(e) => {
-            handleFileChosen(e.target.files);
+            const picked = Array.from(e.target.files || []);
             e.target.value = '';
+            handleFileChosen(picked);
           }}
         />
 

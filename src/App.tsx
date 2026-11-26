@@ -4,7 +4,6 @@ import {
   Check,
   CheckSquare,
   Copy,
-  Crown,
   Image as ImageIcon,
   Mic,
   PenTool,
@@ -636,11 +635,6 @@ export default function App() {
 
   const handleCreateNote = async (type: NoteType) => {
     if (!fbUser) return;
-    if ((type === 'image' || type === 'audio') && !entitlement.hasPremiumAccess) {
-      setPremiumInitialTab('upgrade');
-      setPremiumModalOpen(true);
-      return;
-    }
     const noteId = safeRandomId();
     const initialLabels =
       activeSection === 'label' && activeLabel ? [activeLabel] : [];
@@ -760,13 +754,6 @@ export default function App() {
     for (const rec of queued) {
       const targetNote = currentNotesById.get(rec.noteId);
       if (!targetNote) continue;
-      if (rec.kind !== 'drawing' && !entitlementRef.current.hasPremiumAccess) continue;
-      if (
-        rec.status === 'failed' &&
-        /requires Tonygists Keep Premium|PREMIUM_REQUIRED/i.test(rec.error || '')
-      ) {
-        continue;
-      }
       if (!tryAcquireUploadLock(rec.id)) continue;
 
       try {
@@ -1326,32 +1313,18 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleCreateNote('image')}
-                  title={
-                    entitlement.hasPremiumAccess
-                      ? 'New note with image'
-                      : 'New note with image (Premium)'
-                  }
+                  title="New note with image"
                   className="relative p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
                   <ImageIcon className="w-4 h-4" />
-                  {!entitlement.hasPremiumAccess && (
-                    <Crown className="w-2.5 h-2.5 text-amber-500 absolute top-1 right-1" />
-                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => handleCreateNote('audio')}
-                  title={
-                    entitlement.hasPremiumAccess
-                      ? 'New audio note'
-                      : 'New audio note (Premium)'
-                  }
+                  title="New audio note"
                   className="relative p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
                   <Mic className="w-4 h-4" />
-                  {!entitlement.hasPremiumAccess && (
-                    <Crown className="w-2.5 h-2.5 text-amber-500 absolute top-1 right-1" />
-                  )}
                 </button>
               </div>
             </div>
