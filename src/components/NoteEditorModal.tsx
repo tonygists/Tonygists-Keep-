@@ -2175,6 +2175,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           {/* Metadata & Word/Character Counts */}
           <div className="pt-3 border-t border-black/5 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <div className="flex flex-wrap items-center gap-2">
+              {note.importedFromGoogleKeep && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-xs font-semibold">
+                  Google Keep Imported
+                </span>
+              )}
               {note.reminderTime && (
                 <span className="inline-flex items-center gap-1 font-medium text-purple-700 dark:text-purple-300">
                   <CheckCircle2 className="w-3.5 h-3.5" />

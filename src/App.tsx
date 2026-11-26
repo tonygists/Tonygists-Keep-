@@ -16,7 +16,7 @@ import { AdminApkManagerModal } from './components/AdminApkManagerModal';
 import { AdminPromotionModal } from './components/AdminPromotionModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
-import { ImportGoogleKeepModal } from './components/ImportGoogleKeepModal';
+import { GoogleKeepImportModal } from './components/GoogleKeepImportModal';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
 import {
@@ -165,9 +165,6 @@ export default function App() {
     'image' | 'drawing' | 'audio' | 'list' | null
   >(null);
   const [editLabelsOpen, setEditLabelsOpen] = useState(initialUrlState.modal === 'edit-labels');
-  const [importKeepOpen, setImportKeepOpen] = useState(
-    initialUrlState.modal === 'import-google-keep'
-  );
   const [settingsOpen, setSettingsOpen] = useState(initialUrlState.modal === 'settings');
   const [aboutOpen, setAboutOpen] = useState(initialUrlState.modal === 'about');
   const [adminApkOpen, setAdminApkOpen] = useState(
@@ -179,11 +176,28 @@ export default function App() {
   const [premiumModalOpen, setPremiumModalOpen] = useState(
     initialUrlState.modal === 'premium-access'
   );
+  const [googleKeepImportOpen, setGoogleKeepImportOpen] = useState(
+    initialUrlState.modal === 'google-keep-import'
+  );
   const [premiumInitialTab, setPremiumInitialTab] = useState<'upgrade' | 'pin'>('upgrade');
   const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
   const [hasActiveApk, setHasActiveApk] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const handleImportGoogleKeepNotes = useCallback(async (notesToImport: Array<Partial<Note>>) => {
+    if (!fbUser) return;
+    for (const noteData of notesToImport) {
+      await createNoteInFirestore(fbUser.uid, noteData);
+    }
+  }, [fbUser]);
+
+  const handleDeleteImportedGoogleKeepNotes = useCallback(async (noteIds: string[]) => {
+    if (!fbUser) return;
+    for (const id of noteIds) {
+      await deleteNoteForeverInFirestore(fbUser.uid, id);
+    }
+  }, [fbUser]);
   const [manualCopyDialog, setManualCopyDialog] = useState<{
     text: string;
     label: string;
@@ -1221,7 +1235,7 @@ export default function App() {
           setPremiumInitialTab('upgrade');
           setPremiumModalOpen(true);
         }}
-        onOpenImportKeep={() => setImportKeepOpen(true)}
+        onOpenGoogleKeepImport={() => setGoogleKeepImportOpen(true)}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -1558,28 +1572,8 @@ export default function App() {
           setPremiumInitialTab(tab);
           setPremiumModalOpen(true);
         }}
-        onOpenImportKeep={() => setImportKeepOpen(true)}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
-      />
-
-      {/* Import Google Keep Modal */}
-      <ImportGoogleKeepModal
-        isOpen={importKeepOpen}
-        onClose={() => setImportKeepOpen(false)}
-        uid={fbUser.uid}
-        existingLabels={allLabels}
-        onUpdateLabels={async (nextLabels) => {
-          await handleUpdatePreferences({ customLabels: nextLabels });
-        }}
-        onRegisterFallback={(primary, fallback) =>
-          setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
-        }
-        onImportComplete={(res) => {
-          showToast(
-            `Imported ${res.importedCount} ${res.importedCount === 1 ? 'note' : 'notes'} from Google Keep`
-          );
-        }}
       />
 
       {/* Premium Subscription & Admin PIN Modal */}
@@ -1630,6 +1624,17 @@ export default function App() {
           }}
         />
       )}
+
+      {/* Google Keep Import Modal */}
+      <GoogleKeepImportModal
+        isOpen={googleKeepImportOpen}
+        onClose={() => setGoogleKeepImportOpen(false)}
+        userEmail={userInfo.email}
+        notes={notes}
+        onImportNotes={handleImportGoogleKeepNotes}
+        onDeleteImportedNotes={handleDeleteImportedGoogleKeepNotes}
+        showToast={showToast}
+      />
 
       {/* About Modal */}
       <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />

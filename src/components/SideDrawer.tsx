@@ -4,6 +4,7 @@ import {
   Bell,
   Crown,
   Download,
+  FolderSync,
   Info,
   Lightbulb,
   Megaphone,
@@ -12,17 +13,16 @@ import {
   Smartphone,
   Tag,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import type { NavSection } from '../types';
 
 type AppModalRoute =
   | 'edit-labels'
-  | 'import-google-keep'
   | 'android-app-download-management'
   | 'homepage-promotions'
   | 'premium-access'
+  | 'google-keep-import'
   | 'about'
   | 'settings';
 
@@ -59,7 +59,7 @@ interface SideDrawerProps {
   hasActiveApk?: boolean;
   hasPremiumAccess?: boolean;
   onOpenUpgrade?: () => void;
-  onOpenImportKeep?: () => void;
+  onOpenGoogleKeepImport?: () => void;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
 }
@@ -79,7 +79,6 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   hasActiveApk,
   hasPremiumAccess,
   onOpenUpgrade,
-  onOpenImportKeep,
   onOpenAbout,
   onOpenSettings,
 }) => {
@@ -256,14 +255,14 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             </a>
           )}
 
-          {onOpenImportKeep && (
+          {onOpenGoogleKeepImport && (
             <a
-              href={getModalHref('import-google-keep')}
-              onClick={(e) => handleLinkNav(e, onOpenImportKeep)}
-              className={navBtnClass(activeModal === 'import-google-keep')}
+              href={getModalHref('google-keep-import')}
+              onClick={(e) => handleLinkNav(e, onOpenGoogleKeepImport)}
+              className={navBtnClass(activeModal === 'google-keep-import')}
             >
-              <Upload className="w-5 h-5 shrink-0 text-orange-500" />
-              <span>Import Google Keep</span>
+              <FolderSync className="w-5 h-5 shrink-0 text-amber-500" />
+              <span>Import from Google Keep</span>
             </a>
           )}
 

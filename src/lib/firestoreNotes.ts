@@ -141,6 +141,9 @@ export function parseDocToNote(
     createdAt: toEpochMs(data.createdAt, Date.now()),
     updatedAt: toEpochMs(data.updatedAt, Date.now()),
     sourcePlatform: data.sourcePlatform === 'android' ? 'android' : undefined,
+    importedFromGoogleKeep: Boolean(data.importedFromGoogleKeep ?? data.fromGoogleKeep ?? false),
+    googleKeepId: data.googleKeepId ? String(data.googleKeepId) : undefined,
+    googleKeepAccountEmail: data.googleKeepAccountEmail ? String(data.googleKeepAccountEmail) : undefined,
     hasPendingWrites,
   };
 }
@@ -391,6 +394,15 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   if (patch.reminderTime !== undefined) {
     payload.reminderTime = patch.reminderTime;
   }
+  if (patch.importedFromGoogleKeep !== undefined) {
+    payload.importedFromGoogleKeep = Boolean(patch.importedFromGoogleKeep);
+  }
+  if (patch.googleKeepId !== undefined) {
+    payload.googleKeepId = patch.googleKeepId ? String(patch.googleKeepId) : null;
+  }
+  if (patch.googleKeepAccountEmail !== undefined) {
+    payload.googleKeepAccountEmail = patch.googleKeepAccountEmail ? String(patch.googleKeepAccountEmail) : null;
+  }
 
   return payload;
 }
@@ -404,23 +416,18 @@ export async function createNoteInFirestore(
   const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
 
-  const isTrashed = Boolean(initial.isInTrash);
   const payload = {
     userId: uid,
     title: String(initial.title || '').slice(0, 5000),
     content: String(initial.content || '').slice(0, 200000),
     color: normalizeHexColor(initial.color),
-    isPinned: isTrashed ? false : Boolean(initial.isPinned),
-    pinned: isTrashed ? false : Boolean(initial.isPinned),
+    isPinned: Boolean(initial.isPinned),
+    pinned: Boolean(initial.isPinned),
     isArchived: Boolean(initial.isArchived),
     archived: Boolean(initial.isArchived),
-    isInTrash: isTrashed,
-    inTrash: isTrashed,
-    trashDeletedAt: isTrashed
-      ? initial.trashDeletedAt
-        ? Timestamp.fromMillis(initial.trashDeletedAt)
-        : Timestamp.now()
-      : null,
+    isInTrash: false,
+    inTrash: false,
+    trashDeletedAt: null,
     labels: (initial.labels || []).slice(0, 50),
     checklist: (initial.checklist || []).slice(0, 500).map((c) => ({
       id: String(c.id),
@@ -431,14 +438,11 @@ export async function createNoteInFirestore(
     drawingUris: (initial.drawingUris || []).slice(0, 50),
     audioUris: (initial.audioUris || []).slice(0, 50),
     reminderTime: initial.reminderTime ?? null,
-    createdAt:
-      typeof initial.createdAt === 'number' && Number.isFinite(initial.createdAt) && initial.createdAt > 0
-        ? Timestamp.fromMillis(initial.createdAt)
-        : serverTimestamp(),
-    updatedAt:
-      typeof initial.updatedAt === 'number' && Number.isFinite(initial.updatedAt) && initial.updatedAt > 0
-        ? Timestamp.fromMillis(initial.updatedAt)
-        : serverTimestamp(),
+    importedFromGoogleKeep: Boolean(initial.importedFromGoogleKeep),
+    googleKeepId: initial.googleKeepId ? String(initial.googleKeepId) : null,
+    googleKeepAccountEmail: initial.googleKeepAccountEmail ? String(initial.googleKeepAccountEmail) : null,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
   };
 
   const runCreate = async () => {
