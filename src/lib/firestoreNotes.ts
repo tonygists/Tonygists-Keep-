@@ -404,18 +404,23 @@ export async function createNoteInFirestore(
   const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
 
+  const isTrashed = Boolean(initial.isInTrash);
   const payload = {
     userId: uid,
     title: String(initial.title || '').slice(0, 5000),
     content: String(initial.content || '').slice(0, 200000),
     color: normalizeHexColor(initial.color),
-    isPinned: Boolean(initial.isPinned),
-    pinned: Boolean(initial.isPinned),
+    isPinned: isTrashed ? false : Boolean(initial.isPinned),
+    pinned: isTrashed ? false : Boolean(initial.isPinned),
     isArchived: Boolean(initial.isArchived),
     archived: Boolean(initial.isArchived),
-    isInTrash: false,
-    inTrash: false,
-    trashDeletedAt: null,
+    isInTrash: isTrashed,
+    inTrash: isTrashed,
+    trashDeletedAt: isTrashed
+      ? initial.trashDeletedAt
+        ? Timestamp.fromMillis(initial.trashDeletedAt)
+        : Timestamp.now()
+      : null,
     labels: (initial.labels || []).slice(0, 50),
     checklist: (initial.checklist || []).slice(0, 500).map((c) => ({
       id: String(c.id),
@@ -426,8 +431,14 @@ export async function createNoteInFirestore(
     drawingUris: (initial.drawingUris || []).slice(0, 50),
     audioUris: (initial.audioUris || []).slice(0, 50),
     reminderTime: initial.reminderTime ?? null,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt:
+      typeof initial.createdAt === 'number' && Number.isFinite(initial.createdAt) && initial.createdAt > 0
+        ? Timestamp.fromMillis(initial.createdAt)
+        : serverTimestamp(),
+    updatedAt:
+      typeof initial.updatedAt === 'number' && Number.isFinite(initial.updatedAt) && initial.updatedAt > 0
+        ? Timestamp.fromMillis(initial.updatedAt)
+        : serverTimestamp(),
   };
 
   const runCreate = async () => {

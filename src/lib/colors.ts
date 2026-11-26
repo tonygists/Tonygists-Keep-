@@ -126,10 +126,12 @@ const COLOR_NAME_ALIASES: Record<string, string> = {
   BLUE: '#CBF0F8',
   DARK_BLUE: '#AECBFA',
   DARKBLUE: '#AECBFA',
+  CERULEAN: '#AECBFA',
   PURPLE: '#D7AEFB',
   PINK: '#FDCFE8',
   GREY: '#E8EAED',
   GRAY: '#E8EAED',
+  BROWN: '#E8EAED',
 };
 
 function argbIntToHex(value: number): string {

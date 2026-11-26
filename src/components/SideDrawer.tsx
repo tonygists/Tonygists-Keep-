@@ -12,12 +12,14 @@ import {
   Smartphone,
   Tag,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type { NavSection } from '../types';
 
 type AppModalRoute =
   | 'edit-labels'
+  | 'import-google-keep'
   | 'android-app-download-management'
   | 'homepage-promotions'
   | 'premium-access'
@@ -57,6 +59,7 @@ interface SideDrawerProps {
   hasActiveApk?: boolean;
   hasPremiumAccess?: boolean;
   onOpenUpgrade?: () => void;
+  onOpenImportKeep?: () => void;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
 }
@@ -76,6 +79,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   hasActiveApk,
   hasPremiumAccess,
   onOpenUpgrade,
+  onOpenImportKeep,
   onOpenAbout,
   onOpenSettings,
 }) => {
@@ -249,6 +253,17 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             >
               <Crown className="w-5 h-5 shrink-0 text-amber-500" />
               <span>{hasPremiumAccess ? 'Premium & Access' : 'Upgrade to Premium'}</span>
+            </a>
+          )}
+
+          {onOpenImportKeep && (
+            <a
+              href={getModalHref('import-google-keep')}
+              onClick={(e) => handleLinkNav(e, onOpenImportKeep)}
+              className={navBtnClass(activeModal === 'import-google-keep')}
+            >
+              <Upload className="w-5 h-5 shrink-0 text-orange-500" />
+              <span>Import Google Keep</span>
             </a>
           )}
 

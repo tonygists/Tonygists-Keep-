@@ -16,6 +16,7 @@ import { AdminApkManagerModal } from './components/AdminApkManagerModal';
 import { AdminPromotionModal } from './components/AdminPromotionModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
+import { ImportGoogleKeepModal } from './components/ImportGoogleKeepModal';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
 import {
@@ -164,6 +165,9 @@ export default function App() {
     'image' | 'drawing' | 'audio' | 'list' | null
   >(null);
   const [editLabelsOpen, setEditLabelsOpen] = useState(initialUrlState.modal === 'edit-labels');
+  const [importKeepOpen, setImportKeepOpen] = useState(
+    initialUrlState.modal === 'import-google-keep'
+  );
   const [settingsOpen, setSettingsOpen] = useState(initialUrlState.modal === 'settings');
   const [aboutOpen, setAboutOpen] = useState(initialUrlState.modal === 'about');
   const [adminApkOpen, setAdminApkOpen] = useState(
@@ -1217,6 +1221,7 @@ export default function App() {
           setPremiumInitialTab('upgrade');
           setPremiumModalOpen(true);
         }}
+        onOpenImportKeep={() => setImportKeepOpen(true)}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -1553,8 +1558,28 @@ export default function App() {
           setPremiumInitialTab(tab);
           setPremiumModalOpen(true);
         }}
+        onOpenImportKeep={() => setImportKeepOpen(true)}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
+      />
+
+      {/* Import Google Keep Modal */}
+      <ImportGoogleKeepModal
+        isOpen={importKeepOpen}
+        onClose={() => setImportKeepOpen(false)}
+        uid={fbUser.uid}
+        existingLabels={allLabels}
+        onUpdateLabels={async (nextLabels) => {
+          await handleUpdatePreferences({ customLabels: nextLabels });
+        }}
+        onRegisterFallback={(primary, fallback) =>
+          setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
+        }
+        onImportComplete={(res) => {
+          showToast(
+            `Imported ${res.importedCount} ${res.importedCount === 1 ? 'note' : 'notes'} from Google Keep`
+          );
+        }}
       />
 
       {/* Premium Subscription & Admin PIN Modal */}
