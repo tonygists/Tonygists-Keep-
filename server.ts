@@ -40,52 +40,6 @@ async function startServer() {
     next();
   });
 
-  const resolvePublicBaseUrl = (req: express.Request) => {
-    const envUrl = (process.env.APP_URL || '').trim().replace(/\/$/, '');
-    if (envUrl && !envUrl.includes('MY_APP_URL')) return envUrl;
-    return `${req.protocol}://${req.get('host')}`;
-  };
-
-  app.get('/robots.txt', (req, res) => {
-    const origin = resolvePublicBaseUrl(req);
-    res.type('text/plain; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.send(
-      [
-        'User-agent: *',
-        'Allow: /',
-        'Disallow: /api/',
-        'Disallow: /android-app-download-management',
-        'Disallow: /homepage-promotions',
-        '',
-        `Sitemap: ${origin}/sitemap.xml`,
-      ].join('\n')
-    );
-  });
-
-  app.get('/sitemap.xml', (req, res) => {
-    const origin = resolvePublicBaseUrl(req);
-    res.type('application/xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url>
-    <loc>${origin}/</loc>
-    <changefreq>weekly</changefreq>
-    <priority>1.0</priority>
-  </url>
-  <url>
-    <loc>${origin}/about</loc>
-    <changefreq>monthly</changefreq>
-    <priority>0.8</priority>
-  </url>
-</urlset>`);
-  });
-
-  app.use('/api', (_req, res, next) => {
-    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-    next();
-  });
   app.use('/api', createApiRouter());
 
   if (process.env.NODE_ENV !== 'production') {

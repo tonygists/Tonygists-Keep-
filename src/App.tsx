@@ -233,40 +233,6 @@ export default function App() {
     [showToast]
   );
 
-  // Dynamic SEO canonical URL, OpenGraph URL, robots directive & page title sync
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    const isPrivateSharedToken = Boolean(sharingOverride);
-    const isAdminRoute = adminApkOpen || adminPromoOpen;
-    const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
-
-    let canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
-    if (!canonicalEl) {
-      canonicalEl = document.createElement('link');
-      canonicalEl.rel = 'canonical';
-      document.head.appendChild(canonicalEl);
-    }
-    canonicalEl.href = canonicalUrl;
-
-    const ogUrlEl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
-    if (ogUrlEl) ogUrlEl.content = canonicalUrl;
-
-    const robotsContent =
-      isPrivateSharedToken || isAdminRoute
-        ? 'noindex, nofollow'
-        : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1';
-    const robotsEl = document.querySelector<HTMLMetaElement>('meta[name="robots"]');
-    if (robotsEl) robotsEl.content = robotsContent;
-
-    if (aboutOpen) {
-      document.title = 'About Tonygists Keep — Cloud Notes, Checklists & Reminders';
-    } else if (sharingOverride) {
-      document.title = 'Shared Note — Tonygists Keep';
-    } else {
-      document.title = 'Tonygists Keep — Cloud Notes, Checklists & Reminders';
-    }
-  }, [aboutOpen, adminApkOpen, adminPromoOpen, sharingOverride, activeSection, activeLabel]);
-
   // Theme application
   useEffect(() => {
     const mode = preferences?.theme || 'system';

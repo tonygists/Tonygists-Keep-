@@ -638,11 +638,6 @@ export const NoteCard: React.FC<NoteCardProps> = ({
           {/* Clean unboxed metadata row */}
           {(note.labels.length > 0 || note.reminderTime || note.isArchived || (shareInfo && !shareInfo.isRevoked) || note.updatedAt) && (
             <div className="pt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-              {note.importedFromGoogleKeep && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-semibold shrink-0">
-                  Google Keep
-                </span>
-              )}
               {note.reminderTime && (
                 <span
                   className={`inline-flex items-center gap-1 font-medium tabular-nums ${

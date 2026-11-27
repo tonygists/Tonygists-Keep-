@@ -141,9 +141,6 @@ export function parseDocToNote(
     createdAt: toEpochMs(data.createdAt, Date.now()),
     updatedAt: toEpochMs(data.updatedAt, Date.now()),
     sourcePlatform: data.sourcePlatform === 'android' ? 'android' : undefined,
-    importedFromGoogleKeep: Boolean(data.importedFromGoogleKeep ?? data.fromGoogleKeep ?? false),
-    googleKeepId: data.googleKeepId ? String(data.googleKeepId) : undefined,
-    googleKeepAccountEmail: data.googleKeepAccountEmail ? String(data.googleKeepAccountEmail) : undefined,
     hasPendingWrites,
   };
 }
@@ -394,15 +391,6 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   if (patch.reminderTime !== undefined) {
     payload.reminderTime = patch.reminderTime;
   }
-  if (patch.importedFromGoogleKeep !== undefined) {
-    payload.importedFromGoogleKeep = Boolean(patch.importedFromGoogleKeep);
-  }
-  if (patch.googleKeepId !== undefined) {
-    payload.googleKeepId = patch.googleKeepId ? String(patch.googleKeepId) : null;
-  }
-  if (patch.googleKeepAccountEmail !== undefined) {
-    payload.googleKeepAccountEmail = patch.googleKeepAccountEmail ? String(patch.googleKeepAccountEmail) : null;
-  }
 
   return payload;
 }
@@ -438,9 +426,6 @@ export async function createNoteInFirestore(
     drawingUris: (initial.drawingUris || []).slice(0, 50),
     audioUris: (initial.audioUris || []).slice(0, 50),
     reminderTime: initial.reminderTime ?? null,
-    importedFromGoogleKeep: Boolean(initial.importedFromGoogleKeep),
-    googleKeepId: initial.googleKeepId ? String(initial.googleKeepId) : null,
-    googleKeepAccountEmail: initial.googleKeepAccountEmail ? String(initial.googleKeepAccountEmail) : null,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
