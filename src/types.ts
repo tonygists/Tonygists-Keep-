@@ -104,6 +104,9 @@ export interface Note {
   createdAt: number;
   updatedAt: number;
   sourcePlatform?: 'android' | 'web';
+  importedFromGoogleKeep?: boolean;
+  googleKeepId?: string;
+  googleKeepAccountEmail?: string;
   hasPendingWrites?: boolean;
   isDraft?: boolean;
 }

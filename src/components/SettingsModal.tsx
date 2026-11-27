@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type { EntitlementState, Note, UserPreferences } from '../types';
@@ -32,6 +33,7 @@ interface SettingsModalProps {
   onOpenAdminApk?: () => void;
   onOpenAdminPromotions?: () => void;
   onOpenUpgrade?: (tab?: 'upgrade' | 'pin') => void;
+  onOpenImportKeep?: () => void;
   onUpdatePreferences: (
     patch: Partial<
       Pick<
@@ -63,6 +65,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenAdminApk,
   onOpenAdminPromotions,
   onOpenUpgrade,
+  onOpenImportKeep,
   onUpdatePreferences,
   onSignOut,
 }) => {
@@ -377,14 +380,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {notes.length} notes · {formatBytes(storageBytes)} cloud media
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleExportJson}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Download JSON backup
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenImportKeep && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenImportKeep();
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Import Google Keep
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleExportJson}
+                    className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download JSON backup
+                  </button>
+                </div>
               </div>
             </div>
           </section>

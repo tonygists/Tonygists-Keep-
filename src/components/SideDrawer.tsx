@@ -4,6 +4,7 @@ import {
   Bell,
   Crown,
   Download,
+  FolderSync,
   Info,
   Lightbulb,
   Megaphone,
@@ -21,6 +22,7 @@ type AppModalRoute =
   | 'android-app-download-management'
   | 'homepage-promotions'
   | 'premium-access'
+  | 'google-keep-import'
   | 'about'
   | 'settings';
 
@@ -57,6 +59,7 @@ interface SideDrawerProps {
   hasActiveApk?: boolean;
   hasPremiumAccess?: boolean;
   onOpenUpgrade?: () => void;
+  onOpenGoogleKeepImport?: () => void;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
 }
@@ -249,6 +252,17 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             >
               <Crown className="w-5 h-5 shrink-0 text-amber-500" />
               <span>{hasPremiumAccess ? 'Premium & Access' : 'Upgrade to Premium'}</span>
+            </a>
+          )}
+
+          {onOpenGoogleKeepImport && (
+            <a
+              href={getModalHref('google-keep-import')}
+              onClick={(e) => handleLinkNav(e, onOpenGoogleKeepImport)}
+              className={navBtnClass(activeModal === 'google-keep-import')}
+            >
+              <FolderSync className="w-5 h-5 shrink-0 text-amber-500" />
+              <span>Import from Google Keep</span>
             </a>
           )}
 

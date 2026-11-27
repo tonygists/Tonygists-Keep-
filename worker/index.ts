@@ -1014,6 +1014,52 @@ export default {
       const rawPathname = url.pathname;
       const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
 
+      if (pathname === '/robots.txt' && request.method === 'GET') {
+        return new Response(
+          [
+            'User-agent: *',
+            'Allow: /',
+            'Disallow: /api/',
+            'Disallow: /android-app-download-management',
+            'Disallow: /homepage-promotions',
+            '',
+            `Sitemap: ${url.origin}/sitemap.xml`,
+          ].join('\n'),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Cache-Control': 'public, max-age=3600',
+            },
+          }
+        );
+      }
+
+      if (pathname === '/sitemap.xml' && request.method === 'GET') {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>${url.origin}/</loc>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>${url.origin}/about</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+</urlset>`,
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/xml; charset=utf-8',
+              'Cache-Control': 'public, max-age=3600',
+            },
+          }
+        );
+      }
+
       if (pathname !== '/api' && !pathname.startsWith('/api/')) {
         if (!env.ASSETS) {
           return json({ error: 'Not found' }, 404);
