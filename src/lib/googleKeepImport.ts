@@ -179,7 +179,7 @@ export async function authorizeGoogleKeepForUser(
           enterpriseRestricted: true,
           title: 'Google Keep Scope Restricted by Google',
           error:
-            'Google OAuth does not permit direct Keep API access for this account type. Google Keep REST API is restricted to Google Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
+            'Google OAuth has restricted direct Keep API access for consumer @gmail.com accounts. Google Keep REST API is restricted by Google to Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
         };
       }
 
@@ -198,7 +198,7 @@ export async function authorizeGoogleKeepForUser(
             enterpriseRestricted: true,
             title: 'Google Keep Scope Restricted by Google',
             error:
-              'Google OAuth does not permit direct Keep API access for this account type. Google Keep REST API is restricted to Google Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
+              'Google OAuth has restricted direct Keep API access for consumer @gmail.com accounts. Google Keep REST API is restricted by Google to Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
           };
         }
         throw signInErr;
