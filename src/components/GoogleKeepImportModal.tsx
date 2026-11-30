@@ -76,6 +76,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [authResult, setAuthResult] = useState<GoogleKeepAuthResult | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [connectedEmail, setConnectedEmail] = useState<string | null>(null);
+  const [hasKeepScope, setHasKeepScope] = useState(false);
+  const [scopeError, setScopeError] = useState<{ title: string; message: string } | null>(null);
 
   // Fetched / parsed notes preview before or during import
   const [fetchingNotes, setFetchingNotes] = useState(false);
@@ -141,13 +143,23 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     if (!isOpen) return;
     setActiveTab(initialTab);
     setDeleteBanner(null);
+    setScopeError(null);
     const cached = getCachedGoogleKeepAuth(user.uid);
-    if (cached.accessToken && cached.email) {
+    if (cached.accessToken && cached.email && !cached.isExpired) {
       setAccessToken(cached.accessToken);
       setConnectedEmail(cached.email);
+      setHasKeepScope(cached.hasKeepScope);
+      if (!cached.hasKeepScope) {
+        setScopeError({
+          title: 'Google Keep permission required',
+          message:
+            'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+        });
+      }
     } else {
       setAccessToken(null);
       setConnectedEmail(null);
+      setHasKeepScope(false);
     }
   }, [isOpen, initialTab, user.uid]);
 
@@ -167,53 +179,109 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleConnectGoogleKeep = async () => {
+  const handleConnectGoogleKeep = async (options?: {
+    forceConsent?: boolean;
+    autoFetch?: boolean;
+  }) => {
     setAuthLoading(true);
     setParseError(null);
+    setScopeError(null);
     setImportResult(null);
     try {
-      const res = await authorizeGoogleKeepForUser(user.email);
+      const res = await authorizeGoogleKeepForUser(user.email, {
+        forceConsent: options?.forceConsent,
+        requestKeepScope: true,
+      });
       setAuthResult(res);
       if (res.ok && res.accessToken) {
         setAccessToken(res.accessToken);
         setConnectedEmail(res.authorizedEmail || user.email);
-        onShowToast('Google Keep account connected and verified.');
+        setHasKeepScope(Boolean(res.hasKeepScope));
+
+        if (!res.hasKeepScope) {
+          setScopeError({
+            title: res.title || 'Google Keep permission required',
+            message:
+              res.error ||
+              'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+          });
+          onShowToast('Google Keep permission is missing. Please reconnect to authorize.');
+        } else {
+          setScopeError(null);
+          onShowToast('Google Keep account connected and verified.');
+          if (options?.autoFetch) {
+            await handleFetchFromKeepApi(res.accessToken);
+          }
+        }
       } else {
         setAccessToken(null);
         setConnectedEmail(null);
+        setHasKeepScope(false);
       }
     } finally {
       setAuthLoading(false);
     }
   };
 
+  const handleReconnectGoogleKeep = async () => {
+    await handleConnectGoogleKeep({ forceConsent: true, autoFetch: true });
+  };
+
   const handleDisconnectGoogleKeep = () => {
     clearGoogleKeepAuthCache();
     setAccessToken(null);
     setConnectedEmail(null);
+    setHasKeepScope(false);
+    setScopeError(null);
     setAuthResult(null);
     setParsedNotes(null);
     setImportResult(null);
+    onShowToast('Disconnected from Google Keep.');
   };
 
-  const handleFetchFromKeepApi = async () => {
-    if (!accessToken) return;
+  const handleFetchFromKeepApi = async (overrideToken?: string) => {
+    const token = overrideToken || accessToken;
+    if (!token) return;
+
+    if (!overrideToken && !hasKeepScope) {
+      setScopeError({
+        title: 'Google Keep permission required',
+        message:
+          'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+      });
+      return;
+    }
+
     setFetchingNotes(true);
     setFetchedCount(0);
     setParseError(null);
     setImportResult(null);
     try {
-      const list = await fetchAllGoogleKeepApiNotes(accessToken, (c) => setFetchedCount(c));
+      const list = await fetchAllGoogleKeepApiNotes(token, (c) => setFetchedCount(c));
       setParsedNotes(list);
+      setScopeError(null);
       if (list.length === 0) {
-        setParseError('No notes were found in this Google Keep account.');
+        setParseError('No Google Keep notes were found in this account.');
       }
     } catch (err: any) {
-      const msg = err?.message || 'Unable to retrieve notes from Google Keep.';
-      setParseError(msg);
-      if (msg.toLowerCase().includes('401') || msg.toLowerCase().includes('unauthorized')) {
+      if (
+        err?.isInsufficientScope ||
+        (err?.status === 403 &&
+          String(err?.message || '').toLowerCase().includes('insufficient'))
+      ) {
+        setHasKeepScope(false);
+        setScopeError({
+          title: 'Google Keep permission required',
+          message:
+            'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+        });
+      } else if (err?.isExpired || err?.status === 401) {
         setAccessToken(null);
         setConnectedEmail(null);
+        setHasKeepScope(false);
+        setParseError('Your Google authorization has expired. Please reconnect Google Keep.');
+      } else {
+        setParseError(err?.message || 'Unable to retrieve notes from Google Keep.');
       }
     } finally {
       setFetchingNotes(false);
@@ -270,7 +338,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       });
 
       const missingLabels = result.discoveredLabels.filter(
-        (l) => !existingLabels.includes(l)
+        (l: string) => !existingLabels.includes(l)
       );
       if (missingLabels.length > 0) {
         await onAddLabels(missingLabels).catch(() => {});
@@ -468,12 +536,52 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                   </div>
 
+                  {/* Scope Error Banner */}
+                  {scopeError && (
+                    <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/90 dark:bg-red-950/40 p-4 text-xs space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                        <div className="space-y-1 flex-1">
+                          <h4 className="font-semibold text-sm leading-tight text-red-900 dark:text-red-200">
+                            {scopeError.title}
+                          </h4>
+                          <p className="leading-relaxed text-red-800 dark:text-red-300">
+                            {scopeError.message}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-1 pl-6.5">
+                        <button
+                          type="button"
+                          onClick={handleReconnectGoogleKeep}
+                          disabled={authLoading}
+                          className="px-3.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-60"
+                        >
+                          {authLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          )}
+                          <span>{authLoading ? 'Authorizing Keep...' : 'Reconnect Google Keep'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setScopeError(null)}
+                          className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold text-xs transition"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {!accessToken ? (
+                    /* State 1: Not Connected */
                     <div className="space-y-3">
                       <button
                         type="button"
                         disabled={authLoading}
-                        onClick={handleConnectGoogleKeep}
+                        onClick={() => handleConnectGoogleKeep()}
                         className="inline-flex items-center gap-3 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100 shadow-xs disabled:opacity-60"
                       >
                         {authLoading ? (
@@ -521,7 +629,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           <div className="flex flex-wrap items-center gap-2 pt-1 pl-6.5">
                             <button
                               type="button"
-                              onClick={handleConnectGoogleKeep}
+                              onClick={() => handleConnectGoogleKeep()}
                               disabled={authLoading}
                               className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-60"
                             >
@@ -543,13 +651,66 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         </div>
                       )}
                     </div>
+                  ) : !hasKeepScope ? (
+                    /* State 2: Connected but Missing Permissions */
+                    <div className="space-y-3">
+                      <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 p-4 space-y-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-2.5">
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                            <div className="space-y-1">
+                              <h4 className="font-semibold text-sm text-amber-900 dark:text-amber-200">
+                                Google Keep permission is missing
+                              </h4>
+                              <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                                Your Google account (<strong>{connectedEmail || user.email}</strong>) is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-1 pl-6.5">
+                          <button
+                            type="button"
+                            disabled={authLoading}
+                            onClick={handleReconnectGoogleKeep}
+                            className="px-3.5 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs disabled:opacity-60 transition"
+                          >
+                            {authLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            )}
+                            <span>{authLoading ? 'Authorizing Keep...' : 'Reconnect Google Keep'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDisconnectGoogleKeep}
+                            className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition"
+                          >
+                            Disconnect
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setImportSourceMode('takeout');
+                              setParseError(null);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition"
+                          >
+                            <FileArchive className="w-3.5 h-3.5" />
+                            Use Google Takeout
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   ) : (
+                    /* State 3: Connected and Authorized */
                     <div className="space-y-3">
                       <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-200">
                           <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                           <span>
-                            Verified match: <strong>{connectedEmail || user.email}</strong>
+                            <strong>Google Keep Connected</strong> · Verified match: <strong>{connectedEmail || user.email}</strong>
                           </span>
                         </div>
                         <button
@@ -565,8 +726,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         <button
                           type="button"
                           disabled={fetchingNotes || importing}
-                          onClick={handleFetchFromKeepApi}
-                          className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                          onClick={() => handleFetchFromKeepApi()}
+                          className="px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 shadow-xs disabled:opacity-60 transition"
                         >
                           {fetchingNotes ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -575,11 +736,44 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           )}
                           <span>
                             {fetchingNotes
-                              ? `Retrieving Keep notes (${fetchedCount})...`
+                              ? `Importing your Google Keep notes (${fetchedCount})...`
                               : parsedNotes
                                 ? 'Refresh Keep Notes'
                                 : 'Load All Google Keep Notes'}
                           </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* No Notes Found State */}
+                  {parsedNotes !== null && parsedNotes.length === 0 && !fetchingNotes && (
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-6 text-center space-y-3 bg-slate-50/50 dark:bg-slate-900/30">
+                      <DownloadCloud className="w-8 h-8 mx-auto text-slate-400" />
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                          No Google Keep notes were found in this account.
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                          Verify that notes exist at keep.google.com for {connectedEmail || user.email}, or upload your notes using Google Takeout.
+                        </p>
+                      </div>
+                      <div className="flex justify-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleFetchFromKeepApi()}
+                          disabled={fetchingNotes}
+                          className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
+                        >
+                          Check Again
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setImportSourceMode('takeout')}
+                          className="px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <FileArchive className="w-3.5 h-3.5" />
+                          Use Google Takeout
                         </button>
                       </div>
                     </div>
@@ -646,10 +840,25 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 </section>
               )}
 
-              {parseError && (
-                <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 p-3.5 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{parseError}</span>
+              {parseError && !fetchingNotes && (
+                <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 p-3.5 text-xs text-red-700 dark:text-red-300 flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{parseError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (parsedNotes && parsedNotes.length > 0) {
+                        handleRunImport();
+                      } else {
+                        handleFetchFromKeepApi();
+                      }
+                    }}
+                    className="shrink-0 font-semibold underline hover:no-underline"
+                  >
+                    Retry
+                  </button>
                 </div>
               )}
 
@@ -742,8 +951,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-emerald-800 dark:text-emerald-200">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                           <span>
-                            Import complete: {importResult.importedCount} imported,{' '}
-                            {importResult.skippedDuplicates} duplicates skipped
+                            Successfully imported {importResult.importedCount}{' '}
+                            {importResult.importedCount === 1 ? 'note' : 'notes'}
+                            {importResult.skippedDuplicates > 0
+                              ? ` (${importResult.skippedDuplicates} duplicate${
+                                  importResult.skippedDuplicates === 1 ? '' : 's'
+                                } skipped)`
+                              : ''}
                             {importResult.failedCount > 0
                               ? `, ${importResult.failedCount} failed`
                               : ''}

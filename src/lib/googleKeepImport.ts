@@ -20,7 +20,9 @@ import {
 import { safeRandomId } from './id';
 import { cacheMediaDataUrl } from './mediaCache';
 
-export const GOOGLE_AUTH_SCOPES = [
+export const GOOGLE_KEEP_READONLY_SCOPE = 'https://www.googleapis.com/auth/keep.readonly';
+export const GOOGLE_KEEP_FULL_SCOPE = 'https://www.googleapis.com/auth/keep';
+export const GOOGLE_IDENTITY_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
   'openid',
@@ -30,21 +32,33 @@ export const GOOGLE_AUTH_SCOPES = [
 let cachedKeepAccessToken: string | null = null;
 let cachedKeepUid: string | null = null;
 let cachedKeepEmail: string | null = null;
+let cachedKeepHasScope = false;
+let cachedKeepExpiresAt: number | null = null;
 
 export function clearGoogleKeepAuthCache(): void {
   cachedKeepAccessToken = null;
   cachedKeepUid = null;
   cachedKeepEmail = null;
+  cachedKeepHasScope = false;
+  cachedKeepExpiresAt = null;
 }
 
 export function getCachedGoogleKeepAuth(uid: string): {
   accessToken: string | null;
   email: string | null;
+  hasKeepScope: boolean;
+  isExpired: boolean;
 } {
   if (!cachedKeepAccessToken || cachedKeepUid !== uid) {
-    return { accessToken: null, email: null };
+    return { accessToken: null, email: null, hasKeepScope: false, isExpired: false };
   }
-  return { accessToken: cachedKeepAccessToken, email: cachedKeepEmail };
+  const isExpired = Boolean(cachedKeepExpiresAt && Date.now() > cachedKeepExpiresAt - 30_000);
+  return {
+    accessToken: cachedKeepAccessToken,
+    email: cachedKeepEmail,
+    hasKeepScope: Boolean(cachedKeepHasScope),
+    isExpired,
+  };
 }
 
 export interface GoogleKeepAuthResult {
@@ -53,11 +67,19 @@ export interface GoogleKeepAuthResult {
   authorizedEmail?: string | null;
   expectedEmail: string;
   emailMismatch?: boolean;
+  hasKeepScope?: boolean;
+  missingPermissions?: boolean;
+  invalidScope?: boolean;
   enterpriseRestricted?: boolean;
   isConsumerGmail?: boolean;
   title?: string;
   error?: string;
   message?: string;
+}
+
+export interface AuthorizeKeepOptions {
+  forceConsent?: boolean;
+  requestKeepScope?: boolean;
 }
 
 export interface ParsedKeepAttachment {
@@ -85,7 +107,7 @@ export interface ParsedKeepNote {
 }
 
 export interface KeepImportProgress {
-  phase: 'fetching' | 'importing' | 'done';
+  phase: 'fetching' | 'parsing' | 'importing' | 'done';
   current: number;
   total: number;
   importedCount: number;
@@ -104,7 +126,8 @@ export interface KeepImportResult {
 }
 
 export async function authorizeGoogleKeepForUser(
-  expectedEmail: string
+  expectedEmail: string,
+  options?: AuthorizeKeepOptions
 ): Promise<GoogleKeepAuthResult> {
   const currentUser = firebaseAuth.currentUser;
   const cleanExpected = expectedEmail.trim().toLowerCase();
@@ -117,57 +140,111 @@ export async function authorizeGoogleKeepForUser(
     };
   }
 
+  const requestKeepScope = options?.requestKeepScope !== false;
+  const forceConsent = Boolean(options?.forceConsent);
+
   try {
     const googleProvider = new GoogleAuthProvider();
-    for (const scope of GOOGLE_AUTH_SCOPES) {
+    if (requestKeepScope) {
+      googleProvider.addScope(GOOGLE_KEEP_READONLY_SCOPE);
+    }
+    for (const scope of GOOGLE_IDENTITY_SCOPES) {
       googleProvider.addScope(scope);
     }
     googleProvider.setCustomParameters({
-      prompt: 'select_account',
+      prompt: forceConsent ? 'select_account consent' : 'select_account',
       login_hint: expectedEmail,
     });
 
-    // Use popup authentication to verify the matching Google account securely
+    // Use popup authentication to request Google Keep access & verify account identity
     let result: any;
     try {
       result = await reauthenticateWithPopup(currentUser, googleProvider);
     } catch (reauthErr: any) {
-      if (reauthErr?.code === 'auth/user-mismatch') {
+      const code = String(reauthErr?.code || '');
+      const msg = String(reauthErr?.message || '').toLowerCase();
+
+      if (code === 'auth/user-mismatch') {
         throw reauthErr;
       }
-      if (reauthErr?.code === 'auth/popup-closed-by-user' || reauthErr?.code === 'auth/cancelled-popup-request') {
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         throw reauthErr;
       }
+      if (code === 'auth/invalid-oauth-scope' || msg.includes('invalid_scope') || msg.includes('400')) {
+        console.warn('[GoogleKeep] Scope keep.readonly rejected by Google OAuth:', reauthErr);
+        return {
+          ok: false,
+          expectedEmail,
+          invalidScope: true,
+          enterpriseRestricted: true,
+          title: 'Google Keep Scope Restricted by Google',
+          error:
+            'Google OAuth does not permit direct Keep API access for this account type. Google Keep REST API is restricted to Google Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
+        };
+      }
+
       // Fallback to signInWithPopup if reauthenticate is not applicable
-      result = await signInWithPopup(firebaseAuth, googleProvider);
+      try {
+        result = await signInWithPopup(firebaseAuth, googleProvider);
+      } catch (signInErr: any) {
+        const signCode = String(signInErr?.code || '');
+        const signMsg = String(signInErr?.message || '').toLowerCase();
+        if (signCode === 'auth/invalid-oauth-scope' || signMsg.includes('invalid_scope') || signMsg.includes('400')) {
+          console.warn('[GoogleKeep] Scope keep.readonly rejected during signInWithPopup:', signInErr);
+          return {
+            ok: false,
+            expectedEmail,
+            invalidScope: true,
+            enterpriseRestricted: true,
+            title: 'Google Keep Scope Restricted by Google',
+            error:
+              'Google OAuth does not permit direct Keep API access for this account type. Google Keep REST API is restricted to Google Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
+          };
+        }
+        throw signInErr;
+      }
     }
 
     const credential = GoogleAuthProvider.credentialFromResult(result);
     const accessToken = credential?.accessToken;
 
-    // Verify exact Google account email associated with the connected Google account
-    let authorizedEmail = (result?.user?.email || '').trim();
-    if (accessToken) {
-      try {
-        const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        });
-        if (userInfoRes.ok) {
-          const info = (await userInfoRes.json()) as { email?: string };
-          if (info.email) {
-            authorizedEmail = info.email.trim();
-          }
-        }
-      } catch {
-        // Fallback to Firebase user email
+    if (!accessToken) {
+      return {
+        ok: false,
+        expectedEmail,
+        title: 'Unable to connect to Google Keep',
+        error: 'Google authorization completed, but no access token was returned. Please try connecting again.',
+      };
+    }
+
+    // Inspect granted scopes and email via Google's tokeninfo endpoint
+    let tokenEmail = '';
+    let grantedScopes: string[] = [];
+    let expiresInSec = 3600;
+
+    try {
+      const tokenInfoRes = await fetch(
+        `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (tokenInfoRes.ok) {
+        const tokenInfo = (await tokenInfoRes.json()) as any;
+        tokenEmail = String(tokenInfo?.email || '').trim().toLowerCase();
+        expiresInSec = Number(tokenInfo?.expires_in) || 3600;
+        grantedScopes = String(tokenInfo?.scope || '')
+          .split(' ')
+          .map((s) => s.trim())
+          .filter(Boolean);
       }
+    } catch (err) {
+      console.warn('[GoogleKeep] Could not query tokeninfo:', err);
     }
 
+    let authorizedEmail = tokenEmail || (result?.user?.email || '').trim().toLowerCase();
     if (!authorizedEmail) {
-      authorizedEmail = (currentUser.email || '').trim();
+      authorizedEmail = (currentUser.email || '').trim().toLowerCase();
     }
 
-    if (!authorizedEmail || authorizedEmail.toLowerCase() !== cleanExpected) {
+    if (!authorizedEmail || authorizedEmail !== cleanExpected) {
       clearGoogleKeepAuthCache();
       return {
         ok: false,
@@ -179,28 +256,55 @@ export async function authorizeGoogleKeepForUser(
       };
     }
 
-    cachedKeepAccessToken = accessToken || null;
-    cachedKeepUid = currentUser.uid;
-    cachedKeepEmail = authorizedEmail;
+    const hasKeepScope = grantedScopes.some(
+      (s) => s === GOOGLE_KEEP_READONLY_SCOPE || s === GOOGLE_KEEP_FULL_SCOPE
+    );
 
     const isConsumerGmail =
-      authorizedEmail.toLowerCase().endsWith('@gmail.com') ||
-      authorizedEmail.toLowerCase().endsWith('@googlemail.com');
+      authorizedEmail.endsWith('@gmail.com') || authorizedEmail.endsWith('@googlemail.com');
+
+    cachedKeepAccessToken = accessToken;
+    cachedKeepUid = currentUser.uid;
+    cachedKeepEmail = authorizedEmail;
+    cachedKeepHasScope = hasKeepScope;
+    cachedKeepExpiresAt = Date.now() + expiresInSec * 1000;
+
+    console.info('[GoogleKeep] Account authorization status:', {
+      email: authorizedEmail,
+      hasKeepScope,
+      scopeCount: grantedScopes.length,
+      expiresInSec,
+    });
+
+    if (!hasKeepScope) {
+      return {
+        ok: true,
+        accessToken,
+        authorizedEmail,
+        expectedEmail,
+        hasKeepScope: false,
+        missingPermissions: true,
+        isConsumerGmail,
+        title: 'Google Keep permission is missing',
+        error:
+          'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+      };
+    }
 
     return {
       ok: true,
-      accessToken: accessToken || undefined,
+      accessToken,
       authorizedEmail,
       expectedEmail,
+      hasKeepScope: true,
+      missingPermissions: false,
       isConsumerGmail,
-      enterpriseRestricted: isConsumerGmail,
-      message: isConsumerGmail
-        ? `Connected to ${authorizedEmail}. Note: Google restricts direct Keep API sync to Google Workspace Enterprise domains. For consumer accounts (@gmail.com), please use the official Google Takeout option below to import your notes with full formatting, checklists, labels, and attachments.`
-        : `Connected to ${authorizedEmail} successfully.`,
+      message: `Connected to ${authorizedEmail} with Google Keep permissions authorized.`,
     };
   } catch (err: any) {
     clearGoogleKeepAuthCache();
     const code = String(err?.code || '');
+    const msg = String(err?.message || '');
 
     if (code === 'auth/user-mismatch') {
       return {
@@ -217,6 +321,17 @@ export async function authorizeGoogleKeepForUser(
         expectedEmail,
         title: 'Unable to connect to Google Keep',
         error: "Google authorization was cancelled before completion. Please try connecting again when you're ready.",
+      };
+    }
+    if (code === 'auth/invalid-oauth-scope' || msg.toLowerCase().includes('invalid_scope')) {
+      return {
+        ok: false,
+        expectedEmail,
+        invalidScope: true,
+        enterpriseRestricted: true,
+        title: 'Google Keep Scope Restricted by Google',
+        error:
+          'Google OAuth does not permit direct Keep API access for this account type. Google Keep REST API is restricted to Google Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
       };
     }
 
@@ -266,18 +381,60 @@ export async function fetchAllGoogleKeepApiNotes(
     url.searchParams.set('pageSize', '100');
     if (pageToken) url.searchParams.set('pageToken', pageToken);
 
-    const res = await fetch(url.toString(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    } catch (netErr: any) {
+      const err: any = new Error(
+        'Network error connecting to Google Keep API. Please verify your connection.'
+      );
+      err.isNetworkError = true;
+      throw err;
+    }
 
     if (!res.ok) {
       const errData = (await res.json().catch(() => ({}))) as any;
-      const errMsg =
-        errData?.error?.message || `Google Keep API returned HTTP ${res.status}`;
-      if (res.status === 401) {
+      const rawMsg = String(
+        errData?.error?.message || `Google Keep API returned HTTP ${res.status}`
+      );
+      const status = res.status;
+
+      console.warn('[GoogleKeep] API notes endpoint returned error:', {
+        status,
+        message: rawMsg,
+      });
+
+      if (status === 401) {
         clearGoogleKeepAuthCache();
+        const err: any = new Error(
+          'Google Keep authorization has expired. Please reconnect Google Keep.'
+        );
+        err.isExpired = true;
+        err.status = 401;
+        throw err;
       }
-      throw new Error(errMsg);
+
+      if (
+        status === 403 &&
+        (rawMsg.toLowerCase().includes('insufficient') ||
+          rawMsg.toLowerCase().includes('scope') ||
+          rawMsg.toLowerCase().includes('permission'))
+      ) {
+        cachedKeepHasScope = false;
+        const err: any = new Error(
+          'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.'
+        );
+        err.isInsufficientScope = true;
+        err.status = 403;
+        err.title = 'Google Keep permission required';
+        throw err;
+      }
+
+      const err: any = new Error(rawMsg);
+      err.status = status;
+      throw err;
     }
 
     const data = (await res.json()) as {
