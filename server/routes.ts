@@ -32,6 +32,7 @@ import {
   initializePaystackCheckout,
   PREMIUM_PRICE_NGN,
   resolveUserAccess,
+  restoreBillingSubscription,
   revokeAdminPinSession,
   verifyAndIssueAdminPinSession,
   verifyPaystackReference,
@@ -211,6 +212,17 @@ export function createApiRouter() {
       res.json({ ok: result.cancelled, ...result });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Unable to cancel subscription.' });
+    }
+  });
+
+  router.post('/billing/restore', requireFirebaseAuth, async (req: FirebaseAuthedRequest, res) => {
+    try {
+      const user = req.firebaseUser!;
+      const adminToken = extractAdminSessionToken(req);
+      const result = await restoreBillingSubscription(user, adminToken);
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Unable to restore subscription.' });
     }
   });
 

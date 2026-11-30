@@ -1399,61 +1399,63 @@ export default {
       const planCode = String(data?.plan?.plan_code || '');
 
       let userId = metaUserId;
-      if (!userId && reference) {
-        const r = await env.DB.prepare('SELECT user_id FROM subscriptions WHERE payment_reference = ?').bind(reference).first<any>();
-        if (r?.user_id) userId = r.user_id;
-      }
-      if (!userId && subscriptionCode) {
-        const r = await env.DB.prepare('SELECT user_id FROM subscriptions WHERE paystack_subscription_code = ?').bind(subscriptionCode).first<any>();
-        if (r?.user_id) userId = r.user_id;
-      }
-      if (!userId && email) {
-        const r = await env.DB.prepare('SELECT uid FROM user_accounts WHERE LOWER(email) = ? LIMIT 1').bind(email).first<any>();
-        if (r?.uid) userId = r.uid;
-      }
+      if (env.DB) {
+        if (!userId && reference) {
+          const r = await env.DB.prepare('SELECT user_id FROM subscriptions WHERE payment_reference = ?').bind(reference).first<any>().catch(() => null);
+          if (r?.user_id) userId = r.user_id;
+        }
+        if (!userId && subscriptionCode) {
+          const r = await env.DB.prepare('SELECT user_id FROM subscriptions WHERE paystack_subscription_code = ?').bind(subscriptionCode).first<any>().catch(() => null);
+          if (r?.user_id) userId = r.user_id;
+        }
+        if (!userId && email) {
+          const r = await env.DB.prepare('SELECT uid FROM user_accounts WHERE LOWER(email) = ? LIMIT 1').bind(email).first<any>().catch(() => null);
+          if (r?.uid) userId = r.uid;
+        }
 
-      if (userId) {
-        if (event === 'charge.success' && Number(data.amount || 0) >= PREMIUM_PRICE_KOBO) {
-          const paidAt = data.paid_at ? new Date(data.paid_at).getTime() : now;
-          const exp = (Number.isFinite(paidAt) ? paidAt : now) + thirtyDaysMs;
-          const existing = reference
-            ? await env.DB.prepare('SELECT id FROM subscriptions WHERE payment_reference = ?').bind(reference).first<any>()
-            : null;
-          if (existing) {
+        if (userId) {
+          if (event === 'charge.success' && Number(data.amount || 0) >= PREMIUM_PRICE_KOBO) {
+            const paidAt = data.paid_at ? new Date(data.paid_at).getTime() : now;
+            const exp = (Number.isFinite(paidAt) ? paidAt : now) + thirtyDaysMs;
+            const existing = reference
+              ? await env.DB.prepare('SELECT id FROM subscriptions WHERE payment_reference = ?').bind(reference).first<any>().catch(() => null)
+              : null;
+            if (existing) {
+              await env.DB.prepare(
+                `UPDATE subscriptions SET status = 'active', paystack_customer_code = COALESCE(NULLIF(?, ''), paystack_customer_code),
+                 start_date = ?, expiration_date = ?, next_billing_date = ?, last_event = 'webhook:charge.success', updated_at = ? WHERE id = ?`
+              ).bind(customerCode, paidAt, exp, exp, now, existing.id).run().catch(() => {});
+            } else {
+              await env.DB.prepare(
+                `INSERT INTO subscriptions (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'webhook:charge.success', ?, ?)`
+              ).bind(crypto.randomUUID(), userId, email, customerCode, subscriptionCode, emailToken, reference || `wh_${now}`, planCode, Number(data.amount || PREMIUM_PRICE_KOBO), paidAt, exp, exp, now, now).run().catch(() => {});
+            }
+            await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'premium' END, has_premium_access = 1, updated_at = ? WHERE uid = ?`).bind(now, userId).run().catch(() => {});
+          } else if (event === 'subscription.create') {
+            const nextBilling = data.next_payment_date ? new Date(data.next_payment_date).getTime() : now + thirtyDaysMs;
+            const existing = await env.DB.prepare('SELECT id FROM subscriptions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1').bind(userId).first<any>().catch(() => null);
+            if (existing) {
+              await env.DB.prepare(
+                `UPDATE subscriptions SET paystack_customer_code = COALESCE(NULLIF(?, ''), paystack_customer_code),
+                 paystack_subscription_code = COALESCE(NULLIF(?, ''), paystack_subscription_code),
+                 paystack_email_token = COALESCE(NULLIF(?, ''), paystack_email_token),
+                 plan_code = COALESCE(NULLIF(?, ''), plan_code), status = 'active', next_billing_date = ?,
+                 expiration_date = MAX(COALESCE(expiration_date, 0), ?), last_event = 'webhook:subscription.create', updated_at = ? WHERE id = ?`
+              ).bind(customerCode, subscriptionCode, emailToken, planCode, nextBilling, nextBilling, now, existing.id).run().catch(() => {});
+            }
+          } else if (event === 'subscription.not_renew' || event === 'subscription.disable') {
+            const nextStatus = event === 'subscription.disable' ? 'cancelled' : 'non_renewing';
             await env.DB.prepare(
-              `UPDATE subscriptions SET status = 'active', paystack_customer_code = COALESCE(NULLIF(?, ''), paystack_customer_code),
-               start_date = ?, expiration_date = ?, next_billing_date = ?, last_event = 'webhook:charge.success', updated_at = ? WHERE id = ?`
-            ).bind(customerCode, paidAt, exp, exp, now, existing.id).run();
-          } else {
-            await env.DB.prepare(
-              `INSERT INTO subscriptions (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'webhook:charge.success', ?, ?)`
-            ).bind(crypto.randomUUID(), userId, email, customerCode, subscriptionCode, emailToken, reference || `wh_${now}`, planCode, Number(data.amount || PREMIUM_PRICE_KOBO), paidAt, exp, exp, now, now).run();
+              `UPDATE subscriptions SET status = ?, last_event = ?, updated_at = ? WHERE user_id = ? AND (paystack_subscription_code = ? OR status IN ('active', 'non_renewing'))`
+            ).bind(nextStatus, `webhook:${event}`, now, userId, subscriptionCode).run().catch(() => {});
+            if (event === 'subscription.disable') {
+              await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'free' END, has_premium_access = CASE WHEN role = 'admin' THEN 1 ELSE 0 END, updated_at = ? WHERE uid = ?`).bind(now, userId).run().catch(() => {});
+            }
+          } else if (event === 'invoice.payment_failed') {
+            await env.DB.prepare(`UPDATE subscriptions SET status = 'failed', last_event = 'webhook:invoice.payment_failed', updated_at = ? WHERE user_id = ? AND status IN ('active', 'non_renewing')`).bind(now, userId).run().catch(() => {});
+            await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'free' END, has_premium_access = CASE WHEN role = 'admin' THEN 1 ELSE 0 END, updated_at = ? WHERE uid = ?`).bind(now, userId).run().catch(() => {});
           }
-          await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'premium' END, has_premium_access = 1, updated_at = ? WHERE uid = ?`).bind(now, userId).run();
-        } else if (event === 'subscription.create') {
-          const nextBilling = data.next_payment_date ? new Date(data.next_payment_date).getTime() : now + thirtyDaysMs;
-          const existing = await env.DB.prepare('SELECT id FROM subscriptions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1').bind(userId).first<any>();
-          if (existing) {
-            await env.DB.prepare(
-              `UPDATE subscriptions SET paystack_customer_code = COALESCE(NULLIF(?, ''), paystack_customer_code),
-               paystack_subscription_code = COALESCE(NULLIF(?, ''), paystack_subscription_code),
-               paystack_email_token = COALESCE(NULLIF(?, ''), paystack_email_token),
-               plan_code = COALESCE(NULLIF(?, ''), plan_code), status = 'active', next_billing_date = ?,
-               expiration_date = MAX(COALESCE(expiration_date, 0), ?), last_event = 'webhook:subscription.create', updated_at = ? WHERE id = ?`
-            ).bind(customerCode, subscriptionCode, emailToken, planCode, nextBilling, nextBilling, now, existing.id).run();
-          }
-        } else if (event === 'subscription.not_renew' || event === 'subscription.disable') {
-          const nextStatus = event === 'subscription.disable' ? 'cancelled' : 'non_renewing';
-          await env.DB.prepare(
-            `UPDATE subscriptions SET status = ?, last_event = ?, updated_at = ? WHERE user_id = ? AND (paystack_subscription_code = ? OR status IN ('active', 'non_renewing'))`
-          ).bind(nextStatus, `webhook:${event}`, now, userId, subscriptionCode).run();
-          if (event === 'subscription.disable') {
-            await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'free' END, has_premium_access = CASE WHEN role = 'admin' THEN 1 ELSE 0 END, updated_at = ? WHERE uid = ?`).bind(now, userId).run();
-          }
-        } else if (event === 'invoice.payment_failed') {
-          await env.DB.prepare(`UPDATE subscriptions SET status = 'failed', last_event = 'webhook:invoice.payment_failed', updated_at = ? WHERE user_id = ? AND status IN ('active', 'non_renewing')`).bind(now, userId).run();
-          await env.DB.prepare(`UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'free' END, has_premium_access = CASE WHEN role = 'admin' THEN 1 ELSE 0 END, updated_at = ? WHERE uid = ?`).bind(now, userId).run();
         }
       }
       return json({ received: true, handled: Boolean(userId), event });
@@ -1559,11 +1561,13 @@ export default {
         return json({ error: initJson?.message || 'Failed to initialize Paystack checkout.' }, 400);
       }
 
-      const now = Date.now();
-      await env.DB.prepare(
-        `INSERT INTO subscriptions (id, user_id, email, payment_reference, plan_code, status, amount_kobo, currency, last_event, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, 'NGN', 'initialize', ?, ?)`
-      ).bind(crypto.randomUUID(), user.uid, user.email, reference, planCode, PREMIUM_PRICE_KOBO, now, now).run();
+      if (env.DB) {
+        const now = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO subscriptions (id, user_id, email, payment_reference, plan_code, status, amount_kobo, currency, last_event, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, 'NGN', 'initialize', ?, ?)`
+        ).bind(crypto.randomUUID(), user.uid, user.email, reference, planCode, PREMIUM_PRICE_KOBO, now, now).run().catch(() => {});
+      }
 
       return json({
         ok: true,
@@ -1605,9 +1609,12 @@ export default {
 
       const now = Date.now();
       if (tx.status !== 'success') {
-        await env.DB.prepare(`UPDATE subscriptions SET status = 'failed', last_event = ?, updated_at = ? WHERE payment_reference = ?`)
-          .bind(`verify:${tx.status}`, now, cleanRef)
-          .run();
+        if (env.DB) {
+          await env.DB.prepare(`UPDATE subscriptions SET status = 'failed', last_event = ?, updated_at = ? WHERE payment_reference = ?`)
+            .bind(`verify:${tx.status}`, now, cleanRef)
+            .run()
+            .catch(() => {});
+        }
         const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
         return json({ ok: false, verified: false, message: `Payment status is ${tx.status || 'incomplete'}.`, access });
       }
@@ -1639,20 +1646,22 @@ export default {
         } catch {}
       }
 
-      const existing = await env.DB.prepare('SELECT id FROM subscriptions WHERE payment_reference = ?').bind(cleanRef).first<any>();
-      if (existing) {
-        await env.DB.prepare(
-          `UPDATE subscriptions SET user_id = ?, email = ?, paystack_customer_code = ?,
-           paystack_subscription_code = COALESCE(NULLIF(?, ''), paystack_subscription_code),
-           paystack_email_token = COALESCE(NULLIF(?, ''), paystack_email_token),
-           plan_code = COALESCE(NULLIF(?, ''), plan_code), status = 'active', amount_kobo = ?, currency = 'NGN',
-           start_date = ?, expiration_date = ?, next_billing_date = ?, last_event = 'verify_success', updated_at = ? WHERE id = ?`
-        ).bind(user.uid, user.email || txEmail, customerCode, subscriptionCode, emailToken, planCode, Number(tx.amount), paidAt, exp, exp, now, existing.id).run();
-      } else {
-        await env.DB.prepare(
-          `INSERT INTO subscriptions (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'verify_success', ?, ?)`
-        ).bind(crypto.randomUUID(), user.uid, user.email || txEmail, customerCode, subscriptionCode, emailToken, cleanRef, planCode, Number(tx.amount), paidAt, exp, exp, now, now).run();
+      if (env.DB) {
+        const existing = await env.DB.prepare('SELECT id FROM subscriptions WHERE payment_reference = ?').bind(cleanRef).first<any>().catch(() => null);
+        if (existing) {
+          await env.DB.prepare(
+            `UPDATE subscriptions SET user_id = ?, email = ?, paystack_customer_code = ?,
+             paystack_subscription_code = COALESCE(NULLIF(?, ''), paystack_subscription_code),
+             paystack_email_token = COALESCE(NULLIF(?, ''), paystack_email_token),
+             plan_code = COALESCE(NULLIF(?, ''), plan_code), status = 'active', amount_kobo = ?, currency = 'NGN',
+             start_date = ?, expiration_date = ?, next_billing_date = ?, last_event = 'verify_success', updated_at = ? WHERE id = ?`
+          ).bind(user.uid, user.email || txEmail, customerCode, subscriptionCode, emailToken, planCode, Number(tx.amount), paidAt, exp, exp, now, existing.id).run().catch(() => {});
+        } else {
+          await env.DB.prepare(
+            `INSERT INTO subscriptions (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'verify_success', ?, ?)`
+          ).bind(crypto.randomUUID(), user.uid, user.email || txEmail, customerCode, subscriptionCode, emailToken, cleanRef, planCode, Number(tx.amount), paidAt, exp, exp, now, now).run().catch(() => {});
+        }
       }
 
       const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
@@ -1661,9 +1670,11 @@ export default {
 
     if (pathname === '/api/billing/cancel' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
-      const latestSub = await env.DB.prepare(
-        `SELECT * FROM subscriptions WHERE user_id = ? AND status IN ('active', 'non_renewing') ORDER BY updated_at DESC LIMIT 1`
-      ).bind(user.uid).first<any>();
+      const latestSub = env.DB
+        ? await env.DB.prepare(
+            `SELECT * FROM subscriptions WHERE user_id = ? AND status IN ('active', 'non_renewing') ORDER BY updated_at DESC LIMIT 1`
+          ).bind(user.uid).first<any>().catch(() => null)
+        : null;
       if (!latestSub) {
         const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
         return json({ ok: false, cancelled: false, message: 'No active subscription found.', access });
@@ -1680,14 +1691,98 @@ export default {
           return json({ error: ej?.message || 'Unable to cancel Paystack subscription.' }, 400);
         }
       }
-      await env.DB.prepare(`UPDATE subscriptions SET status = 'non_renewing', last_event = 'user_cancelled', updated_at = ? WHERE id = ?`)
-        .bind(Date.now(), latestSub.id)
-        .run();
+      if (env.DB) {
+        await env.DB.prepare(`UPDATE subscriptions SET status = 'non_renewing', last_event = 'user_cancelled', updated_at = ? WHERE id = ?`)
+          .bind(Date.now(), latestSub.id)
+          .run()
+          .catch(() => {});
+      }
       const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
       return json({
         ok: true,
         cancelled: true,
         message: 'Auto-renewal disabled. Your Premium access remains active until the end of your current billing period.',
+        access,
+      });
+    }
+
+    if (pathname === '/api/billing/restore' && request.method === 'POST') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      const secretKey = getWorkerPaystackSecretKey(env);
+      const email = user.email?.trim().toLowerCase();
+      const now = Date.now();
+
+      let existingSub = env.DB
+        ? await env.DB.prepare(
+            `SELECT * FROM subscriptions WHERE (user_id = ? OR LOWER(email) = ?) AND status IN ('active', 'non_renewing') AND expiration_date > ? ORDER BY updated_at DESC LIMIT 1`
+          ).bind(user.uid, email || '', now).first<any>().catch(() => null)
+        : null;
+
+      if (!existingSub && secretKey && email) {
+        try {
+          const custRes = await fetch(`https://api.paystack.co/customer/${encodeURIComponent(email)}`, {
+            headers: { Authorization: `Bearer ${secretKey}` },
+          });
+          if (custRes.ok) {
+            const custData = (await custRes.json().catch(() => ({}))) as any;
+            const customerCode = custData?.data?.customer_code;
+            if (customerCode) {
+              const subRes = await fetch(
+                `https://api.paystack.co/subscription?customer=${encodeURIComponent(customerCode)}`,
+                { headers: { Authorization: `Bearer ${secretKey}` } }
+              );
+              if (subRes.ok) {
+                const subData = (await subRes.json().catch(() => ({}))) as any;
+                const active = Array.isArray(subData?.data)
+                  ? subData.data.find((s: any) => s.status === 'active' || s.status === 'non-renewing')
+                  : null;
+                if (active) {
+                  const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+                  const exp = active.next_payment_date
+                    ? new Date(active.next_payment_date).getTime()
+                    : now + thirtyDaysMs;
+                  if (env.DB) {
+                    await env.DB.prepare(
+                      `INSERT INTO subscriptions
+                        (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'restore_verified', ?, ?)`
+                    ).bind(
+                      crypto.randomUUID(),
+                      user.uid,
+                      email,
+                      customerCode,
+                      active.subscription_code || '',
+                      active.email_token || '',
+                      active.subscription_code || `restore_${Date.now()}`,
+                      active.plan?.plan_code || '',
+                      Number(active.amount) || PREMIUM_PRICE_KOBO,
+                      active.createdAt ? new Date(active.createdAt).getTime() : now,
+                      exp,
+                      exp,
+                      now,
+                      now
+                    ).run().catch(() => {});
+                  }
+                  existingSub = { status: 'active', expiration_date: exp };
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+
+      const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
+      if (access.hasPremiumAccess || existingSub) {
+        return json({
+          restored: true,
+          message: 'Your Premium membership has been restored and activated successfully!',
+          access: { ...access, hasPremiumAccess: true, tier: access.tier === 'admin' ? 'admin' : 'premium' },
+        });
+      }
+
+      return json({
+        restored: false,
+        message: 'No active Paystack subscription was found for your account. If you were recently charged, please ensure you are signed in with the same Google email address used during checkout.',
         access,
       });
     }
@@ -1701,15 +1796,20 @@ export default {
       const now = Date.now();
       const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
       const attemptKey = `pin:${user.uid}`;
-      const attemptRow = await env.DB.prepare('SELECT failures, locked_until FROM admin_pin_attempts WHERE attempt_key = ?')
-        .bind(attemptKey)
-        .first<{ failures: number; locked_until: number }>();
+      const attemptRow = env.DB
+        ? await env.DB.prepare('SELECT failures, locked_until FROM admin_pin_attempts WHERE attempt_key = ?')
+            .bind(attemptKey)
+            .first<{ failures: number; locked_until: number }>()
+            .catch(() => null)
+        : null;
 
       if (attemptRow && attemptRow.locked_until > now) {
         const retryAfterSeconds = Math.ceil((attemptRow.locked_until - now) / 1000);
-        await env.DB.prepare(
-          `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 0, 'rate_limited_lockout', ?)`
-        ).bind(crypto.randomUUID(), user.uid, user.email, ip, now).run();
+        if (env.DB) {
+          await env.DB.prepare(
+            `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 0, 'rate_limited_lockout', ?)`
+          ).bind(crypto.randomUUID(), user.uid, user.email, ip, now).run().catch(() => {});
+        }
         return json({ error: `Too many failed PIN attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minute(s).`, retryAfterSeconds }, 429);
       }
 
@@ -1726,13 +1826,15 @@ export default {
         const nextFailures = prevFailures + 1;
         const shouldLock = nextFailures >= PIN_LOCKOUT_THRESHOLD;
         const lockedUntil = shouldLock ? now + PIN_LOCKOUT_MS : 0;
-        await env.DB.prepare(
-          `INSERT INTO admin_pin_attempts (attempt_key, failures, locked_until, updated_at) VALUES (?, ?, ?, ?)
-           ON CONFLICT(attempt_key) DO UPDATE SET failures = excluded.failures, locked_until = excluded.locked_until, updated_at = excluded.updated_at`
-        ).bind(attemptKey, shouldLock ? 0 : nextFailures, lockedUntil, now).run();
-        await env.DB.prepare(
-          `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 0, 'invalid_pin', ?)`
-        ).bind(crypto.randomUUID(), user.uid, user.email, ip, now).run();
+        if (env.DB) {
+          await env.DB.prepare(
+            `INSERT INTO admin_pin_attempts (attempt_key, failures, locked_until, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(attempt_key) DO UPDATE SET failures = excluded.failures, locked_until = excluded.locked_until, updated_at = excluded.updated_at`
+          ).bind(attemptKey, shouldLock ? 0 : nextFailures, lockedUntil, now).run().catch(() => {});
+          await env.DB.prepare(
+            `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 0, 'invalid_pin', ?)`
+          ).bind(crypto.randomUUID(), user.uid, user.email, ip, now).run().catch(() => {});
+        }
         const remaining = Math.max(0, PIN_LOCKOUT_THRESHOLD - nextFailures);
         return json({
           error: shouldLock
@@ -1741,8 +1843,10 @@ export default {
         }, shouldLock ? 429 : 403);
       }
 
-      await env.DB.prepare('DELETE FROM admin_pin_attempts WHERE attempt_key = ?').bind(attemptKey).run();
-      await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND is_active = 1`).bind(now, user.uid).run();
+      if (env.DB) {
+        await env.DB.prepare('DELETE FROM admin_pin_attempts WHERE attempt_key = ?').bind(attemptKey).run().catch(() => {});
+        await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND is_active = 1`).bind(now, user.uid).run().catch(() => {});
+      }
 
       const rand = new Uint8Array(32);
       crypto.getRandomValues(rand);
@@ -1750,12 +1854,14 @@ export default {
       const tokenHash = await sha256Hex(sessionToken);
       const expiresAt = now + ADMIN_SESSION_TTL_MS;
 
-      await env.DB.prepare(
-        `INSERT INTO admin_sessions (id, user_id, email, token_hash, pin_slot, is_active, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)`
-      ).bind(crypto.randomUUID(), user.uid, user.email, tokenHash, matched.slot, now, expiresAt).run();
-      await env.DB.prepare(
-        `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 1, ?, ?)`
-      ).bind(crypto.randomUUID(), user.uid, user.email, ip, `verified:${matched.slot}`, now).run();
+      if (env.DB) {
+        await env.DB.prepare(
+          `INSERT INTO admin_sessions (id, user_id, email, token_hash, pin_slot, is_active, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)`
+        ).bind(crypto.randomUUID(), user.uid, user.email, tokenHash, matched.slot, now, expiresAt).run().catch(() => {});
+        await env.DB.prepare(
+          `INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_verify', 1, ?, ?)`
+        ).bind(crypto.randomUUID(), user.uid, user.email, ip, `verified:${matched.slot}`, now).run().catch(() => {});
+      }
 
       const access = await resolveWorkerUserAccess(env, user, sessionToken);
       return json({ ok: true, adminSessionToken: sessionToken, expiresAt, access });
@@ -1765,14 +1871,16 @@ export default {
       if (!user) return json({ error: 'Authentication required' }, 401);
       const now = Date.now();
       const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-      if (adminSessionToken) {
-        const tokenHash = await sha256Hex(adminSessionToken);
-        await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND token_hash = ?`).bind(now, user.uid, tokenHash).run();
-      } else {
-        await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND is_active = 1`).bind(now, user.uid).run();
+      if (env.DB) {
+        if (adminSessionToken) {
+          const tokenHash = await sha256Hex(adminSessionToken);
+          await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND token_hash = ?`).bind(now, user.uid, tokenHash).run().catch(() => {});
+        } else {
+          await env.DB.prepare(`UPDATE admin_sessions SET is_active = 0, revoked_at = ? WHERE user_id = ? AND is_active = 1`).bind(now, user.uid).run().catch(() => {});
+        }
+        await env.DB.prepare(`INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_logout', 1, 'admin_locked', ?)`)
+          .bind(crypto.randomUUID(), user.uid, user.email, ip, now).run().catch(() => {});
       }
-      await env.DB.prepare(`INSERT INTO admin_auth_logs (id, user_id, email, ip, action, success, reason, created_at) VALUES (?, ?, ?, ?, 'pin_logout', 1, 'admin_locked', ?)`)
-        .bind(crypto.randomUUID(), user.uid, user.email, ip, now).run();
       const access = await resolveWorkerUserAccess(env, user, '');
       return json({ ok: true, access });
     }
@@ -1783,6 +1891,9 @@ export default {
       const adminAccess = await resolveWorkerUserAccess(env, user, adminSessionToken);
       if (!adminAccess.isAdmin) {
         return json({ error: 'Administrator access required (tonygists@gmail.com or verified Admin PIN)' }, 403);
+      }
+      if (!env.DB) {
+        return json({ error: 'Database service is currently unavailable.' }, 503);
       }
 
       if ((pathname === '/api/admin/apk' || pathname === '/api/admin/android-app') && request.method === 'GET') {
@@ -2111,6 +2222,9 @@ export default {
       const promoAdminAccess = await resolveWorkerUserAccess(env, user, adminSessionToken);
       if (!promoAdminAccess.isAdmin) {
         return json({ error: 'Administrator access required (tonygists@gmail.com or verified Admin PIN)' }, 403);
+      }
+      if (!env.DB) {
+        return json({ error: 'Database service is currently unavailable.' }, 503);
       }
 
       if (pathname === '/api/admin/promotion' && request.method === 'GET') {

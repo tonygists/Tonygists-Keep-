@@ -462,6 +462,16 @@ export const api = {
     });
   },
 
+  restoreBillingPurchase() {
+    return apiFetch<{
+      restored: boolean;
+      message: string;
+      access: EntitlementState;
+    }>('/api/billing/restore', {
+      method: 'POST',
+    });
+  },
+
   async verifyAdminPin(pin: string) {
     const res = await apiFetch<{
       ok: boolean;

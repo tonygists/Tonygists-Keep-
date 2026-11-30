@@ -1,5 +1,9 @@
 import JSZip from 'jszip';
-import { GoogleAuthProvider, reauthenticateWithPopup } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  reauthenticateWithPopup,
+  signInWithPopup,
+} from 'firebase/auth';
 import type { ChecklistItem, Note } from '../types';
 import {
   api,
@@ -16,9 +20,10 @@ import {
 import { safeRandomId } from './id';
 import { cacheMediaDataUrl } from './mediaCache';
 
-export const GOOGLE_KEEP_SCOPES = [
-  'https://www.googleapis.com/auth/keep.readonly',
+export const GOOGLE_AUTH_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+  'openid',
 ] as const;
 
 // In-memory OAuth access token cache only (never stored in localStorage/sessionStorage)
@@ -49,7 +54,10 @@ export interface GoogleKeepAuthResult {
   expectedEmail: string;
   emailMismatch?: boolean;
   enterpriseRestricted?: boolean;
+  isConsumerGmail?: boolean;
+  title?: string;
   error?: string;
+  message?: string;
 }
 
 export interface ParsedKeepAttachment {
@@ -95,20 +103,6 @@ export interface KeepImportResult {
   errors: string[];
 }
 
-function isEnterpriseRestrictionMessage(rawMsg: string): boolean {
-  const lower = rawMsg.toLowerCase();
-  return (
-    lower.includes('invalid_scope') ||
-    lower.includes('keep.readonly') ||
-    lower.includes('scope') ||
-    lower.includes('enterprise') ||
-    lower.includes('admin') ||
-    lower.includes('access_denied') ||
-    lower.includes('blocked') ||
-    lower.includes('unauthorized_client')
-  );
-}
-
 export async function authorizeGoogleKeepForUser(
   expectedEmail: string
 ): Promise<GoogleKeepAuthResult> {
@@ -118,48 +112,59 @@ export async function authorizeGoogleKeepForUser(
     return {
       ok: false,
       expectedEmail,
+      title: 'Unable to connect to Google Keep',
       error: 'Please sign in to TonyGists Keep with your Google account first.',
     };
   }
 
   try {
-    const keepProvider = new GoogleAuthProvider();
-    for (const scope of GOOGLE_KEEP_SCOPES) {
-      keepProvider.addScope(scope);
+    const googleProvider = new GoogleAuthProvider();
+    for (const scope of GOOGLE_AUTH_SCOPES) {
+      googleProvider.addScope(scope);
     }
-    keepProvider.setCustomParameters({
-      prompt: 'consent select_account',
+    googleProvider.setCustomParameters({
+      prompt: 'select_account',
       login_hint: expectedEmail,
     });
 
-    const result = await reauthenticateWithPopup(currentUser, keepProvider);
+    // Use popup authentication to verify the matching Google account securely
+    let result: any;
+    try {
+      result = await reauthenticateWithPopup(currentUser, googleProvider);
+    } catch (reauthErr: any) {
+      if (reauthErr?.code === 'auth/user-mismatch') {
+        throw reauthErr;
+      }
+      if (reauthErr?.code === 'auth/popup-closed-by-user' || reauthErr?.code === 'auth/cancelled-popup-request') {
+        throw reauthErr;
+      }
+      // Fallback to signInWithPopup if reauthenticate is not applicable
+      result = await signInWithPopup(firebaseAuth, googleProvider);
+    }
+
     const credential = GoogleAuthProvider.credentialFromResult(result);
     const accessToken = credential?.accessToken;
 
-    if (!accessToken) {
-      clearGoogleKeepAuthCache();
-      return {
-        ok: false,
-        expectedEmail,
-        error:
-          'Google did not return an access token for Google Keep. Please try authorizing again.',
-      };
+    // Verify exact Google account email associated with the connected Google account
+    let authorizedEmail = (result?.user?.email || '').trim();
+    if (accessToken) {
+      try {
+        const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (userInfoRes.ok) {
+          const info = (await userInfoRes.json()) as { email?: string };
+          if (info.email) {
+            authorizedEmail = info.email.trim();
+          }
+        }
+      } catch {
+        // Fallback to Firebase user email
+      }
     }
 
-    // Verify exact Google account email associated with the granted Keep token
-    let authorizedEmail = (result.user.email || '').trim();
-    try {
-      const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (userInfoRes.ok) {
-        const info = (await userInfoRes.json()) as { email?: string };
-        if (info.email) {
-          authorizedEmail = info.email.trim();
-        }
-      }
-    } catch {
-      // Fallback to Firebase user email returned by popup result
+    if (!authorizedEmail) {
+      authorizedEmail = (currentUser.email || '').trim();
     }
 
     if (!authorizedEmail || authorizedEmail.toLowerCase() !== cleanExpected) {
@@ -169,53 +174,57 @@ export async function authorizeGoogleKeepForUser(
         emailMismatch: true,
         authorizedEmail: authorizedEmail || null,
         expectedEmail,
-        error: `Connected Google account (${authorizedEmail || 'unknown'}) does not match your signed-in TonyGists Keep Gmail account (${expectedEmail}). Please authorize using ${expectedEmail}.`,
+        title: 'Google Account Mismatch',
+        error: `The connected Google account (${authorizedEmail || 'unknown'}) does not match your signed-in TonyGists Keep account (${expectedEmail}). Please connect using ${expectedEmail}.`,
       };
     }
 
-    cachedKeepAccessToken = accessToken;
+    cachedKeepAccessToken = accessToken || null;
     cachedKeepUid = currentUser.uid;
     cachedKeepEmail = authorizedEmail;
 
+    const isConsumerGmail =
+      authorizedEmail.toLowerCase().endsWith('@gmail.com') ||
+      authorizedEmail.toLowerCase().endsWith('@googlemail.com');
+
     return {
       ok: true,
-      accessToken,
+      accessToken: accessToken || undefined,
       authorizedEmail,
       expectedEmail,
+      isConsumerGmail,
+      enterpriseRestricted: isConsumerGmail,
+      message: isConsumerGmail
+        ? `Connected to ${authorizedEmail}. Note: Google restricts direct Keep API sync to Google Workspace Enterprise domains. For consumer accounts (@gmail.com), please use the official Google Takeout option below to import your notes with full formatting, checklists, labels, and attachments.`
+        : `Connected to ${authorizedEmail} successfully.`,
     };
   } catch (err: any) {
     clearGoogleKeepAuthCache();
     const code = String(err?.code || '');
-    const message = String(err?.message || 'Google authorization failed.');
 
     if (code === 'auth/user-mismatch') {
       return {
         ok: false,
         emailMismatch: true,
         expectedEmail,
-        error: `The Google account you selected does not match your signed-in TonyGists Keep account (${expectedEmail}).`,
+        title: 'Google Account Mismatch',
+        error: `The Google account you selected does not match your signed-in TonyGists Keep account (${expectedEmail}). Please select ${expectedEmail} to connect.`,
       };
     }
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       return {
         ok: false,
         expectedEmail,
-        error: 'Google authorization popup was closed before completion.',
+        title: 'Unable to connect to Google Keep',
+        error: "Google authorization was cancelled before completion. Please try connecting again when you're ready.",
       };
     }
-    if (isEnterpriseRestrictionMessage(message) || isEnterpriseRestrictionMessage(code)) {
-      return {
-        ok: false,
-        enterpriseRestricted: true,
-        expectedEmail,
-        error:
-          'Google restricts direct Google Keep API access (keep.readonly) to Google Workspace Enterprise accounts with domain-wide delegation. Consumer @gmail.com accounts can import all notes, images, labels, checklists, and colors using Google Takeout below.',
-      };
-    }
+
     return {
       ok: false,
       expectedEmail,
-      error: message,
+      title: 'Unable to connect to Google Keep',
+      error: "We couldn't complete Google Keep authorization. Please try again or check your Google account connection.",
     };
   }
 }

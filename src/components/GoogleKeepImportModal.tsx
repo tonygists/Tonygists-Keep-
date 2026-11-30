@@ -503,26 +503,43 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
                       {authResult && !authResult.ok && (
                         <div
-                          className={`rounded-xl border p-3.5 text-xs space-y-2 ${
+                          className={`rounded-2xl border p-4 text-xs space-y-3 ${
                             authResult.emailMismatch
-                              ? 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
-                              : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                              ? 'border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/40 text-red-800 dark:text-red-200'
+                              : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
                           }`}
                         >
-                          <div className="flex items-start gap-2">
-                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                            <span>{authResult.error}</span>
+                          <div className="flex items-start gap-2.5">
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                            <div className="space-y-1 flex-1">
+                              <h4 className="font-semibold text-sm leading-tight">
+                                {authResult.title || 'Unable to connect to Google Keep'}
+                              </h4>
+                              <p className="leading-relaxed">{authResult.error}</p>
+                            </div>
                           </div>
-                          {authResult.enterpriseRestricted && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1 pl-6.5">
                             <button
                               type="button"
-                              onClick={() => setImportSourceMode('takeout')}
-                              className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs inline-flex items-center gap-1.5"
+                              onClick={handleConnectGoogleKeep}
+                              disabled={authLoading}
+                              className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-60"
+                            >
+                              {authLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                              Retry Connection
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setImportSourceMode('takeout');
+                                setParseError(null);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition"
                             >
                               <FileArchive className="w-3.5 h-3.5" />
-                              Import via Google Takeout (.zip / .json)
+                              Use Google Takeout (.zip / .json)
                             </button>
-                          )}
+                          </div>
                         </div>
                       )}
                     </div>

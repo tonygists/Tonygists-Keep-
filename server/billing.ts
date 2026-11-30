@@ -819,3 +819,117 @@ export async function cancelPaystackSubscription(
     access: resolveUserAccess(user, adminSessionToken),
   };
 }
+
+export async function restoreBillingSubscription(
+  user: FirebaseUserIdentity,
+  adminSessionToken?: string
+): Promise<{
+  restored: boolean;
+  message: string;
+  access: ResolvedUserAccess;
+}> {
+  const email = (user.email || '').trim().toLowerCase();
+  const now = Date.now();
+
+  // 1. Check local database for active subscriptions by user_id
+  let existingSub = db
+    .prepare(
+      `SELECT * FROM subscriptions WHERE user_id = ? AND status IN ('active', 'non_renewing') AND expiration_date > ? ORDER BY updated_at DESC LIMIT 1`
+    )
+    .get(user.uid, now) as any;
+
+  // 2. If not found by user_id, check by verified email
+  if (!existingSub && email) {
+    existingSub = db
+      .prepare(
+        `SELECT * FROM subscriptions WHERE LOWER(email) = ? AND status IN ('active', 'non_renewing') AND expiration_date > ? ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(email, now) as any;
+
+    if (existingSub) {
+      db.prepare(`UPDATE subscriptions SET user_id = ?, updated_at = ? WHERE id = ?`).run(
+        user.uid,
+        now,
+        existingSub.id
+      );
+      db.prepare(
+        `UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'premium' END, has_premium_access = 1, updated_at = ? WHERE uid = ?`
+      ).run(now, user.uid);
+    }
+  }
+
+  // 3. Query Paystack if secret key is configured
+  const secretKey = getPaystackSecretKey();
+  if (!existingSub && secretKey && email) {
+    try {
+      const custRes = await fetch(`https://api.paystack.co/customer/${encodeURIComponent(email)}`, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      if (custRes.ok) {
+        const custData = (await custRes.json()) as any;
+        const customerCode = custData?.data?.customer_code;
+        if (customerCode) {
+          const subRes = await fetch(
+            `https://api.paystack.co/subscription?customer=${encodeURIComponent(customerCode)}`,
+            { headers: { Authorization: `Bearer ${secretKey}` } }
+          );
+          if (subRes.ok) {
+            const subData = (await subRes.json()) as any;
+            const active = Array.isArray(subData?.data)
+              ? subData.data.find((s: any) => s.status === 'active' || s.status === 'non-renewing')
+              : null;
+            if (active) {
+              const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+              const exp = active.next_payment_date
+                ? new Date(active.next_payment_date).getTime()
+                : now + thirtyDaysMs;
+              const subId = crypto.randomUUID();
+              db.prepare(
+                `INSERT INTO subscriptions
+                  (id, user_id, email, paystack_customer_code, paystack_subscription_code, paystack_email_token, payment_reference, plan_code, status, amount_kobo, currency, start_date, expiration_date, next_billing_date, last_event, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 'NGN', ?, ?, ?, 'restore_verified', ?, ?)`
+              ).run(
+                subId,
+                user.uid,
+                email,
+                customerCode,
+                active.subscription_code || '',
+                active.email_token || '',
+                active.subscription_code || `restore_${Date.now()}`,
+                active.plan?.plan_code || '',
+                Number(active.amount) || PREMIUM_PRICE_KOBO,
+                active.createdAt ? new Date(active.createdAt).getTime() : now,
+                exp,
+                exp,
+                now,
+                now
+              );
+              db.prepare(
+                `UPDATE user_accounts SET role = CASE WHEN role = 'admin' THEN 'admin' ELSE 'premium' END, has_premium_access = 1, updated_at = ? WHERE uid = ?`
+              ).run(now, user.uid);
+              existingSub = db.prepare('SELECT * FROM subscriptions WHERE id = ?').get(subId) as any;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Error verifying customer with Paystack during restore:', err);
+    }
+  }
+
+  const access = resolveUserAccess(user, adminSessionToken);
+  if (access.hasPremiumAccess) {
+    return {
+      restored: true,
+      message: 'Your Premium membership has been restored and activated successfully!',
+      access,
+    };
+  }
+
+  return {
+    restored: false,
+    message: 'No active Paystack subscription was found for your account. If you were recently charged, please ensure you are signed in with the same Google email address used during checkout.',
+    access,
+  };
+}
+

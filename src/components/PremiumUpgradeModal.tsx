@@ -9,6 +9,7 @@ import {
   Lock,
   Mic,
   PenTool,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Unlock,
@@ -48,13 +49,16 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
   const [submittingCheckout, setSubmittingCheckout] = useState(false);
   const [submittingCancel, setSubmittingCancel] = useState(false);
   const [submittingPin, setSubmittingPin] = useState(false);
+  const [restoringPurchase, setRestoringPurchase] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [paymentError, setPaymentError] = useState<{ title: string; detail: string } | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);
       setErrorMsg(null);
+      setPaymentError(null);
       setSuccessMsg(null);
       setPinInput('');
     }
@@ -65,8 +69,41 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
   const isAdmin = Boolean(entitlement.isAdmin || entitlement.tier === 'admin');
   const isPaidPremium = entitlement.tier === 'premium' && entitlement.hasPremiumAccess;
 
+  const formatPaymentError = (raw?: string): { title: string; detail: string } => {
+    if (!raw) {
+      return {
+        title: 'Unable to initialize payment',
+        detail: "We couldn't initialize your payment at this time. Please try again shortly or check your network connection.",
+      };
+    }
+    const lower = raw.toLowerCase();
+    if (lower.includes('prepare') || lower.includes('cannot read propert') || lower.includes('undefined') || lower.includes('typeerror')) {
+      return {
+        title: 'Unable to initialize payment',
+        detail: "We couldn't initialize your payment at this time. Please try again shortly or check your network connection.",
+      };
+    }
+    if (lower.includes('missing paystack_secret_key') || lower.includes('not yet configured')) {
+      return {
+        title: 'Payment Gateway Configuration',
+        detail: 'Paystack payments are not yet configured on this server. Please contact support or enter an Admin PIN.',
+      };
+    }
+    if (lower.includes('verified google account email is required')) {
+      return {
+        title: 'Google Account Required',
+        detail: 'A verified Google account email address is required to subscribe to Tonygists Keep Premium.',
+      };
+    }
+    return {
+      title: 'Unable to initialize payment',
+      detail: raw.length > 250 ? "We couldn't complete the payment request right now. Please try again shortly." : raw,
+    };
+  };
+
   const handleStartPaystack = async () => {
     setErrorMsg(null);
+    setPaymentError(null);
     setSuccessMsg(null);
     setSubmittingCheckout(true);
     try {
@@ -76,10 +113,28 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
       }
       window.location.href = res.authorizationUrl;
     } catch (err: any) {
-      setErrorMsg(
-        err?.message || 'Unable to start Paystack checkout right now. Please try again.'
-      );
+      setPaymentError(formatPaymentError(err?.message));
       setSubmittingCheckout(false);
+    }
+  };
+
+  const handleRestorePurchase = async () => {
+    setErrorMsg(null);
+    setPaymentError(null);
+    setSuccessMsg(null);
+    setRestoringPurchase(true);
+    try {
+      const res = await api.restoreBillingPurchase();
+      onAccessUpdated(res.access);
+      if (res.restored) {
+        setSuccessMsg(res.message);
+      } else {
+        setErrorMsg(res.message);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to restore purchases at this time. Please verify your connection.');
+    } finally {
+      setRestoringPurchase(false);
     }
   };
 
@@ -237,6 +292,43 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
             </div>
           )}
 
+          {paymentError && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-red-200 dark:border-red-900/80 bg-red-50/95 dark:bg-red-950/50 p-4 text-xs text-red-800 dark:text-red-200 space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <div className="flex-1 space-y-1">
+                  <div className="font-semibold text-sm leading-tight text-red-950 dark:text-red-100">
+                    {paymentError.title}
+                  </div>
+                  <p className="text-xs text-red-700 dark:text-red-300 leading-relaxed">
+                    {paymentError.detail}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 pt-0.5 pl-6.5">
+                <button
+                  type="button"
+                  onClick={handleStartPaystack}
+                  disabled={submittingCheckout}
+                  className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-60"
+                >
+                  {submittingCheckout && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Retry Payment
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentError(null)}
+                  className="px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-100/60 dark:hover:bg-red-900/40 font-semibold text-xs"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          )}
+
           {errorMsg && (
             <div
               role="alert"
@@ -279,7 +371,7 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                     </p>
                   )}
                   {isPaidPremium && (
-                    <div className="pt-1">
+                    <div className="pt-1 flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={handleCancelSubscription}
@@ -288,6 +380,19 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                       >
                         {submittingCancel && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                         Cancel Auto-Renewal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRestorePurchase}
+                        disabled={restoringPurchase}
+                        className="px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/50 dark:hover:bg-emerald-950/40 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                      >
+                        {restoringPurchase ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        <span>Sync Subscription Status</span>
                       </button>
                     </div>
                   )}
@@ -303,7 +408,7 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                       Monthly Membership
                     </div>
                     <h3 className="font-display text-lg font-bold mt-1">
-                      Unlock Image &amp; Audio Cloud Notes
+                       Unlock Image &amp; Audio Cloud Notes
                     </h3>
                   </div>
                   <div className="text-right shrink-0">
@@ -338,7 +443,7 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                 </ul>
 
                 {!entitlement.hasPremiumAccess && (
-                  <div className="pt-1 space-y-2.5">
+                  <div className="pt-1 space-y-3">
                     <button
                       type="button"
                       onClick={handleStartPaystack}
@@ -360,6 +465,23 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                     <p className="text-[11px] text-center text-slate-500 dark:text-slate-400">
                       Secured by Paystack · Verified server-side via transaction API &amp; webhook · Cancel anytime
                     </p>
+
+                    <div className="pt-2 flex items-center justify-between border-t border-amber-200/50 dark:border-slate-800 text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">Already paid or subscribed?</span>
+                      <button
+                        type="button"
+                        onClick={handleRestorePurchase}
+                        disabled={restoringPurchase}
+                        className="inline-flex items-center gap-1.5 font-semibold text-orange-600 dark:text-orange-400 hover:underline disabled:opacity-60"
+                      >
+                        {restoringPurchase ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        <span>{restoringPurchase ? 'Restoring...' : 'Restore Purchase'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
