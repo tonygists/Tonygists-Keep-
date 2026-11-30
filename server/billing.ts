@@ -306,16 +306,74 @@ export function revokeAdminPinSession(
 // PAYSTACK API INTEGRATION
 // ============================================================
 
+function cleanEnvSecretValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let val = raw.trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"')) ||
+    (val.startsWith("'") && val.endsWith("'"))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+function resolveEnvVarWithAliases(
+  aliases: string[],
+  fuzzyMatcher?: (upperKey: string, val: string) => boolean
+): string {
+  for (const key of aliases) {
+    const val = cleanEnvSecretValue(process.env[key]);
+    if (val) return val;
+  }
+  const upperAliases = new Set(aliases.map((a) => a.toUpperCase()));
+  for (const [k, rawVal] of Object.entries(process.env)) {
+    const val = cleanEnvSecretValue(rawVal);
+    if (!val) continue;
+    const upper = k.trim().toUpperCase();
+    if (upperAliases.has(upper) || (fuzzyMatcher && fuzzyMatcher(upper, val))) {
+      return val;
+    }
+  }
+  return '';
+}
+
 export function getPaystackSecretKey(): string {
-  return (process.env.PAYSTACK_SECRET_KEY || '').trim();
+  return resolveEnvVarWithAliases(
+    [
+      'PAYSTACK_SECRET_KEY',
+      'PAYSTACK_SECRET',
+      'PAYSTACK_LIVE_SECRET_KEY',
+      'PAYSTACK_TEST_SECRET_KEY',
+      'PAYSTACK_API_SECRET',
+      'PAYSTACK_API_KEY',
+      'PAYSTACK_SK',
+    ],
+    (upper, val) =>
+      upper.includes('PAYSTACK') &&
+      (upper.includes('SECRET') || val.startsWith('sk_')) &&
+      !upper.includes('PUBLIC') &&
+      !val.startsWith('pk_')
+  );
 }
 
 export function getPaystackPublicKey(): string {
-  return (process.env.PAYSTACK_PUBLIC_KEY || '').trim();
+  return resolveEnvVarWithAliases(
+    [
+      'PAYSTACK_PUBLIC_KEY',
+      'PAYSTACK_PK',
+      'PAYSTACK_LIVE_PUBLIC_KEY',
+      'PAYSTACK_TEST_PUBLIC_KEY',
+      'VITE_PAYSTACK_PUBLIC_KEY',
+    ],
+    (upper, val) =>
+      upper.includes('PAYSTACK') &&
+      (upper.includes('PUBLIC') || val.startsWith('pk_'))
+  );
 }
 
 async function resolveOrCreateMonthlyPlan(secretKey: string): Promise<string> {
-  const configured = (process.env.PAYSTACK_PLAN_CODE || '').trim();
+  const configured = resolveEnvVarWithAliases(['PAYSTACK_PLAN_CODE', 'PAYSTACK_PLAN']);
   if (configured) return configured;
 
   // Check existing plans first so we don't duplicate plans
@@ -369,7 +427,14 @@ export async function initializePaystackCheckout(params: {
 }> {
   const secretKey = getPaystackSecretKey();
   if (!secretKey) {
-    throw new Error('Paystack payments are not yet configured on this server (missing PAYSTACK_SECRET_KEY).');
+    throw new Error(
+      'Paystack payments are not yet configured on this server (missing PAYSTACK_SECRET_KEY). If you just added it in AI Studio Secrets, restart/redeploy the app so the server reloads environment secrets.'
+    );
+  }
+  if (secretKey.startsWith('pk_')) {
+    throw new Error(
+      'PAYSTACK_SECRET_KEY is set to a Paystack public key (pk_...). Please set your Paystack secret key (sk_live_... or sk_test_...) instead.'
+    );
   }
   const email = (params.user.email || '').trim();
   if (!email) {

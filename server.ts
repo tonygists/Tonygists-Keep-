@@ -1,8 +1,15 @@
 import cookieParser from 'cookie-parser';
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
+
+const envLocalPath = path.resolve(process.cwd(), '.env.local');
+if (fs.existsSync(envLocalPath)) {
+  dotenv.config({ path: envLocalPath });
+}
+dotenv.config();
 import { createServer as createViteServer } from 'vite';
 import { createApiRouter } from './server/routes';
 

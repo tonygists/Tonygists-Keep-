@@ -88,18 +88,102 @@ function isR2BucketLike(val: unknown): val is R2Bucket {
   }
 }
 
+function cleanWorkerSecretValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let val = raw.trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"')) ||
+    (val.startsWith("'") && val.endsWith("'"))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 function readWorkerEnvVar(env: Env, key: string): string {
-  const direct = env && typeof env === 'object' ? (env as any)[key] : undefined;
-  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const direct = env && typeof env === 'object' ? cleanWorkerSecretValue((env as any)[key]) : '';
+  if (direct) return direct;
   try {
     const procEnv = (globalThis as any)?.process?.env;
-    if (procEnv && typeof procEnv[key] === 'string' && procEnv[key].trim()) {
-      return procEnv[key].trim();
+    if (procEnv) {
+      const fromProc = cleanWorkerSecretValue(procEnv[key]);
+      if (fromProc) return fromProc;
     }
   } catch {
     // Ignore when process.env is unavailable
   }
   return '';
+}
+
+function resolveWorkerEnvWithAliases(
+  env: Env,
+  aliases: string[],
+  fuzzyMatcher?: (upperKey: string, val: string) => boolean
+): string {
+  for (const key of aliases) {
+    const val = readWorkerEnvVar(env, key);
+    if (val) return val;
+  }
+  const upperAliases = new Set(aliases.map((a) => a.toUpperCase()));
+  const sources: Array<Record<string, any>> = [];
+  if (env && typeof env === 'object') sources.push(env as any);
+  try {
+    const procEnv = (globalThis as any)?.process?.env;
+    if (procEnv && typeof procEnv === 'object') sources.push(procEnv);
+  } catch {
+    // Ignore
+  }
+  for (const src of sources) {
+    for (const key of Object.keys(src)) {
+      const val = cleanWorkerSecretValue(src[key]);
+      if (!val) continue;
+      const upper = key.trim().toUpperCase();
+      if (upperAliases.has(upper) || (fuzzyMatcher && fuzzyMatcher(upper, val))) {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
+function getWorkerPaystackSecretKey(env: Env): string {
+  return resolveWorkerEnvWithAliases(
+    env,
+    [
+      'PAYSTACK_SECRET_KEY',
+      'PAYSTACK_SECRET',
+      'PAYSTACK_LIVE_SECRET_KEY',
+      'PAYSTACK_TEST_SECRET_KEY',
+      'PAYSTACK_API_SECRET',
+      'PAYSTACK_API_KEY',
+      'PAYSTACK_SK',
+    ],
+    (upper, val) =>
+      upper.includes('PAYSTACK') &&
+      (upper.includes('SECRET') || val.startsWith('sk_')) &&
+      !upper.includes('PUBLIC') &&
+      !val.startsWith('pk_')
+  );
+}
+
+function getWorkerPaystackPublicKey(env: Env): string {
+  return resolveWorkerEnvWithAliases(
+    env,
+    [
+      'PAYSTACK_PUBLIC_KEY',
+      'PAYSTACK_PK',
+      'PAYSTACK_LIVE_PUBLIC_KEY',
+      'PAYSTACK_TEST_PUBLIC_KEY',
+      'VITE_PAYSTACK_PUBLIC_KEY',
+    ],
+    (upper, val) =>
+      upper.includes('PAYSTACK') &&
+      (upper.includes('PUBLIC') || val.startsWith('pk_'))
+  );
+}
+
+function getWorkerPaystackPlanCode(env: Env): string {
+  return resolveWorkerEnvWithAliases(env, ['PAYSTACK_PLAN_CODE', 'PAYSTACK_PLAN']);
 }
 
 function encodeWorkerS3Path(bucket: string, key: string): string {
@@ -1290,7 +1374,7 @@ export default {
 
     // ---------- PAYSTACK WEBHOOK (UNAUTHENTICATED, SIGNATURE-VERIFIED) ----------
     if (pathname === '/api/billing/webhook' && request.method === 'POST') {
-      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      const secretKey = getWorkerPaystackSecretKey(env);
       const sig = request.headers.get('x-paystack-signature') || '';
       const rawBytes = new Uint8Array(await request.arrayBuffer());
       if (!secretKey || !sig) {
@@ -1393,8 +1477,8 @@ export default {
         ...access,
         monthlyPriceNgn: PREMIUM_PRICE_NGN,
         currency: 'NGN',
-        paystackPublicKey: String(env.PAYSTACK_PUBLIC_KEY || '').trim(),
-        paystackConfigured: Boolean(String(env.PAYSTACK_SECRET_KEY || '').trim()),
+        paystackPublicKey: getWorkerPaystackPublicKey(env),
+        paystackConfigured: Boolean(getWorkerPaystackSecretKey(env)),
         r2Configured: Boolean(r2Bucket),
         r2PublicUrl: getWorkerR2PublicBase(env),
       });
@@ -1402,9 +1486,12 @@ export default {
 
     if (pathname === '/api/billing/initialize' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
-      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      const secretKey = getWorkerPaystackSecretKey(env);
       if (!secretKey) {
         return json({ error: 'Paystack payments are not yet configured on this server (missing PAYSTACK_SECRET_KEY).' }, 503);
+      }
+      if (secretKey.startsWith('pk_')) {
+        return json({ error: 'PAYSTACK_SECRET_KEY is set to a Paystack public key (pk_...). Please set your Paystack secret key (sk_live_... or sk_test_...) instead.' }, 503);
       }
       if (!user.email) {
         return json({ error: 'A verified Google account email is required to subscribe.' }, 400);
@@ -1417,7 +1504,7 @@ export default {
           : url.origin;
       const callbackUrl = `${origin}/?paystack_callback=1`;
 
-      let planCode = String(env.PAYSTACK_PLAN_CODE || '').trim();
+      let planCode = getWorkerPaystackPlanCode(env);
       if (!planCode) {
         try {
           const listRes = await fetch('https://api.paystack.co/plan?interval=monthly&amount=100000', {
@@ -1491,7 +1578,7 @@ export default {
 
     if (pathname === '/api/billing/verify' && request.method === 'POST') {
       if (!user) return json({ error: 'Authentication required' }, 401);
-      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      const secretKey = getWorkerPaystackSecretKey(env);
       if (!secretKey) return json({ error: 'Paystack secret key is not configured on this server.' }, 503);
 
       const body = (await request.json().catch(() => ({}))) as any;
@@ -1581,7 +1668,7 @@ export default {
         const access = await resolveWorkerUserAccess(env, user, adminSessionToken);
         return json({ ok: false, cancelled: false, message: 'No active subscription found.', access });
       }
-      const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+      const secretKey = getWorkerPaystackSecretKey(env);
       if (secretKey && latestSub.paystack_subscription_code && latestSub.paystack_email_token) {
         const res = await fetch('https://api.paystack.co/subscription/disable', {
           method: 'POST',
