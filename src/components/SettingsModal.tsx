@@ -4,6 +4,7 @@ import {
   Cloud,
   Crown,
   Download,
+  DownloadCloud,
   HardDrive,
   KeyRound,
   LogOut,
@@ -32,6 +33,7 @@ interface SettingsModalProps {
   onOpenAdminApk?: () => void;
   onOpenAdminPromotions?: () => void;
   onOpenUpgrade?: (tab?: 'upgrade' | 'pin') => void;
+  onOpenGoogleKeepImport?: (tab?: 'import' | 'manage') => void;
   onUpdatePreferences: (
     patch: Partial<
       Pick<
@@ -63,6 +65,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenAdminApk,
   onOpenAdminPromotions,
   onOpenUpgrade,
+  onOpenGoogleKeepImport,
   onUpdatePreferences,
   onSignOut,
 }) => {
@@ -377,14 +380,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {notes.length} notes · {formatBytes(storageBytes)} cloud media
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleExportJson}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Download JSON backup
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenGoogleKeepImport && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenGoogleKeepImport('import');
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-950/50 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <DownloadCloud className="w-3.5 h-3.5" />
+                      Import from Google Keep
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleExportJson}
+                    className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download JSON backup
+                  </button>
+                </div>
               </div>
             </div>
           </section>

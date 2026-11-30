@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /android-app-download-management
+Disallow: /homepage-promotions
+
+Sitemap: https://keep.tonygists.name.ng/sitemap.xml

@@ -7,7 +7,8 @@ export type AppModalRoute =
   | 'premium-access'
   | 'about'
   | 'settings'
-  | 'edit-labels';
+  | 'edit-labels'
+  | 'google-keep-import';
 
 export interface ParsedAppRoute {
   section: NavSection;
@@ -33,6 +34,7 @@ export const ROUTE_PATHS = {
   about: '/about',
   settings: '/settings',
   editLabels: '/edit-labels',
+  googleKeepImport: '/google-keep-import',
 } as const;
 
 const DIRECT_LABEL_PATHS: Record<string, string> = {
@@ -89,6 +91,8 @@ export function getModalHref(modal: AppModalRoute): string {
       return ROUTE_PATHS.settings;
     case 'edit-labels':
       return ROUTE_PATHS.editLabels;
+    case 'google-keep-import':
+      return ROUTE_PATHS.googleKeepImport;
   }
 }
 
@@ -143,6 +147,14 @@ export function parseAppRoute(
       labelName: '',
       modal: 'about',
       canonicalPath: ROUTE_PATHS.about,
+    };
+  }
+  if (lower === ROUTE_PATHS.googleKeepImport) {
+    return {
+      section: 'notes',
+      labelName: '',
+      modal: 'google-keep-import',
+      canonicalPath: ROUTE_PATHS.googleKeepImport,
     };
   }
   if (lower === ROUTE_PATHS.settings) {

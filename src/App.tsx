@@ -16,6 +16,7 @@ import { AdminApkManagerModal } from './components/AdminApkManagerModal';
 import { AdminPromotionModal } from './components/AdminPromotionModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
+import { GoogleKeepImportModal } from './components/GoogleKeepImportModal';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
 import {
@@ -44,6 +45,7 @@ import {
   signInWithGoogleIdentity,
   signOutGoogleIdentity,
 } from './lib/firebase';
+import { clearGoogleKeepAuthCache } from './lib/googleKeepImport';
 import {
   batchDeleteNotesForeverInFirestore,
   batchUpdateNotesInFirestore,
@@ -176,6 +178,10 @@ export default function App() {
     initialUrlState.modal === 'premium-access'
   );
   const [premiumInitialTab, setPremiumInitialTab] = useState<'upgrade' | 'pin'>('upgrade');
+  const [googleKeepImportOpen, setGoogleKeepImportOpen] = useState(
+    initialUrlState.modal === 'import-google-keep'
+  );
+  const [googleKeepImportTab, setGoogleKeepImportTab] = useState<'import' | 'manage'>('import');
   const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
   const [hasActiveApk, setHasActiveApk] = useState(false);
@@ -299,6 +305,7 @@ export default function App() {
         setFbUser(user);
         setAuthLoading(false);
         if (!user) {
+          clearGoogleKeepAuthCache();
           setNotes([]);
           setPreferences(null);
           setSharesMap({});
@@ -612,6 +619,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    clearGoogleKeepAuthCache();
     await signOutGoogleIdentity();
   };
 
@@ -1125,6 +1133,14 @@ export default function App() {
       userInfo.email.toLowerCase() === 'tonygists@gmail.com'
   );
 
+  const importedKeepCount = useMemo(
+    () =>
+      notes.filter(
+        (n) => n.userId === userInfo.uid && n.importSource === 'google_keep'
+      ).length,
+    [notes, userInfo.uid]
+  );
+
   const renderNoteGrid = (list: Note[]) => {
     if (viewMode === 'list') {
       return (
@@ -1217,6 +1233,11 @@ export default function App() {
           setPremiumInitialTab('upgrade');
           setPremiumModalOpen(true);
         }}
+        onOpenGoogleKeepImport={() => {
+          setGoogleKeepImportTab('import');
+          setGoogleKeepImportOpen(true);
+        }}
+        importedKeepCount={importedKeepCount}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -1553,8 +1574,34 @@ export default function App() {
           setPremiumInitialTab(tab);
           setPremiumModalOpen(true);
         }}
+        onOpenGoogleKeepImport={(tab = 'import') => {
+          setGoogleKeepImportTab(tab);
+          setGoogleKeepImportOpen(true);
+        }}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
+      />
+
+      {/* Import from Google Keep Modal */}
+      <GoogleKeepImportModal
+        isOpen={googleKeepImportOpen}
+        onClose={() => setGoogleKeepImportOpen(false)}
+        user={{
+          uid: userInfo.uid,
+          email: userInfo.email,
+          name: userInfo.name,
+        }}
+        notes={notes}
+        existingLabels={allLabels}
+        initialTab={googleKeepImportTab}
+        onAddLabels={async (newLabels) => {
+          const next = Array.from(new Set([...allLabels, ...newLabels]));
+          await handleUpdatePreferences({ customLabels: next });
+        }}
+        onRegisterFallback={(primary, fallback) =>
+          setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
+        }
+        onShowToast={showToast}
       />
 
       {/* Premium Subscription & Admin PIN Modal */}

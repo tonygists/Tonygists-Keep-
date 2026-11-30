@@ -7,6 +7,7 @@ import {
   Check,
   CheckSquare,
   Copy,
+  DownloadCloud,
   FileText,
   Image as ImageIcon,
   Mic,
@@ -693,6 +694,21 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                   <span className="inline-flex items-center gap-1 text-purple-700 dark:text-purple-300">
                     <Users className="w-3 h-3" />
                     Shared
+                  </span>
+                </>
+              )}
+
+              {note.importSource === 'google_keep' && (
+                <>
+                  {(note.reminderTime || note.labels.length > 0 || (isSearching && note.isArchived) || (shareInfo && !shareInfo.isRevoked)) && (
+                    <span aria-hidden="true">·</span>
+                  )}
+                  <span
+                    title="Imported from Google Keep"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 font-medium"
+                  >
+                    <DownloadCloud className="w-3 h-3" />
+                    Google Keep
                   </span>
                 </>
               )}

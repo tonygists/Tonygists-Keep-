@@ -14,6 +14,7 @@ import {
   ChevronUp,
   Copy,
   Download,
+  DownloadCloud,
   Edit3,
   ExternalLink,
   FileAudio,
@@ -2202,6 +2203,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       />
                     </React.Fragment>
                   ))}
+                </span>
+              )}
+              {note.importSource === 'google_keep' && (
+                <span
+                  title="Imported from Google Keep"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 font-medium"
+                >
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                  Imported from Google Keep
                 </span>
               )}
             </div>

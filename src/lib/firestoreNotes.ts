@@ -141,6 +141,15 @@ export function parseDocToNote(
     createdAt: toEpochMs(data.createdAt, Date.now()),
     updatedAt: toEpochMs(data.updatedAt, Date.now()),
     sourcePlatform: data.sourcePlatform === 'android' ? 'android' : undefined,
+    importSource: data.importSource === 'google_keep' ? 'google_keep' : undefined,
+    externalKeepId: data.externalKeepId ? String(data.externalKeepId) : undefined,
+    importedAt:
+      data.importedAt != null ? toEpochMs(data.importedAt, 0) || undefined : undefined,
+    importedFromEmail: data.importedFromEmail ? String(data.importedFromEmail) : undefined,
+    importedMethod:
+      data.importedMethod === 'google_keep_api' || data.importedMethod === 'google_takeout'
+        ? data.importedMethod
+        : undefined,
     hasPendingWrites,
   };
 }
@@ -391,6 +400,21 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   if (patch.reminderTime !== undefined) {
     payload.reminderTime = patch.reminderTime;
   }
+  if (patch.importSource !== undefined) {
+    payload.importSource = patch.importSource;
+  }
+  if (patch.externalKeepId !== undefined) {
+    payload.externalKeepId = String(patch.externalKeepId).slice(0, 512);
+  }
+  if (patch.importedAt !== undefined) {
+    payload.importedAt = patch.importedAt;
+  }
+  if (patch.importedFromEmail !== undefined) {
+    payload.importedFromEmail = String(patch.importedFromEmail).slice(0, 320);
+  }
+  if (patch.importedMethod !== undefined) {
+    payload.importedMethod = patch.importedMethod;
+  }
 
   return payload;
 }
@@ -426,8 +450,23 @@ export async function createNoteInFirestore(
     drawingUris: (initial.drawingUris || []).slice(0, 50),
     audioUris: (initial.audioUris || []).slice(0, 50),
     reminderTime: initial.reminderTime ?? null,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    ...(initial.importSource ? { importSource: initial.importSource } : {}),
+    ...(initial.externalKeepId
+      ? { externalKeepId: String(initial.externalKeepId).slice(0, 512) }
+      : {}),
+    ...(initial.importedAt ? { importedAt: initial.importedAt } : {}),
+    ...(initial.importedFromEmail
+      ? { importedFromEmail: String(initial.importedFromEmail).slice(0, 320) }
+      : {}),
+    ...(initial.importedMethod ? { importedMethod: initial.importedMethod } : {}),
+    createdAt:
+      typeof initial.createdAt === 'number' && Number.isFinite(initial.createdAt)
+        ? Timestamp.fromMillis(initial.createdAt)
+        : serverTimestamp(),
+    updatedAt:
+      typeof initial.updatedAt === 'number' && Number.isFinite(initial.updatedAt)
+        ? Timestamp.fromMillis(initial.updatedAt)
+        : serverTimestamp(),
   };
 
   const runCreate = async () => {

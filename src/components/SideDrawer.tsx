@@ -4,6 +4,7 @@ import {
   Bell,
   Crown,
   Download,
+  DownloadCloud,
   Info,
   Lightbulb,
   Megaphone,
@@ -18,6 +19,7 @@ import type { NavSection } from '../types';
 
 type AppModalRoute =
   | 'edit-labels'
+  | 'import-google-keep'
   | 'android-app-download-management'
   | 'homepage-promotions'
   | 'premium-access'
@@ -57,6 +59,8 @@ interface SideDrawerProps {
   hasActiveApk?: boolean;
   hasPremiumAccess?: boolean;
   onOpenUpgrade?: () => void;
+  onOpenGoogleKeepImport?: () => void;
+  importedKeepCount?: number;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
 }
@@ -76,6 +80,8 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   hasActiveApk,
   hasPremiumAccess,
   onOpenUpgrade,
+  onOpenGoogleKeepImport,
+  importedKeepCount = 0,
   onOpenAbout,
   onOpenSettings,
 }) => {
@@ -249,6 +255,22 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             >
               <Crown className="w-5 h-5 shrink-0 text-amber-500" />
               <span>{hasPremiumAccess ? 'Premium & Access' : 'Upgrade to Premium'}</span>
+            </a>
+          )}
+
+          {onOpenGoogleKeepImport && (
+            <a
+              href={getModalHref('import-google-keep')}
+              onClick={(e) => handleLinkNav(e, onOpenGoogleKeepImport)}
+              className={navBtnClass(activeModal === 'import-google-keep')}
+            >
+              <DownloadCloud className="w-5 h-5 shrink-0 text-amber-500" />
+              <span className="flex-1 truncate text-left">Import from Google Keep</span>
+              {importedKeepCount > 0 && (
+                <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums">
+                  {importedKeepCount}
+                </span>
+              )}
             </a>
           )}
 

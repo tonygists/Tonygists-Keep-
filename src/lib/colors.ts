@@ -124,10 +124,12 @@ const COLOR_NAME_ALIASES: Record<string, string> = {
   GREEN: '#CCFF90',
   TEAL: '#A7FFEB',
   BLUE: '#CBF0F8',
+  CERULEAN: '#AECBFA',
   DARK_BLUE: '#AECBFA',
   DARKBLUE: '#AECBFA',
   PURPLE: '#D7AEFB',
   PINK: '#FDCFE8',
+  BROWN: '#FBBC04',
   GREY: '#E8EAED',
   GRAY: '#E8EAED',
 };
