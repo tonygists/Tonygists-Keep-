@@ -1021,6 +1021,16 @@ export default function App() {
     });
   }, [notes, activeSection, activeLabel, typeFilter, searchQuery]);
 
+  const importedKeepCount = useMemo(
+    () =>
+      fbUser
+        ? notes.filter(
+            (n) => n.userId === fbUser.uid && n.importSource === 'google_keep'
+          ).length
+        : 0,
+    [notes, fbUser]
+  );
+
   if (sharingOverride) {
     return (
       <SharedNoteView
@@ -1131,14 +1141,6 @@ export default function App() {
     entitlement.isAdmin ||
       entitlement.tier === 'admin' ||
       userInfo.email.toLowerCase() === 'tonygists@gmail.com'
-  );
-
-  const importedKeepCount = useMemo(
-    () =>
-      notes.filter(
-        (n) => n.userId === userInfo.uid && n.importSource === 'google_keep'
-      ).length,
-    [notes, userInfo.uid]
   );
 
   const renderNoteGrid = (list: Note[]) => {
