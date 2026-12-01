@@ -41,7 +41,6 @@ export interface Env {
   ASSETS?: Fetcher;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_PUBLIC_KEY?: string;
-  PAYSTACK_PLAN_CODE?: string;
   R2_PUBLIC_URL?: string;
   R2_ACCOUNT_ID?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -180,10 +179,6 @@ function getWorkerPaystackPublicKey(env: Env): string {
       upper.includes('PAYSTACK') &&
       (upper.includes('PUBLIC') || val.startsWith('pk_'))
   );
-}
-
-function getWorkerPaystackPlanCode(env: Env): string {
-  return resolveWorkerEnvWithAliases(env, ['PAYSTACK_PLAN_CODE', 'PAYSTACK_PLAN']);
 }
 
 function encodeWorkerS3Path(bucket: string, key: string): string {
@@ -1506,10 +1501,9 @@ export default {
           : url.origin;
       const callbackUrl = `${origin}/?paystack_callback=1`;
 
-      let planCode = getWorkerPaystackPlanCode(env);
-      if (!planCode) {
-        try {
-          const listRes = await fetch('https://api.paystack.co/plan?interval=monthly&amount=100000', {
+      let planCode = '';
+      try {
+        const listRes = await fetch('https://api.paystack.co/plan?interval=monthly&amount=100000', {
             headers: { Authorization: `Bearer ${secretKey}` },
           });
           if (listRes.ok) {
@@ -1536,7 +1530,6 @@ export default {
             }
           }
         } catch {}
-      }
 
       const randArr = new Uint8Array(6);
       crypto.getRandomValues(randArr);

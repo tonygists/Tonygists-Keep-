@@ -28,11 +28,17 @@ export const GOOGLE_IDENTITY_SCOPES = [
   'openid',
 ] as const;
 
+export function isConsumerGmailAddress(email: string): boolean {
+  const clean = email.trim().toLowerCase();
+  return clean.endsWith('@gmail.com') || clean.endsWith('@googlemail.com');
+}
+
 // In-memory OAuth access token cache only (never stored in localStorage/sessionStorage)
 let cachedKeepAccessToken: string | null = null;
 let cachedKeepUid: string | null = null;
 let cachedKeepEmail: string | null = null;
 let cachedKeepHasScope = false;
+let cachedKeepIsConsumerGmail = false;
 let cachedKeepExpiresAt: number | null = null;
 
 export function clearGoogleKeepAuthCache(): void {
@@ -40,6 +46,7 @@ export function clearGoogleKeepAuthCache(): void {
   cachedKeepUid = null;
   cachedKeepEmail = null;
   cachedKeepHasScope = false;
+  cachedKeepIsConsumerGmail = false;
   cachedKeepExpiresAt = null;
 }
 
@@ -47,16 +54,24 @@ export function getCachedGoogleKeepAuth(uid: string): {
   accessToken: string | null;
   email: string | null;
   hasKeepScope: boolean;
+  isConsumerGmail: boolean;
   isExpired: boolean;
 } {
   if (!cachedKeepAccessToken || cachedKeepUid !== uid) {
-    return { accessToken: null, email: null, hasKeepScope: false, isExpired: false };
+    return {
+      accessToken: null,
+      email: null,
+      hasKeepScope: false,
+      isConsumerGmail: false,
+      isExpired: false,
+    };
   }
   const isExpired = Boolean(cachedKeepExpiresAt && Date.now() > cachedKeepExpiresAt - 30_000);
   return {
     accessToken: cachedKeepAccessToken,
     email: cachedKeepEmail,
     hasKeepScope: Boolean(cachedKeepHasScope),
+    isConsumerGmail: Boolean(cachedKeepIsConsumerGmail),
     isExpired,
   };
 }
@@ -140,7 +155,8 @@ export async function authorizeGoogleKeepForUser(
     };
   }
 
-  const requestKeepScope = options?.requestKeepScope !== false;
+  const isConsumerExpected = isConsumerGmailAddress(cleanExpected);
+  const requestKeepScope = options?.requestKeepScope !== false && !isConsumerExpected;
   const forceConsent = Boolean(options?.forceConsent);
 
   try {
@@ -260,23 +276,38 @@ export async function authorizeGoogleKeepForUser(
       (s) => s === GOOGLE_KEEP_READONLY_SCOPE || s === GOOGLE_KEEP_FULL_SCOPE
     );
 
-    const isConsumerGmail =
-      authorizedEmail.endsWith('@gmail.com') || authorizedEmail.endsWith('@googlemail.com');
+    const isConsumerGmail = isConsumerGmailAddress(authorizedEmail);
 
     cachedKeepAccessToken = accessToken;
     cachedKeepUid = currentUser.uid;
     cachedKeepEmail = authorizedEmail;
     cachedKeepHasScope = hasKeepScope;
+    cachedKeepIsConsumerGmail = isConsumerGmail;
     cachedKeepExpiresAt = Date.now() + expiresInSec * 1000;
 
     console.info('[GoogleKeep] Account authorization status:', {
       email: authorizedEmail,
       hasKeepScope,
+      isConsumerGmail,
       scopeCount: grantedScopes.length,
       expiresInSec,
     });
 
     if (!hasKeepScope) {
+      if (isConsumerGmail) {
+        return {
+          ok: true,
+          accessToken,
+          authorizedEmail,
+          expectedEmail,
+          hasKeepScope: false,
+          missingPermissions: false,
+          isConsumerGmail: true,
+          enterpriseRestricted: true,
+          title: 'Google Account Verified — Use Google Takeout',
+          message: `${authorizedEmail} is verified! Google restricts direct Keep REST API access to Google Workspace Enterprise accounts, so personal @gmail.com accounts import via Google Takeout (.zip / .json).`,
+        };
+      }
       return {
         ok: true,
         accessToken,
@@ -284,7 +315,7 @@ export async function authorizeGoogleKeepForUser(
         expectedEmail,
         hasKeepScope: false,
         missingPermissions: true,
-        isConsumerGmail,
+        isConsumerGmail: false,
         title: 'Google Keep permission is missing',
         error:
           'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',

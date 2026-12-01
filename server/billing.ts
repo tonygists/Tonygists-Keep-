@@ -373,9 +373,6 @@ export function getPaystackPublicKey(): string {
 }
 
 async function resolveOrCreateMonthlyPlan(secretKey: string): Promise<string> {
-  const configured = resolveEnvVarWithAliases(['PAYSTACK_PLAN_CODE', 'PAYSTACK_PLAN']);
-  if (configured) return configured;
-
   // Check existing plans first so we don't duplicate plans
   const listRes = await fetch('https://api.paystack.co/plan?interval=monthly&amount=100000', {
     headers: { Authorization: `Bearer ${secretKey}` },
