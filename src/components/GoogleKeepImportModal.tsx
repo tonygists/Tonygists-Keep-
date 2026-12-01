@@ -5,12 +5,15 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  Clock,
   DownloadCloud,
   ExternalLink,
   FileArchive,
+  History,
   Image as ImageIcon,
   Loader2,
   Mic,
+  PauseCircle,
   Pin,
   RefreshCw,
   ShieldCheck,
@@ -19,22 +22,23 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { api } from '../lib/api';
+import { normalizeHexColor } from '../lib/colors';
 import {
   authorizeGoogleKeepForUser,
-  clearGoogleKeepAuthCache,
   deleteImportedKeepNotes,
   fetchAllGoogleKeepApiNotes,
   getCachedGoogleKeepAuth,
   importParsedKeepNotes,
   isConsumerGmailAddress,
   parseGoogleKeepTakeoutFiles,
+  revokeAndDisconnectGoogleKeep,
   type GoogleKeepAuthResult,
   type KeepImportProgress,
   type KeepImportResult,
   type ParsedKeepNote,
 } from '../lib/googleKeepImport';
-import { normalizeHexColor } from '../lib/colors';
-import type { Note } from '../types';
+import type { ImportHistoryRecord, Note } from '../types';
 
 interface GoogleKeepImportModalProps {
   isOpen: boolean;
@@ -49,7 +53,10 @@ interface GoogleKeepImportModalProps {
   onAddLabels: (newLabels: string[]) => Promise<void>;
   onRegisterFallback?: (primary: string, fallback: string) => void;
   onShowToast: (msg: string) => void;
-  initialTab?: 'import' | 'manage';
+  onHistoryUpdated?: () => void;
+  initialTab?: 'import' | 'manage' | 'history';
+  initialSourceMode?: 'google_account' | 'takeout';
+  initialReimportMode?: 'skip_existing' | 'update_imported';
 }
 
 type ConfirmDeleteMode =
@@ -66,25 +73,33 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   onAddLabels,
   onRegisterFallback,
   onShowToast,
+  onHistoryUpdated,
   initialTab = 'import',
+  initialSourceMode = 'google_account',
+  initialReimportMode = 'skip_existing',
 }) => {
-  const [activeTab, setActiveTab] = useState<'import' | 'manage'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'import' | 'manage' | 'history'>(initialTab);
   const [importSourceMode, setImportSourceMode] = useState<'google_account' | 'takeout'>(
-    'google_account'
+    initialSourceMode
+  );
+  const [reimportMode, setReimportMode] = useState<'skip_existing' | 'update_imported'>(
+    initialReimportMode
   );
 
   // Google Account authorization state (access token stays strictly in memory)
   const [authLoading, setAuthLoading] = useState(false);
+  const [allowDifferentAccount, setAllowDifferentAccount] = useState(false);
   const [authResult, setAuthResult] = useState<GoogleKeepAuthResult | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [connectedEmail, setConnectedEmail] = useState<string | null>(null);
   const [hasKeepScope, setHasKeepScope] = useState(false);
+  const [apiVerified, setApiVerified] = useState(false);
   const [isConsumerGmail, setIsConsumerGmail] = useState<boolean>(() =>
     isConsumerGmailAddress(user.email)
   );
   const [scopeError, setScopeError] = useState<{ title: string; message: string } | null>(null);
 
-  // Fetched / parsed notes preview before or during import
+  // Fetched / parsed notes preview & active job controls
   const [fetchingNotes, setFetchingNotes] = useState(false);
   const [fetchedCount, setFetchedCount] = useState(0);
   const [parsedNotes, setParsedNotes] = useState<ParsedKeepNote[] | null>(null);
@@ -96,6 +111,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [importProgress, setImportProgress] = useState<KeepImportProgress | null>(null);
   const [importResult, setImportResult] = useState<KeepImportResult | null>(null);
 
+  // Persistent import history
+  const [history, setHistory] = useState<ImportHistoryRecord[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
   // Manage & Delete Imported Notes state
   const [selectedImportedIds, setSelectedImportedIds] = useState<Set<string>>(new Set());
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteMode>(null);
@@ -103,6 +122,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [deleteBanner, setDeleteBanner] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   const importedNotes = useMemo(
     () =>
@@ -144,11 +165,27 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     };
   }, [parsedNotes, existingKeepIds]);
 
+  const loadImportHistory = async () => {
+    setLoadingHistory(true);
+    try {
+      const res = await api.getKeepImportHistory();
+      setHistory(res.history || []);
+    } catch {
+      // Non-blocking
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
   useEffect(() => {
     if (!isOpen) return;
     setActiveTab(initialTab);
+    setImportSourceMode(initialSourceMode);
+    setReimportMode(initialReimportMode);
     setDeleteBanner(null);
     setScopeError(null);
+    loadImportHistory();
+
     const cached = getCachedGoogleKeepAuth(user.uid);
     if (cached.accessToken && cached.email && !cached.isExpired) {
       const consumerAccount =
@@ -156,23 +193,30 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       setAccessToken(cached.accessToken);
       setConnectedEmail(cached.email);
       setHasKeepScope(cached.hasKeepScope);
+      setApiVerified(cached.apiVerified);
       setIsConsumerGmail(consumerAccount);
-      if (!cached.hasKeepScope && !consumerAccount) {
+      if (!cached.apiVerified && !consumerAccount && cached.hasKeepScope) {
+        setScopeError({
+          title: 'Google Keep API unavailable',
+          message:
+            'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.',
+        });
+      } else if (!cached.hasKeepScope && !consumerAccount) {
         setScopeError({
           title: 'Google Keep permission required',
           message:
-            'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+            'Your Google account is connected, but read-only Google Keep access was not granted. Please reconnect to approve permission, or use Google Takeout.',
         });
       }
     } else {
       setAccessToken(null);
       setConnectedEmail(null);
       setHasKeepScope(false);
+      setApiVerified(false);
       setIsConsumerGmail(isConsumerGmailAddress(user.email));
     }
-  }, [isOpen, initialTab, user.uid, user.email]);
+  }, [isOpen, initialTab, initialSourceMode, initialReimportMode, user.uid, user.email]);
 
-  // Keep selectedImportedIds pruned to currently existing imported notes
   useEffect(() => {
     const validIds = new Set(importedNotes.map((n) => n.id));
     setSelectedImportedIds((prev) => {
@@ -200,33 +244,36 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       const res = await authorizeGoogleKeepForUser(user.email, {
         forceConsent: options?.forceConsent,
         requestKeepScope: true,
+        allowDifferentAccount,
       });
       setAuthResult(res);
       if (res.ok && res.accessToken) {
+        const resolvedEmail = res.authorizedEmail || user.email;
         const consumerAccount = Boolean(
-          res.isConsumerGmail || isConsumerGmailAddress(res.authorizedEmail || user.email)
+          res.isConsumerGmail || isConsumerGmailAddress(resolvedEmail)
         );
         setAccessToken(res.accessToken);
-        setConnectedEmail(res.authorizedEmail || user.email);
+        setConnectedEmail(resolvedEmail);
         setHasKeepScope(Boolean(res.hasKeepScope));
+        setApiVerified(Boolean(res.apiVerified));
         setIsConsumerGmail(consumerAccount);
 
-        if (!res.hasKeepScope) {
-          if (consumerAccount) {
+        if (!res.apiVerified) {
+          if (consumerAccount || res.apiUnavailable) {
             setScopeError(null);
-            onShowToast('Google account verified! Use Google Takeout below to import your notes.');
+            onShowToast('Google account verified. Use Google Takeout below to import your notes.');
           } else {
             setScopeError({
               title: res.title || 'Google Keep permission required',
               message:
                 res.error ||
-                'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+                'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep or use Google Takeout.',
             });
-            onShowToast('Google Keep permission is missing. Please reconnect to authorize.');
+            onShowToast('Google Keep permission is missing.');
           }
         } else {
           setScopeError(null);
-          onShowToast('Google Keep account connected and verified.');
+          onShowToast('Google Keep connected and verified.');
           if (options?.autoFetch) {
             await handleFetchFromKeepApi(res.accessToken);
           }
@@ -235,6 +282,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         setAccessToken(null);
         setConnectedEmail(null);
         setHasKeepScope(false);
+        setApiVerified(false);
       }
     } finally {
       setAuthLoading(false);
@@ -245,64 +293,80 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     await handleConnectGoogleKeep({ forceConsent: true, autoFetch: true });
   };
 
-  const handleDisconnectGoogleKeep = () => {
-    clearGoogleKeepAuthCache();
+  const handleDisconnectGoogleKeep = async () => {
+    await revokeAndDisconnectGoogleKeep();
     setAccessToken(null);
     setConnectedEmail(null);
     setHasKeepScope(false);
+    setApiVerified(false);
     setIsConsumerGmail(isConsumerGmailAddress(user.email));
     setScopeError(null);
     setAuthResult(null);
     setParsedNotes(null);
     setImportResult(null);
-    onShowToast('Disconnected from Google Keep.');
+    onShowToast('Google Keep access revoked and disconnected.');
   };
 
   const handleFetchFromKeepApi = async (overrideToken?: string) => {
     const token = overrideToken || accessToken;
     if (!token) return;
 
-    if (!overrideToken && !hasKeepScope) {
+    if (!overrideToken && (!hasKeepScope || !apiVerified)) {
       setScopeError({
-        title: 'Google Keep permission required',
+        title: 'Google Keep API unavailable',
         message:
-          'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+          'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.',
       });
       return;
     }
+
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
 
     setFetchingNotes(true);
     setFetchedCount(0);
     setParseError(null);
     setImportResult(null);
     try {
-      const list = await fetchAllGoogleKeepApiNotes(token, (c) => setFetchedCount(c));
+      const list = await fetchAllGoogleKeepApiNotes(
+        token,
+        (c) => setFetchedCount(c),
+        controller.signal
+      );
       setParsedNotes(list);
       setScopeError(null);
       if (list.length === 0) {
         setParseError('No Google Keep notes were found in this account.');
       }
     } catch (err: any) {
-      if (
-        err?.isInsufficientScope ||
-        (err?.status === 403 &&
-          String(err?.message || '').toLowerCase().includes('insufficient'))
-      ) {
+      if (err?.name === 'AbortError') {
+        setParseError('Note retrieval was cancelled.');
+      } else if (err?.isInsufficientScope) {
         setHasKeepScope(false);
+        setApiVerified(false);
         setScopeError({
-          title: 'Google Keep permission required',
+          title: 'Permission revoked',
           message:
-            'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+            'Google Keep access has been revoked. Reconnect your Google account to continue.',
+        });
+      } else if (err?.apiUnavailable) {
+        setApiVerified(false);
+        setScopeError({
+          title: 'Google Keep API unavailable',
+          message:
+            'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.',
         });
       } else if (err?.isExpired || err?.status === 401) {
         setAccessToken(null);
         setConnectedEmail(null);
         setHasKeepScope(false);
-        setParseError('Your Google authorization has expired. Please reconnect Google Keep.');
+        setApiVerified(false);
+        setParseError('Your Google authorization has expired. Please reconnect your Google account.');
       } else {
         setParseError(err?.message || 'Unable to retrieve notes from Google Keep.');
       }
     } finally {
+      fetchAbortRef.current = null;
       setFetchingNotes(false);
     }
   };
@@ -320,7 +384,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       setParsedNotes(list);
       if (list.length === 0) {
         setParseError(
-          'No Google Keep notes were found in the selected file(s). Please upload your Google Takeout Keep .zip archive or Keep .json note files.'
+          'No Google Keep notes were found in the selected file(s). Please upload your Google Takeout Keep .zip archive or Keep .json / .html note files.'
         );
       }
     } catch (err: any) {
@@ -331,16 +395,29 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     }
   };
 
-  const handleRunImport = async () => {
+  const executeImportRun = async (runOpts?: {
+    startIndex?: number;
+    onlyExternalIds?: Set<string>;
+    modeOverride?: 'skip_existing' | 'update_imported';
+  }) => {
     if (!parsedNotes || parsedNotes.length === 0 || importing) return;
+    const activeMode = runOpts?.modeOverride || reimportMode;
+    const controller = new AbortController();
+    importAbortRef.current = controller;
+
     setImporting(true);
-    setImportResult(null);
     setParseError(null);
+    const startIdx = runOpts?.startIndex ?? 0;
+    if (startIdx === 0 && !runOpts?.onlyExternalIds) {
+      setImportResult(null);
+    }
+
     setImportProgress({
       phase: 'importing',
-      current: 0,
+      current: startIdx,
       total: parsedNotes.length,
       importedCount: 0,
+      updatedCount: 0,
       skippedDuplicates: 0,
       failedCount: 0,
       currentTitle: 'Preparing import...',
@@ -352,6 +429,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         userEmail: connectedEmail || user.email,
         parsedNotes,
         existingNotes: notes,
+        reimportMode: activeMode,
+        startIndex: startIdx,
+        onlyExternalIds: runOpts?.onlyExternalIds,
+        signal: controller.signal,
         onProgress: (p) => setImportProgress(p),
         onRegisterFallback,
       });
@@ -364,20 +445,59 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       }
 
       setImportResult(result);
-      if (result.importedCount > 0) {
+
+      const usedMethod =
+        parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
+      const status: 'completed' | 'interrupted' | 'partial' | 'failed' = result.interrupted
+        ? 'interrupted'
+        : result.failedCount > 0 && result.importedCount + result.updatedCount === 0
+          ? 'failed'
+          : result.failedCount > 0
+            ? 'partial'
+            : 'completed';
+
+      await api
+        .recordKeepImportHistory({
+          source: usedMethod === 'google_keep_api' ? 'Google Keep API' : 'Google Takeout',
+          method: usedMethod,
+          accountEmail: connectedEmail || user.email,
+          filename:
+            usedMethod === 'google_keep_api'
+              ? `Keep API (${connectedEmail || user.email})`
+              : selectedTakeoutLabel || 'Takeout archive',
+          reimportMode: activeMode,
+          totalFound: result.totalFound,
+          importedCount: result.importedCount,
+          updatedCount: result.updatedCount,
+          skippedDuplicates: result.skippedDuplicates,
+          failedCount: result.failedCount,
+          status,
+        })
+        .catch(() => {});
+      loadImportHistory();
+      onHistoryUpdated?.();
+
+      if (result.interrupted) {
+        onShowToast('Import paused. Already imported notes are saved safely.');
+      } else if (result.importedCount > 0 || result.updatedCount > 0) {
         onShowToast(
-          `Imported ${result.importedCount} Google Keep ${
-            result.importedCount === 1 ? 'note' : 'notes'
-          }!`
+          `Imported ${result.importedCount} new${
+            result.updatedCount > 0 ? ` and updated ${result.updatedCount}` : ''
+          } Google Keep notes!`
         );
       } else if (result.skippedDuplicates > 0) {
-        onShowToast('All notes from this Google Keep export were already imported.');
+        onShowToast('All notes from this export are already in Tonygists Keep.');
       }
     } catch (err: any) {
       setParseError(err?.message || 'Import failed unexpectedly.');
     } finally {
+      importAbortRef.current = null;
       setImporting(false);
     }
+  };
+
+  const handleCancelImport = () => {
+    importAbortRef.current?.abort();
   };
 
   const toggleSelectImported = (id: string) => {
@@ -424,6 +544,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     }
   };
 
+  const remainingCount = importProgress
+    ? Math.max(0, importProgress.total - importProgress.current)
+    : 0;
+  const progressPct = importProgress
+    ? Math.round((importProgress.current / Math.max(1, importProgress.total)) * 100)
+    : 0;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs"
@@ -452,7 +579,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 Import from Google Keep
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Signed in as <span className="font-medium text-slate-700 dark:text-slate-200">{user.email}</span>
+                Tonygists Keep account: <span className="font-medium text-slate-700 dark:text-slate-200">{user.email}</span>
               </p>
             </div>
           </div>
@@ -468,11 +595,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="px-5 pt-3 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2 shrink-0">
+        <div className="px-5 pt-3 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2 shrink-0 overflow-x-auto">
           <button
             type="button"
             onClick={() => setActiveTab('import')}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 transition-colors ${
+            className={`px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
               activeTab === 'import'
                 ? 'border-orange-500 text-orange-600 dark:text-orange-400'
                 : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -483,7 +610,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('manage')}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
               activeTab === 'manage'
                 ? 'border-orange-500 text-orange-600 dark:text-orange-400'
                 : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -493,6 +620,26 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
             <span className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[11px] tabular-nums">
               {importedNotes.length}
             </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('history');
+              loadImportHistory();
+            }}
+            className={`px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+              activeTab === 'history'
+                ? 'border-orange-500 text-orange-600 dark:text-orange-400'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>History</span>
+            {history.length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[11px] tabular-nums">
+                {history.length}
+              </span>
+            )}
           </button>
         </div>
 
@@ -518,7 +665,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     Connect Google Account
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Authorize Google Keep access (Google Workspace accounts)
+                    Direct Google Keep API (Google Workspace accounts)
                   </div>
                 </button>
                 <button
@@ -534,39 +681,37 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   }`}
                 >
                   <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Google Takeout Export (.zip / .json)
+                    Import via Google Takeout
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Works for all @gmail.com &amp; Workspace Keep exports
+                    Full .zip / .json / .html import for @gmail.com &amp; all accounts
                   </div>
                 </button>
               </div>
 
               {importSourceMode === 'google_account' ? (
                 <section className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <h3 className="text-sm font-semibold">
-                        1. Google Keep Account Matching &amp; Authorization
-                      </h3>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {isConsumerGmailAddress(user.email)
-                          ? `Verify your matching Gmail account (${user.email}) with Google Sign-In. Because Google limits direct Keep REST API access to Google Workspace Enterprise accounts, personal @gmail.com accounts import notes via Google Takeout.`
-                          : `Signing into Tonygists Keep does not automatically grant access to Google Keep. Authorize with your matching Google Workspace account (${user.email}) to check for and retrieve your Google Keep notes.`}
-                      </p>
-                    </div>
+                  <div className="space-y-1.5">
+                    <h3 className="text-sm font-semibold">
+                      Connect your Google account to import your notes, checklists, labels and supported attachments into Tonygists Keep.
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {isConsumerGmailAddress(user.email) && !allowDifferentAccount
+                        ? `Personal @gmail.com accounts (${user.email}) cannot authorize Google's enterprise-only Keep API scope directly. Verify your Google account below or switch directly to Google Takeout to import 100% of your notes.`
+                        : 'Continue with Google to grant read-only Google Keep access (`keep.readonly`). Your notes will import strictly into your Tonygists Keep account.'}
+                    </p>
                   </div>
 
-                  {/* Scope Error Banner */}
+                  {/* Scope / Availability Error Banner */}
                   {scopeError && (
-                    <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/90 dark:bg-red-950/40 p-4 text-xs space-y-3">
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/90 dark:bg-amber-950/35 p-4 text-xs space-y-3">
                       <div className="flex items-start gap-2.5">
-                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                         <div className="space-y-1 flex-1">
-                          <h4 className="font-semibold text-sm leading-tight text-red-900 dark:text-red-200">
+                          <h4 className="font-semibold text-sm leading-tight text-amber-950 dark:text-amber-100">
                             {scopeError.title}
                           </h4>
-                          <p className="leading-relaxed text-red-800 dark:text-red-300">
+                          <p className="leading-relaxed text-amber-900 dark:text-amber-200">
                             {scopeError.message}
                           </p>
                         </div>
@@ -574,24 +719,30 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       <div className="flex flex-wrap items-center gap-2 pt-1 pl-6.5">
                         <button
                           type="button"
-                          onClick={handleReconnectGoogleKeep}
-                          disabled={authLoading}
-                          className="px-3.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-60"
+                          onClick={() => {
+                            setImportSourceMode('takeout');
+                            setParseError(null);
+                          }}
+                          className="px-3.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs inline-flex items-center gap-1.5 shadow-xs transition"
                         >
-                          {authLoading ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <RefreshCw className="w-3.5 h-3.5" />
-                          )}
-                          <span>{authLoading ? 'Authorizing Keep...' : 'Reconnect Google Keep'}</span>
+                          <FileArchive className="w-3.5 h-3.5" />
+                          <span>Import via Google Takeout</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setScopeError(null)}
-                          className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold text-xs transition"
-                        >
-                          Cancel
-                        </button>
+                        {!isConsumerGmail && (
+                          <button
+                            type="button"
+                            onClick={handleReconnectGoogleKeep}
+                            disabled={authLoading}
+                            className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-60"
+                          >
+                            {authLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            )}
+                            <span>{authLoading ? 'Authorizing...' : 'Retry Google Keep'}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -599,40 +750,73 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   {!accessToken ? (
                     /* State 1: Not Connected */
                     <div className="space-y-3">
-                      <button
-                        type="button"
-                        disabled={authLoading}
-                        onClick={() => handleConnectGoogleKeep()}
-                        className="inline-flex items-center gap-3 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100 shadow-xs disabled:opacity-60"
-                      >
-                        {authLoading ? (
-                          <Loader2 className="w-4 h-4 animate-spin text-purple-600" />
-                        ) : (
-                          <svg className="w-4 h-4 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
-                            <path
-                              fill="#EA4335"
-                              d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                            />
-                            <path
-                              fill="#4285F4"
-                              d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                            />
-                            <path
-                              fill="#FBBC05"
-                              d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                            />
-                            <path
-                              fill="#34A853"
-                              d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                            />
-                          </svg>
-                        )}
-                        <span>{authLoading ? 'Verifying Google Account...' : 'Connect Google Account'}</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={authLoading}
+                          onClick={() => handleConnectGoogleKeep()}
+                          className="gsi-material-button shadow-xs"
+                        >
+                          <div className="gsi-material-button-content-wrapper">
+                            <div className="gsi-material-button-icon">
+                              {authLoading ? (
+                                <Loader2 className="w-5 h-5 animate-spin text-purple-600" />
+                              ) : (
+                                <svg viewBox="0 0 48 48" aria-hidden="true" style={{ display: 'block' }}>
+                                  <path
+                                    fill="#EA4335"
+                                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                                  />
+                                  <path
+                                    fill="#4285F4"
+                                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                                  />
+                                  <path
+                                    fill="#FBBC05"
+                                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                                  />
+                                  <path
+                                    fill="#34A853"
+                                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                                  />
+                                </svg>
+                              )}
+                            </div>
+                            <span>
+                              {authLoading ? 'Connecting Google...' : 'Continue with Google'}
+                            </span>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setImportSourceMode('takeout');
+                            setParseError(null);
+                          }}
+                          className="px-4 py-2.5 rounded-full bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 shadow-xs transition"
+                        >
+                          <FileArchive className="w-4 h-4" />
+                          <span>Use Google Takeout Instead</span>
+                        </button>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none pt-1">
+                        <input
+                          type="checkbox"
+                          checked={allowDifferentAccount}
+                          onChange={(e) => setAllowDifferentAccount(e.target.checked)}
+                          className="w-4 h-4 accent-purple-600 rounded"
+                        />
+                        <span>
+                          Connect a different Google Workspace account (imported notes still save safely to{' '}
+                          <strong className="font-medium">{user.email}</strong>)
+                        </span>
+                      </label>
 
                       {authResult && !authResult.ok && (
                         <div
-                          className={`rounded-2xl border p-4 text-xs space-y-3 ${
+                          className={`rounded-xl border p-4 text-xs space-y-3 ${
                             authResult.emailMismatch
                               ? 'border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/40 text-red-800 dark:text-red-200'
                               : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
@@ -642,7 +826,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                             <div className="space-y-1 flex-1">
                               <h4 className="font-semibold text-sm leading-tight">
-                                {authResult.title || 'Unable to connect to Google Keep'}
+                                {authResult.title || 'Google authorization failed'}
                               </h4>
                               <p className="leading-relaxed">{authResult.error}</p>
                             </div>
@@ -654,8 +838,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                               disabled={authLoading}
                               className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold text-xs inline-flex items-center gap-1.5 transition disabled:opacity-60"
                             >
-                              {authLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                              Retry Connection
+                              {authLoading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5" />
+                              )}
+                              <span>Try Again</span>
                             </button>
                             <button
                               type="button"
@@ -666,20 +854,20 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                               className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs inline-flex items-center gap-1.5 transition"
                             >
                               <FileArchive className="w-3.5 h-3.5" />
-                              Use Google Takeout (.zip / .json)
+                              <span>Use Google Takeout (.zip / .json / .html)</span>
                             </button>
                           </div>
                         </div>
                       )}
                     </div>
-                  ) : !hasKeepScope && isConsumerGmail ? (
-                    /* Verified Consumer @gmail.com Account -> Guide directly to Google Takeout */
+                  ) : !apiVerified ? (
+                    /* State 2: Account Verified, Direct Keep API Unavailable (Consumer @gmail.com or Restricted Workspace) */
                     <div className="space-y-3">
                       <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-200">
                           <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                           <span>
-                            Verified match: <strong>{connectedEmail || user.email}</strong>
+                            Google account verified: <strong>{connectedEmail || user.email}</strong>
                           </span>
                         </div>
                         <button
@@ -694,10 +882,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 p-4 space-y-3">
                         <div className="space-y-1">
                           <h4 className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-                            Ready to Import via Google Takeout
+                            Google Keep API unavailable — Import using Google Takeout
                           </h4>
                           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                            Your account (<strong>{connectedEmail || user.email}</strong>) is verified. Google limits direct Keep REST API access to Google Workspace Enterprise accounts, so personal <code className="px-1 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800">@gmail.com</code> accounts import all notes, checklists, labels, colors, images, and audio using Google Takeout.
+                            Direct Google Keep import is currently unavailable for{' '}
+                            <strong>{connectedEmail || user.email}</strong> because Google limits the Keep REST API to Google Workspace Enterprise accounts with domain-wide delegation. You can still import ALL your notes, checklists, labels, colors, images, and audio using Google Takeout.
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -721,69 +910,29 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             <span>Open Google Takeout</span>
                             <ExternalLink className="w-3.5 h-3.5" />
                           </a>
-                        </div>
-                      </div>
-                    </div>
-                  ) : !hasKeepScope ? (
-                    /* State 2: Connected Workspace Account Missing Keep Permissions */
-                    <div className="space-y-3">
-                      <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 p-4 space-y-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-start gap-2.5">
-                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                            <div className="space-y-1">
-                              <h4 className="font-semibold text-sm text-amber-900 dark:text-amber-200">
-                                Google Keep permission is missing
-                              </h4>
-                              <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-                                Your Google account (<strong>{connectedEmail || user.email}</strong>) is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 pt-1 pl-6.5">
-                          <button
-                            type="button"
-                            disabled={authLoading}
-                            onClick={handleReconnectGoogleKeep}
-                            className="px-3.5 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs disabled:opacity-60 transition"
-                          >
-                            {authLoading ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
+                          {!isConsumerGmail && (
+                            <button
+                              type="button"
+                              onClick={handleReconnectGoogleKeep}
+                              disabled={authLoading}
+                              className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition"
+                            >
                               <RefreshCw className="w-3.5 h-3.5" />
-                            )}
-                            <span>{authLoading ? 'Authorizing Keep...' : 'Reconnect Google Keep'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleDisconnectGoogleKeep}
-                            className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition"
-                          >
-                            Disconnect
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setImportSourceMode('takeout');
-                              setParseError(null);
-                            }}
-                            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition"
-                          >
-                            <FileArchive className="w-3.5 h-3.5" />
-                            Use Google Takeout
-                          </button>
+                              <span>Reconnect Keep API</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
                   ) : (
-                    /* State 3: Connected and Authorized */
+                    /* State 3: Connected & API Verified (Workspace Keep Access) */
                     <div className="space-y-3">
                       <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-200">
                           <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                           <span>
-                            <strong>Google Keep Connected</strong> · Verified match: <strong>{connectedEmail || user.email}</strong>
+                            <strong>Google Keep Connected</strong> · Account:{' '}
+                            <strong>{connectedEmail || user.email}</strong>
                           </span>
                         </div>
                         <button
@@ -809,12 +958,21 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           )}
                           <span>
                             {fetchingNotes
-                              ? `Importing your Google Keep notes (${fetchedCount})...`
+                              ? `Discovering Keep notes (${fetchedCount})...`
                               : parsedNotes
-                                ? 'Refresh Keep Notes'
+                                ? 'Refresh Google Keep Notes'
                                 : 'Load All Google Keep Notes'}
                           </span>
                         </button>
+                        {fetchingNotes && (
+                          <button
+                            type="button"
+                            onClick={() => fetchAbortRef.current?.abort()}
+                            className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            Cancel
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -853,19 +1011,33 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   )}
                 </section>
               ) : (
-                <section className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3.5">
-                  <div className="space-y-1">
-                    <h3 className="text-sm font-semibold">
-                      Import Google Keep Notes via Google Takeout
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Export your notes from{' '}
-                      <span className="font-medium text-slate-700 dark:text-slate-200">
-                        takeout.google.com
-                      </span>{' '}
-                      (select <strong>Keep</strong>) for <strong>{user.email}</strong>, then upload the downloaded <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.zip</code> archive or <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.json</code> files. Titles, text, checklists, labels, colors, pins, archives, and images are preserved.
-                    </p>
+                <section className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-semibold">
+                        Import Google Keep using Google Takeout
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                        Export your Google Keep archive and upload the downloaded <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.zip</code> file (or <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.json</code> / <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.html</code> Keep files).
+                      </p>
+                    </div>
+                    <a
+                      href="https://takeout.google.com/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      <span>Open Google Takeout</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
                   </div>
+
+                  <ol className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-900/50 rounded-xl p-3 border border-slate-200/70 dark:border-slate-800">
+                    <li>1. Visit <strong>takeout.google.com</strong> and click <strong>Deselect all</strong>.</li>
+                    <li>2. Check only <strong>Keep</strong>, then click <strong>Next step → Create export</strong>.</li>
+                    <li>3. Download your exported <strong>.zip</strong> archive when Google notifies you.</li>
+                    <li>4. Upload the <strong>.zip</strong> file below — Tonygists Keep preserves checklists, labels, colors &amp; media.</li>
+                  </ol>
 
                   <div
                     onDragOver={(e) => e.preventDefault()}
@@ -880,7 +1052,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     <div className="text-xs sm:text-sm font-medium">
                       {selectedTakeoutLabel
                         ? `Loaded: ${selectedTakeoutLabel}`
-                        : 'Drag and drop your Google Takeout .zip or Keep .json files here'}
+                        : 'Drag and drop your Google Takeout .zip, .json, or .html Keep files here'}
                     </div>
                     <div>
                       <button
@@ -894,13 +1066,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         ) : (
                           <FileArchive className="w-3.5 h-3.5" />
                         )}
-                        <span>{fetchingNotes ? 'Reading files...' : 'Choose .zip or .json files'}</span>
+                        <span>{fetchingNotes ? 'Scanning archive...' : 'Choose .zip, .json, or .html'}</span>
                       </button>
                     </div>
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept=".zip,.json,application/zip,application/json"
+                      accept=".zip,.json,.html,.htm,application/zip,application/json,text/html"
                       multiple
                       className="hidden"
                       onChange={(e) => {
@@ -923,7 +1095,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     type="button"
                     onClick={() => {
                       if (parsedNotes && parsedNotes.length > 0) {
-                        handleRunImport();
+                        executeImportRun();
                       } else if (importSourceMode === 'takeout') {
                         fileInputRef.current?.click();
                       } else {
@@ -937,48 +1109,106 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 </div>
               )}
 
-              {/* Preview & Import Action */}
+              {/* Preview, Duplicate Options, Live Progress & Completion Report */}
               {previewStats && previewStats.total > 0 && (
                 <section className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h3 className="text-sm font-semibold">Ready to Import</h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Duplicates already in Tonygists Keep are skipped automatically.
+                        Account: <strong>{connectedEmail || user.email}</strong> → Tonygists Keep ({user.email})
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={importing || previewStats.newCount === 0}
-                      onClick={handleRunImport}
-                      className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
-                    >
-                      {importing ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
+                    {!importing ? (
+                      <button
+                        type="button"
+                        disabled={
+                          importing ||
+                          (reimportMode === 'skip_existing' && previewStats.newCount === 0)
+                        }
+                        onClick={() => executeImportRun()}
+                        className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                      >
                         <DownloadCloud className="w-4 h-4" />
-                      )}
-                      <span>
-                        {importing
-                          ? 'Importing...'
-                          : previewStats.newCount === 0
-                            ? 'All Notes Already Imported'
-                            : `Import All Notes (${previewStats.newCount} new)`}
-                      </span>
-                    </button>
+                        <span>
+                          {reimportMode === 'update_imported'
+                            ? `Import & Sync (${previewStats.total})`
+                            : previewStats.newCount === 0
+                              ? 'All Notes Already Imported'
+                              : `Import ${previewStats.newCount} New Notes`}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCancelImport}
+                        className="px-4 py-2 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <PauseCircle className="w-4 h-4" />
+                        <span>Cancel Safely</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Duplicate / Reimport Policy Selector */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer ${
+                        reimportMode === 'skip_existing'
+                          ? 'border-orange-500 bg-orange-50/50 dark:bg-orange-950/20'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="keepReimportMode"
+                        checked={reimportMode === 'skip_existing'}
+                        disabled={importing}
+                        onChange={() => setReimportMode('skip_existing')}
+                        className="mt-0.5 accent-orange-500"
+                      />
+                      <div>
+                        <div className="font-semibold">Import new notes only</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Skip notes previously imported from Google Keep.
+                        </div>
+                      </div>
+                    </label>
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer ${
+                        reimportMode === 'update_imported'
+                          ? 'border-purple-500 bg-purple-50/50 dark:bg-purple-950/20'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="keepReimportMode"
+                        checked={reimportMode === 'update_imported'}
+                        disabled={importing}
+                        onChange={() => setReimportMode('update_imported')}
+                        className="mt-0.5 accent-purple-600"
+                      />
+                      <div>
+                        <div className="font-semibold">Update previously imported</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Sync Keep edits without touching manual notes.
+                        </div>
+                      </div>
+                    </label>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                     <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 p-2.5">
                       <div className="text-base font-bold tabular-nums">{previewStats.total}</div>
-                      <div className="text-[11px] text-slate-500">Found</div>
+                      <div className="text-[11px] text-slate-500">Discovered</div>
                     </div>
                     <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 p-2.5">
                       <div className="text-base font-bold tabular-nums text-emerald-700 dark:text-emerald-300">
                         {previewStats.newCount}
                       </div>
                       <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
-                        New to Import
+                        New Notes
                       </div>
                     </div>
                     <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 p-2.5">
@@ -987,70 +1217,166 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                     <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 p-2.5">
                       <div className="text-base font-bold tabular-nums">{previewStats.attachments}</div>
-                      <div className="text-[11px] text-slate-500">Media Attachments</div>
+                      <div className="text-[11px] text-slate-500">Attachments</div>
                     </div>
                   </div>
 
-                  {/* Live Import Progress */}
-                  {importProgress && importing && (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium truncate max-w-[75%]">
-                          Importing {importProgress.current} of {importProgress.total}:{' '}
-                          {importProgress.currentTitle}
-                        </span>
-                        <span className="tabular-nums font-semibold">
-                          {Math.round(
-                            (importProgress.current / Math.max(1, importProgress.total)) * 100
-                          )}
-                          %
-                        </span>
+                  {/* Keep-Inspired Sample Preview Strip */}
+                  {!importing && !importResult && parsedNotes && parsedNotes.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Note Preview ({Math.min(4, parsedNotes.length)} of {parsedNotes.length})
                       </div>
-                      <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                        <div
-                          className="h-full bg-orange-500 transition-all duration-150"
-                          style={{
-                            width: `${Math.round(
-                              (importProgress.current / Math.max(1, importProgress.total)) * 100
-                            )}%`,
-                          }}
-                        />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {parsedNotes.slice(0, 4).map((note) => (
+                          <div
+                            key={note.externalKeepId}
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 space-y-1 text-xs"
+                            style={{
+                              borderLeftWidth: 4,
+                              borderLeftColor:
+                                note.color && note.color !== '#FFFFFF' ? note.color : '#f97316',
+                            }}
+                          >
+                            <div className="font-semibold truncate">
+                              {note.title || note.content.split('\n')[0] || 'Checklist note'}
+                            </div>
+                            {note.checklist.length > 0 ? (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                                <CheckSquare className="w-3 h-3 shrink-0" />
+                                <span className="truncate">
+                                  {note.checklist.length} checklist items
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                                {note.content || 'Media note'}
+                              </div>
+                            )}
+                            {note.labels.length > 0 && (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {note.labels.slice(0, 3).map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px]"
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}
 
-                  {/* Import Completion Confirmation */}
+                  {/* Live Import Progress */}
+                  {importProgress && importing && (
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[75%]">
+                          Importing: {importProgress.currentTitle}
+                        </span>
+                        <span className="tabular-nums font-bold text-orange-600 dark:text-orange-400">
+                          {progressPct}%
+                        </span>
+                      </div>
+                      <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-orange-500 transition-all duration-150"
+                          style={{ width: `${progressPct}%` }}
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                        <div>Discovered: {importProgress.total}</div>
+                        <div className="text-emerald-600 dark:text-emerald-400 font-medium">
+                          Imported: {importProgress.importedCount}
+                        </div>
+                        {importProgress.updatedCount > 0 && (
+                          <div className="text-purple-600 dark:text-purple-400 font-medium">
+                            Updated: {importProgress.updatedCount}
+                          </div>
+                        )}
+                        <div>Skipped: {importProgress.skippedDuplicates}</div>
+                        <div>Remaining: {remainingCount}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Import Completion / Interrupted Report */}
                   {importResult && !importing && (
-                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-emerald-800 dark:text-emerald-200">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div
+                      className={`rounded-xl border p-3.5 space-y-2.5 ${
+                        importResult.interrupted
+                          ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30'
+                          : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {importResult.interrupted ? (
+                            <PauseCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          )}
                           <span>
-                            Successfully imported {importResult.importedCount}{' '}
-                            {importResult.importedCount === 1 ? 'note' : 'notes'}
-                            {importResult.skippedDuplicates > 0
-                              ? ` (${importResult.skippedDuplicates} duplicate${
-                                  importResult.skippedDuplicates === 1 ? '' : 's'
-                                } skipped)`
-                              : ''}
-                            {importResult.failedCount > 0
-                              ? `, ${importResult.failedCount} failed`
-                              : ''}
-                            .
+                            {importResult.interrupted
+                              ? 'Import interrupted — your successfully imported notes are safe.'
+                              : `Import complete: ${importResult.importedCount} imported${
+                                  importResult.updatedCount > 0
+                                    ? `, ${importResult.updatedCount} updated`
+                                    : ''
+                                }${
+                                  importResult.skippedDuplicates > 0
+                                    ? `, ${importResult.skippedDuplicates} duplicates skipped`
+                                    : ''
+                                }${
+                                  importResult.failedCount > 0
+                                    ? `, ${importResult.failedCount} failed`
+                                    : ''
+                                }.`}
                           </span>
                         </div>
-                        {importedNotes.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('manage')}
-                            className="text-xs font-semibold text-purple-700 dark:text-purple-300 hover:underline shrink-0"
-                          >
-                            Manage Imported
-                          </button>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {importResult.interrupted &&
+                            importResult.nextResumeIndex < importResult.totalFound && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  executeImportRun({ startIndex: importResult.nextResumeIndex })
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
+                              >
+                                Resume Import
+                              </button>
+                            )}
+                          {importResult.failedExternalIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                executeImportRun({
+                                  onlyExternalIds: new Set(importResult.failedExternalIds),
+                                })
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+                            >
+                              Retry Failed ({importResult.failedExternalIds.length})
+                            </button>
+                          )}
+                          {importedNotes.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('manage')}
+                              className="text-xs font-semibold text-purple-700 dark:text-purple-300 hover:underline shrink-0"
+                            >
+                              Manage Imported
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {importResult.errors.length > 0 && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                        <p className="text-[11px] text-amber-800 dark:text-amber-300">
                           Notes with warnings: {importResult.errors.slice(0, 3).join(' · ')}
                         </p>
                       )}
@@ -1059,7 +1385,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 </section>
               )}
             </>
-          ) : (
+          ) : activeTab === 'manage' ? (
             /* Manage & Delete Imported Google Keep Notes */
             <section className="space-y-4">
               <div className="rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/60 p-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
@@ -1088,7 +1414,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 </div>
               ) : (
                 <>
-                  {/* Action bar */}
                   <div className="flex flex-wrap items-center justify-between gap-2.5 pb-1">
                     <button
                       type="button"
@@ -1135,7 +1460,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Imported notes list */}
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto">
                     {importedNotes.map((n) => {
                       const isChecked = selectedImportedIds.has(n.id);
@@ -1215,6 +1539,70 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     })}
                   </div>
                 </>
+              )}
+            </section>
+          ) : (
+            /* Import History Tab */
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold">Google Keep Import History</h3>
+                <button
+                  type="button"
+                  onClick={loadImportHistory}
+                  disabled={loadingHistory}
+                  className="text-xs font-semibold text-purple-600 dark:text-purple-400 hover:underline inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingHistory ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+              {loadingHistory && history.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">Loading history...</div>
+              ) : history.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-8 text-center space-y-2">
+                  <Clock className="w-7 h-7 mx-auto text-slate-400" />
+                  <p className="text-sm font-semibold">No import runs recorded yet</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Your Google Keep API and Google Takeout imports will appear here.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                  {history.map((item) => (
+                    <div key={item.id} className="p-3.5 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          {item.source} · {item.filename || item.accountEmail}
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold capitalize ${
+                            item.status === 'completed'
+                              ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              : item.status === 'interrupted' || item.status === 'partial'
+                                ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                : 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                          }`}
+                        >
+                          {item.status}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>Found: {item.totalFound}</span>
+                        <span>Imported: {item.importedCount}</span>
+                        {item.updatedCount > 0 && <span>Updated: {item.updatedCount}</span>}
+                        <span>Skipped: {item.skippedDuplicates}</span>
+                        {item.failedCount > 0 && (
+                          <span className="text-red-600 dark:text-red-400">
+                            Failed: {item.failedCount}
+                          </span>
+                        )}
+                        <span className="ml-auto">
+                          {new Date(item.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </section>
           )}

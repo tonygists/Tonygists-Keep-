@@ -1891,5 +1891,103 @@ export function createApiRouter() {
     res.json({ ok: true });
   });
 
+  // ==========================================
+  // GOOGLE KEEP IMPORT HISTORY (USER-SCOPED)
+  // ==========================================
+  router.get('/import/keep/history', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const rows = db
+      .prepare(
+        `SELECT id, source, method, account_email, filename, reimport_mode,
+                total_found, imported_count, updated_count, skipped_duplicates,
+                failed_count, status, created_at
+         FROM google_keep_import_history
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 25`
+      )
+      .all(user.uid) as any[];
+
+    res.json({
+      history: rows.map((r) => ({
+        id: String(r.id),
+        source: String(r.source || 'google_takeout'),
+        method: r.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout',
+        accountEmail: String(r.account_email || ''),
+        filename: String(r.filename || ''),
+        reimportMode: r.reimport_mode === 'update_imported' ? 'update_imported' : 'skip_existing',
+        totalFound: Number(r.total_found) || 0,
+        importedCount: Number(r.imported_count) || 0,
+        updatedCount: Number(r.updated_count) || 0,
+        skippedDuplicates: Number(r.skipped_duplicates) || 0,
+        failedCount: Number(r.failed_count) || 0,
+        status: ['completed', 'interrupted', 'partial', 'failed'].includes(r.status)
+          ? r.status
+          : 'completed',
+        createdAt: Number(r.created_at) || Date.now(),
+      })),
+    });
+  });
+
+  router.post('/import/keep/history', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const body = req.body || {};
+    const id = crypto.randomUUID();
+    const method = body.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
+    const source = String(body.source || (method === 'google_keep_api' ? 'Google Keep API' : 'Google Takeout')).slice(0, 120);
+    const accountEmail = String(body.accountEmail || user.email || '').slice(0, 320);
+    const filename = String(body.filename || '').slice(0, 260);
+    const reimportMode =
+      body.reimportMode === 'update_imported' ? 'update_imported' : 'skip_existing';
+    const totalFound = Math.max(0, Math.round(Number(body.totalFound) || 0));
+    const importedCount = Math.max(0, Math.round(Number(body.importedCount) || 0));
+    const updatedCount = Math.max(0, Math.round(Number(body.updatedCount) || 0));
+    const skippedDuplicates = Math.max(0, Math.round(Number(body.skippedDuplicates) || 0));
+    const failedCount = Math.max(0, Math.round(Number(body.failedCount) || 0));
+    const status = ['completed', 'interrupted', 'partial', 'failed'].includes(body.status)
+      ? body.status
+      : 'completed';
+    const createdAt = Date.now();
+
+    db.prepare(
+      `INSERT INTO google_keep_import_history
+        (id, user_id, source, method, account_email, filename, reimport_mode, total_found, imported_count, updated_count, skipped_duplicates, failed_count, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      user.uid,
+      source,
+      method,
+      accountEmail,
+      filename,
+      reimportMode,
+      totalFound,
+      importedCount,
+      updatedCount,
+      skippedDuplicates,
+      failedCount,
+      status,
+      createdAt
+    );
+
+    res.status(201).json({
+      record: {
+        id,
+        source,
+        method,
+        accountEmail,
+        filename,
+        reimportMode,
+        totalFound,
+        importedCount,
+        updatedCount,
+        skippedDuplicates,
+        failedCount,
+        status,
+        createdAt,
+      },
+    });
+  });
+
   return router;
 }

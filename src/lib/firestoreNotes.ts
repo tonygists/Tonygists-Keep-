@@ -145,6 +145,8 @@ export function parseDocToNote(
     externalKeepId: data.externalKeepId ? String(data.externalKeepId) : undefined,
     importedAt:
       data.importedAt != null ? toEpochMs(data.importedAt, 0) || undefined : undefined,
+    lastSyncedAt:
+      data.lastSyncedAt != null ? toEpochMs(data.lastSyncedAt, 0) || undefined : undefined,
     importedFromEmail: data.importedFromEmail ? String(data.importedFromEmail) : undefined,
     importedMethod:
       data.importedMethod === 'google_keep_api' || data.importedMethod === 'google_takeout'
@@ -409,6 +411,9 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   if (patch.importedAt !== undefined) {
     payload.importedAt = patch.importedAt;
   }
+  if (patch.lastSyncedAt !== undefined) {
+    payload.lastSyncedAt = patch.lastSyncedAt;
+  }
   if (patch.importedFromEmail !== undefined) {
     payload.importedFromEmail = String(patch.importedFromEmail).slice(0, 320);
   }
@@ -427,19 +432,20 @@ export async function createNoteInFirestore(
 ): Promise<string> {
   const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
+  const isInTrash = Boolean(initial.isInTrash);
 
   const payload = {
     userId: uid,
     title: String(initial.title || '').slice(0, 5000),
     content: String(initial.content || '').slice(0, 200000),
     color: normalizeHexColor(initial.color),
-    isPinned: Boolean(initial.isPinned),
-    pinned: Boolean(initial.isPinned),
-    isArchived: Boolean(initial.isArchived),
-    archived: Boolean(initial.isArchived),
-    isInTrash: false,
-    inTrash: false,
-    trashDeletedAt: null,
+    isPinned: isInTrash ? false : Boolean(initial.isPinned),
+    pinned: isInTrash ? false : Boolean(initial.isPinned),
+    isArchived: isInTrash ? false : Boolean(initial.isArchived),
+    archived: isInTrash ? false : Boolean(initial.isArchived),
+    isInTrash,
+    inTrash: isInTrash,
+    trashDeletedAt: isInTrash ? Timestamp.now() : null,
     labels: (initial.labels || []).slice(0, 50),
     checklist: (initial.checklist || []).slice(0, 500).map((c) => ({
       id: String(c.id),
@@ -455,6 +461,7 @@ export async function createNoteInFirestore(
       ? { externalKeepId: String(initial.externalKeepId).slice(0, 512) }
       : {}),
     ...(initial.importedAt ? { importedAt: initial.importedAt } : {}),
+    ...(initial.lastSyncedAt ? { lastSyncedAt: initial.lastSyncedAt } : {}),
     ...(initial.importedFromEmail
       ? { importedFromEmail: String(initial.importedFromEmail).slice(0, 320) }
       : {}),

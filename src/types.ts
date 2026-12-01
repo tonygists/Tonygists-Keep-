@@ -107,6 +107,7 @@ export interface Note {
   importSource?: 'google_keep';
   externalKeepId?: string;
   importedAt?: number;
+  lastSyncedAt?: number;
   importedFromEmail?: string;
   importedMethod?: 'google_keep_api' | 'google_takeout';
   hasPendingWrites?: boolean;
@@ -274,11 +275,16 @@ export interface SyncLogRecord {
 export interface ImportHistoryRecord {
   id: string;
   source: string;
+  method: 'google_keep_api' | 'google_takeout';
+  accountEmail: string;
   filename: string;
+  reimportMode: 'skip_existing' | 'update_imported';
   totalFound: number;
   importedCount: number;
+  updatedCount: number;
   skippedDuplicates: number;
   failedCount: number;
+  status: 'completed' | 'interrupted' | 'partial' | 'failed';
   createdAt: number;
 }
 

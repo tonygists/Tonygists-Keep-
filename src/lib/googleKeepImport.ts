@@ -1,9 +1,16 @@
 import JSZip from 'jszip';
+import { getApps, initializeApp } from 'firebase/app';
 import {
+  browserPopupRedirectResolver,
+  getAuth,
   GoogleAuthProvider,
+  initializeAuth,
+  inMemoryPersistence,
   reauthenticateWithPopup,
+  signOut as firebaseSignOut,
   signInWithPopup,
 } from 'firebase/auth';
+import firebaseConfig from '../../firebase-applet-config.json';
 import type { ChecklistItem, Note } from '../types';
 import {
   api,
@@ -16,6 +23,7 @@ import { firebaseAuth } from './firebase';
 import {
   batchDeleteNotesForeverInFirestore,
   createNoteInFirestore,
+  updateNoteInFirestore,
 } from './firestoreNotes';
 import { safeRandomId } from './id';
 import { cacheMediaDataUrl } from './mediaCache';
@@ -24,7 +32,6 @@ export const GOOGLE_KEEP_READONLY_SCOPE = 'https://www.googleapis.com/auth/keep.
 export const GOOGLE_KEEP_FULL_SCOPE = 'https://www.googleapis.com/auth/keep';
 export const GOOGLE_IDENTITY_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
-  'https://www.googleapis.com/auth/userinfo.profile',
   'openid',
 ] as const;
 
@@ -33,27 +40,72 @@ export function isConsumerGmailAddress(email: string): boolean {
   return clean.endsWith('@gmail.com') || clean.endsWith('@googlemail.com');
 }
 
-// In-memory OAuth access token cache only (never stored in localStorage/sessionStorage)
+// In-memory OAuth access token cache only (never stored in localStorage/sessionStorage/DB)
 let cachedKeepAccessToken: string | null = null;
 let cachedKeepUid: string | null = null;
 let cachedKeepEmail: string | null = null;
 let cachedKeepHasScope = false;
+let cachedKeepApiVerified = false;
 let cachedKeepIsConsumerGmail = false;
 let cachedKeepExpiresAt: number | null = null;
+
+function getSecondaryInMemoryAuth() {
+  const appName = 'tonygists-keep-oauth-helper';
+  const existing = getApps().find((a) => a.name === appName);
+  const secApp = existing || initializeApp(firebaseConfig, appName);
+  try {
+    return initializeAuth(secApp, {
+      persistence: inMemoryPersistence,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    return getAuth(secApp);
+  }
+}
 
 export function clearGoogleKeepAuthCache(): void {
   cachedKeepAccessToken = null;
   cachedKeepUid = null;
   cachedKeepEmail = null;
   cachedKeepHasScope = false;
+  cachedKeepApiVerified = false;
   cachedKeepIsConsumerGmail = false;
   cachedKeepExpiresAt = null;
+}
+
+export async function revokeAndDisconnectGoogleKeep(): Promise<void> {
+  const tokenToRevoke = cachedKeepAccessToken;
+  clearGoogleKeepAuthCache();
+
+  if (tokenToRevoke) {
+    try {
+      await fetch(
+        `https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(tokenToRevoke)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        }
+      );
+    } catch {
+      // Best-effort revocation; local token is already wiped from memory
+    }
+  }
+
+  try {
+    const secApp = getApps().find((a) => a.name === 'tonygists-keep-oauth-helper');
+    if (secApp) {
+      await firebaseSignOut(getAuth(secApp)).catch(() => {});
+    }
+  } catch {
+    // Ignore helper sign-out failure
+  }
 }
 
 export function getCachedGoogleKeepAuth(uid: string): {
   accessToken: string | null;
   email: string | null;
   hasKeepScope: boolean;
+  apiVerified: boolean;
   isConsumerGmail: boolean;
   isExpired: boolean;
 } {
@@ -62,6 +114,7 @@ export function getCachedGoogleKeepAuth(uid: string): {
       accessToken: null,
       email: null,
       hasKeepScope: false,
+      apiVerified: false,
       isConsumerGmail: false,
       isExpired: false,
     };
@@ -71,6 +124,7 @@ export function getCachedGoogleKeepAuth(uid: string): {
     accessToken: cachedKeepAccessToken,
     email: cachedKeepEmail,
     hasKeepScope: Boolean(cachedKeepHasScope),
+    apiVerified: Boolean(cachedKeepApiVerified),
     isConsumerGmail: Boolean(cachedKeepIsConsumerGmail),
     isExpired,
   };
@@ -82,7 +136,10 @@ export interface GoogleKeepAuthResult {
   authorizedEmail?: string | null;
   expectedEmail: string;
   emailMismatch?: boolean;
+  differentAccountConnected?: boolean;
   hasKeepScope?: boolean;
+  apiVerified?: boolean;
+  apiUnavailable?: boolean;
   missingPermissions?: boolean;
   invalidScope?: boolean;
   enterpriseRestricted?: boolean;
@@ -95,6 +152,7 @@ export interface GoogleKeepAuthResult {
 export interface AuthorizeKeepOptions {
   forceConsent?: boolean;
   requestKeepScope?: boolean;
+  allowDifferentAccount?: boolean;
 }
 
 export interface ParsedKeepAttachment {
@@ -122,10 +180,11 @@ export interface ParsedKeepNote {
 }
 
 export interface KeepImportProgress {
-  phase: 'fetching' | 'parsing' | 'importing' | 'done';
+  phase: 'fetching' | 'parsing' | 'importing' | 'done' | 'interrupted';
   current: number;
   total: number;
   importedCount: number;
+  updatedCount: number;
   skippedDuplicates: number;
   failedCount: number;
   currentTitle: string;
@@ -134,10 +193,46 @@ export interface KeepImportProgress {
 export interface KeepImportResult {
   totalFound: number;
   importedCount: number;
+  updatedCount: number;
   skippedDuplicates: number;
   failedCount: number;
+  interrupted: boolean;
+  nextResumeIndex: number;
+  failedExternalIds: string[];
   discoveredLabels: string[];
   errors: string[];
+}
+
+async function probeGoogleKeepApiAccess(accessToken: string): Promise<{
+  available: boolean;
+  reason?: 'insufficient_scope' | 'api_disabled' | 'unauthorized' | 'unavailable';
+  detail?: string;
+}> {
+  try {
+    const res = await fetch('https://keep.googleapis.com/v1/notes?pageSize=1', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (res.ok) {
+      return { available: true };
+    }
+    const errData = (await res.json().catch(() => ({}))) as any;
+    const msg = String(errData?.error?.message || '').toLowerCase();
+    if (res.status === 401) {
+      return { available: false, reason: 'unauthorized', detail: msg };
+    }
+    if (
+      res.status === 403 &&
+      (msg.includes('insufficient') || msg.includes('scope'))
+    ) {
+      return { available: false, reason: 'insufficient_scope', detail: msg };
+    }
+    if (res.status === 403 || res.status === 400) {
+      return { available: false, reason: 'api_disabled', detail: msg };
+    }
+    return { available: false, reason: 'unavailable', detail: msg };
+  } catch {
+    return { available: false, reason: 'unavailable' };
+  }
 }
 
 export async function authorizeGoogleKeepForUser(
@@ -150,13 +245,17 @@ export async function authorizeGoogleKeepForUser(
     return {
       ok: false,
       expectedEmail,
-      title: 'Unable to connect to Google Keep',
-      error: 'Please sign in to TonyGists Keep with your Google account first.',
+      title: 'Google authorization failed',
+      error: 'Please sign in to Tonygists Keep with your Google account first.',
     };
   }
 
+  const allowDifferentAccount = Boolean(options?.allowDifferentAccount);
   const isConsumerExpected = isConsumerGmailAddress(cleanExpected);
-  const requestKeepScope = options?.requestKeepScope !== false && !isConsumerExpected;
+  // Consumer @gmail.com / @googlemail.com accounts are always blocked by Google from keep.readonly
+  // (Error 400: invalid_scope) unless the user explicitly connects a separate Google Workspace account.
+  const requestKeepScope =
+    options?.requestKeepScope !== false && (allowDifferentAccount || !isConsumerExpected);
   const forceConsent = Boolean(options?.forceConsent);
 
   try {
@@ -169,55 +268,53 @@ export async function authorizeGoogleKeepForUser(
     }
     googleProvider.setCustomParameters({
       prompt: forceConsent ? 'select_account consent' : 'select_account',
-      login_hint: expectedEmail,
+      ...(allowDifferentAccount ? {} : { login_hint: expectedEmail }),
     });
 
-    // Use popup authentication to request Google Keep access & verify account identity
     let result: any;
-    try {
-      result = await reauthenticateWithPopup(currentUser, googleProvider);
-    } catch (reauthErr: any) {
-      const code = String(reauthErr?.code || '');
-      const msg = String(reauthErr?.message || '').toLowerCase();
-
-      if (code === 'auth/user-mismatch') {
-        throw reauthErr;
-      }
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        throw reauthErr;
-      }
-      if (code === 'auth/invalid-oauth-scope' || msg.includes('invalid_scope') || msg.includes('400')) {
-        console.warn('[GoogleKeep] Scope keep.readonly rejected by Google OAuth:', reauthErr);
-        return {
-          ok: false,
-          expectedEmail,
-          invalidScope: true,
-          enterpriseRestricted: true,
-          title: 'Google Keep Scope Restricted by Google',
-          error:
-            'Google OAuth has restricted direct Keep API access for consumer @gmail.com accounts. Google Keep REST API is restricted by Google to Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
-        };
-      }
-
-      // Fallback to signInWithPopup if reauthenticate is not applicable
+    if (allowDifferentAccount) {
+      // Use a secondary in-memory Firebase Auth instance so connecting a separate Google Workspace
+      // account NEVER overwrites the active Tonygists Keep Firebase user session.
+      const secAuth = getSecondaryInMemoryAuth();
+      result = await signInWithPopup(secAuth, googleProvider);
+      await firebaseSignOut(secAuth).catch(() => {});
+    } else {
       try {
-        result = await signInWithPopup(firebaseAuth, googleProvider);
-      } catch (signInErr: any) {
-        const signCode = String(signInErr?.code || '');
-        const signMsg = String(signInErr?.message || '').toLowerCase();
-        if (signCode === 'auth/invalid-oauth-scope' || signMsg.includes('invalid_scope') || signMsg.includes('400')) {
-          console.warn('[GoogleKeep] Scope keep.readonly rejected during signInWithPopup:', signInErr);
+        // reauthenticateWithPopup keeps firebaseAuth.currentUser strictly locked to the signed-in user
+        result = await reauthenticateWithPopup(currentUser, googleProvider);
+      } catch (reauthErr: any) {
+        const code = String(reauthErr?.code || '');
+        const msg = String(reauthErr?.message || '').toLowerCase();
+
+        if (
+          code === 'auth/user-mismatch' ||
+          code === 'auth/popup-closed-by-user' ||
+          code === 'auth/cancelled-popup-request'
+        ) {
+          throw reauthErr;
+        }
+        if (
+          code === 'auth/invalid-oauth-scope' ||
+          msg.includes('invalid_scope') ||
+          msg.includes('400')
+        ) {
+          console.warn('[GoogleKeep] Scope keep.readonly rejected by Google OAuth:', reauthErr);
           return {
             ok: false,
             expectedEmail,
             invalidScope: true,
+            apiUnavailable: true,
             enterpriseRestricted: true,
-            title: 'Google Keep Scope Restricted by Google',
+            title: 'Google Keep API unavailable',
             error:
-              'Google OAuth has restricted direct Keep API access for consumer @gmail.com accounts. Google Keep REST API is restricted by Google to Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
+              'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.',
           };
         }
-        throw signInErr;
+
+        // Only use secondary auth if reauthenticate isn't applicable, never mutate primary firebaseAuth.currentUser
+        const secAuth = getSecondaryInMemoryAuth();
+        result = await signInWithPopup(secAuth, googleProvider);
+        await firebaseSignOut(secAuth).catch(() => {});
       }
     }
 
@@ -228,8 +325,8 @@ export async function authorizeGoogleKeepForUser(
       return {
         ok: false,
         expectedEmail,
-        title: 'Unable to connect to Google Keep',
-        error: 'Google authorization completed, but no access token was returned. Please try connecting again.',
+        title: 'Google authorization failed',
+        error: "We couldn't connect to Google Keep. Please check your Google permissions and try again.",
       };
     }
 
@@ -256,11 +353,12 @@ export async function authorizeGoogleKeepForUser(
     }
 
     let authorizedEmail = tokenEmail || (result?.user?.email || '').trim().toLowerCase();
-    if (!authorizedEmail) {
+    if (!authorizedEmail && !allowDifferentAccount) {
       authorizedEmail = (currentUser.email || '').trim().toLowerCase();
     }
 
-    if (!authorizedEmail || authorizedEmail !== cleanExpected) {
+    const emailDiffers = Boolean(authorizedEmail && authorizedEmail !== cleanExpected);
+    if (!allowDifferentAccount && (!authorizedEmail || emailDiffers)) {
       clearGoogleKeepAuthCache();
       return {
         ok: false,
@@ -268,74 +366,112 @@ export async function authorizeGoogleKeepForUser(
         authorizedEmail: authorizedEmail || null,
         expectedEmail,
         title: 'Google Account Mismatch',
-        error: `The connected Google account (${authorizedEmail || 'unknown'}) does not match your signed-in TonyGists Keep account (${expectedEmail}). Please connect using ${expectedEmail}.`,
+        error: `The selected Google account (${authorizedEmail || 'unknown'}) does not match your Tonygists Keep account (${expectedEmail}). Select ${expectedEmail} or enable "Import from a different Google Workspace account" to avoid accidental cross-account imports.`,
       };
     }
 
     const hasKeepScope = grantedScopes.some(
       (s) => s === GOOGLE_KEEP_READONLY_SCOPE || s === GOOGLE_KEEP_FULL_SCOPE
     );
-
     const isConsumerGmail = isConsumerGmailAddress(authorizedEmail);
 
-    cachedKeepAccessToken = accessToken;
-    cachedKeepUid = currentUser.uid;
-    cachedKeepEmail = authorizedEmail;
-    cachedKeepHasScope = hasKeepScope;
-    cachedKeepIsConsumerGmail = isConsumerGmail;
-    cachedKeepExpiresAt = Date.now() + expiresInSec * 1000;
-
-    console.info('[GoogleKeep] Account authorization status:', {
-      email: authorizedEmail,
-      hasKeepScope,
-      isConsumerGmail,
-      scopeCount: grantedScopes.length,
-      expiresInSec,
-    });
-
     if (!hasKeepScope) {
+      cachedKeepAccessToken = accessToken;
+      cachedKeepUid = currentUser.uid;
+      cachedKeepEmail = authorizedEmail;
+      cachedKeepHasScope = false;
+      cachedKeepApiVerified = false;
+      cachedKeepIsConsumerGmail = isConsumerGmail;
+      cachedKeepExpiresAt = Date.now() + expiresInSec * 1000;
+
       if (isConsumerGmail) {
         return {
           ok: true,
           accessToken,
           authorizedEmail,
           expectedEmail,
+          differentAccountConnected: emailDiffers,
           hasKeepScope: false,
+          apiVerified: false,
+          apiUnavailable: true,
           missingPermissions: false,
           isConsumerGmail: true,
           enterpriseRestricted: true,
-          title: 'Google Account Verified — Use Google Takeout',
-          message: `${authorizedEmail} is verified! Google restricts direct Keep REST API access to Google Workspace Enterprise accounts, so personal @gmail.com accounts import via Google Takeout (.zip / .json).`,
+          title: 'Google Keep API unavailable for personal @gmail.com accounts',
+          message:
+            'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.',
         };
       }
+
       return {
         ok: true,
         accessToken,
         authorizedEmail,
         expectedEmail,
+        differentAccountConnected: emailDiffers,
         hasKeepScope: false,
+        apiVerified: false,
         missingPermissions: true,
         isConsumerGmail: false,
-        title: 'Google Keep permission is missing',
+        title: 'Google Keep permission required',
         error:
-          'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.',
+          "We couldn't access your Google Keep notes because read-only Keep permission was not granted. Please reconnect and approve Google Keep access, or use Google Takeout below.",
       };
     }
+
+    // Never falsely report Keep connected unless the Keep API endpoint also accepts the token
+    const probe = await probeGoogleKeepApiAccess(accessToken);
+    if (!probe.available) {
+      cachedKeepAccessToken = accessToken;
+      cachedKeepUid = currentUser.uid;
+      cachedKeepEmail = authorizedEmail;
+      cachedKeepHasScope = probe.reason !== 'insufficient_scope';
+      cachedKeepApiVerified = false;
+      cachedKeepIsConsumerGmail = isConsumerGmail;
+      cachedKeepExpiresAt = Date.now() + expiresInSec * 1000;
+
+      return {
+        ok: true,
+        accessToken,
+        authorizedEmail,
+        expectedEmail,
+        differentAccountConnected: emailDiffers,
+        hasKeepScope: probe.reason !== 'insufficient_scope',
+        apiVerified: false,
+        apiUnavailable: true,
+        missingPermissions: probe.reason === 'insufficient_scope',
+        isConsumerGmail,
+        enterpriseRestricted: true,
+        title: 'Google Keep API unavailable',
+        error:
+          'Direct Google Keep import is currently unavailable for this Google account or Workspace domain. You can still import all your notes using Google Takeout.',
+      };
+    }
+
+    cachedKeepAccessToken = accessToken;
+    cachedKeepUid = currentUser.uid;
+    cachedKeepEmail = authorizedEmail;
+    cachedKeepHasScope = true;
+    cachedKeepApiVerified = true;
+    cachedKeepIsConsumerGmail = isConsumerGmail;
+    cachedKeepExpiresAt = Date.now() + expiresInSec * 1000;
 
     return {
       ok: true,
       accessToken,
       authorizedEmail,
       expectedEmail,
+      differentAccountConnected: emailDiffers,
       hasKeepScope: true,
+      apiVerified: true,
       missingPermissions: false,
       isConsumerGmail,
-      message: `Connected to ${authorizedEmail} with Google Keep permissions authorized.`,
+      message: `Connected to ${authorizedEmail} with verified read-only Google Keep access.`,
     };
   } catch (err: any) {
     clearGoogleKeepAuthCache();
     const code = String(err?.code || '');
-    const msg = String(err?.message || '');
+    const msg = String(err?.message || '').toLowerCase();
 
     if (code === 'auth/user-mismatch') {
       return {
@@ -343,34 +479,35 @@ export async function authorizeGoogleKeepForUser(
         emailMismatch: true,
         expectedEmail,
         title: 'Google Account Mismatch',
-        error: `The Google account you selected does not match your signed-in TonyGists Keep account (${expectedEmail}). Please select ${expectedEmail} to connect.`,
+        error: `The Google account you selected does not match ${expectedEmail}. Select ${expectedEmail} or enable "Import from a different Google Workspace account".`,
       };
     }
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       return {
         ok: false,
         expectedEmail,
-        title: 'Unable to connect to Google Keep',
-        error: "Google authorization was cancelled before completion. Please try connecting again when you're ready.",
+        title: 'Google authorization cancelled',
+        error: 'Google authorization was cancelled before completion. Please try again when ready.',
       };
     }
-    if (code === 'auth/invalid-oauth-scope' || msg.toLowerCase().includes('invalid_scope')) {
+    if (code === 'auth/invalid-oauth-scope' || msg.includes('invalid_scope')) {
       return {
         ok: false,
         expectedEmail,
         invalidScope: true,
+        apiUnavailable: true,
         enterpriseRestricted: true,
-        title: 'Google Keep Scope Restricted by Google',
+        title: 'Google Keep API unavailable',
         error:
-          'Google OAuth does not permit direct Keep API access for this account type. Google Keep REST API is restricted to Google Workspace Enterprise domains. Please use the Google Takeout export option below to import your notes with full fidelity.',
+          'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.',
       };
     }
 
     return {
       ok: false,
       expectedEmail,
-      title: 'Unable to connect to Google Keep',
-      error: "We couldn't complete Google Keep authorization. Please try again or check your Google account connection.",
+      title: 'Google authorization failed',
+      error: "We couldn't connect to Google Keep. Please check your Google permissions and try again.",
     };
   }
 }
@@ -400,30 +537,74 @@ function flattenKeepApiListItems(
   return out;
 }
 
+async function fetchWithKeepRetry(
+  url: string,
+  accessToken: string,
+  signal?: AbortSignal
+): Promise<Response> {
+  const maxAttempts = 4;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      const abortErr: any = new Error('Import cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal,
+      });
+
+      if (res.status === 429 || (res.status >= 500 && res.status <= 504)) {
+        if (attempt < maxAttempts) {
+          const retryAfter = Number(res.headers.get('Retry-After'));
+          const baseDelay =
+            Number.isFinite(retryAfter) && retryAfter > 0
+              ? Math.min(retryAfter * 1000, 15_000)
+              : Math.min(1000 * Math.pow(2, attempt - 1), 8000);
+          const jitter = Math.floor(Math.random() * 350);
+          await new Promise((r) => setTimeout(r, baseDelay + jitter));
+          continue;
+        }
+      }
+
+      return res;
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      lastError = err;
+      if (attempt < maxAttempts) {
+        const delay = 800 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+
+  const netErr: any = new Error(
+    'Unable to reach Google Keep right now due to a network interruption. Please check your connection and try again.'
+  );
+  netErr.isNetworkError = true;
+  netErr.cause = lastError;
+  throw netErr;
+}
+
 export async function fetchAllGoogleKeepApiNotes(
   accessToken: string,
-  onProgress?: (count: number) => void
+  onProgress?: (count: number) => void,
+  signal?: AbortSignal
 ): Promise<ParsedKeepNote[]> {
   const parsed: ParsedKeepNote[] = [];
   let pageToken = '';
+  const seenTokens = new Set<string>();
 
   do {
     const url = new URL('https://keep.googleapis.com/v1/notes');
     url.searchParams.set('pageSize', '100');
     if (pageToken) url.searchParams.set('pageToken', pageToken);
 
-    let res: Response;
-    try {
-      res = await fetch(url.toString(), {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-    } catch (netErr: any) {
-      const err: any = new Error(
-        'Network error connecting to Google Keep API. Please verify your connection.'
-      );
-      err.isNetworkError = true;
-      throw err;
-    }
+    const res = await fetchWithKeepRetry(url.toString(), accessToken, signal);
 
     if (!res.ok) {
       const errData = (await res.json().catch(() => ({}))) as any;
@@ -440,30 +621,38 @@ export async function fetchAllGoogleKeepApiNotes(
       if (status === 401) {
         clearGoogleKeepAuthCache();
         const err: any = new Error(
-          'Google Keep authorization has expired. Please reconnect Google Keep.'
+          'Google Keep access has expired or was revoked. Reconnect your Google account to continue.'
         );
         err.isExpired = true;
         err.status = 401;
         throw err;
       }
 
-      if (
-        status === 403 &&
-        (rawMsg.toLowerCase().includes('insufficient') ||
-          rawMsg.toLowerCase().includes('scope') ||
-          rawMsg.toLowerCase().includes('permission'))
-      ) {
-        cachedKeepHasScope = false;
+      if (status === 403) {
+        const lower = rawMsg.toLowerCase();
+        if (lower.includes('insufficient') || lower.includes('scope')) {
+          cachedKeepHasScope = false;
+          cachedKeepApiVerified = false;
+          const err: any = new Error(
+            'Google Keep access has been revoked or permission is missing. Reconnect your Google account to continue.'
+          );
+          err.isInsufficientScope = true;
+          err.status = 403;
+          err.title = 'Permission revoked';
+          throw err;
+        }
+        cachedKeepApiVerified = false;
         const err: any = new Error(
-          'Your Google account is connected, but it has not granted the permissions needed to import your notes. Please reconnect Google Keep to authorize note access.'
+          'Direct Google Keep import is currently unavailable for this Google account. You can still import all your notes using Google Takeout.'
         );
-        err.isInsufficientScope = true;
+        err.apiUnavailable = true;
         err.status = 403;
-        err.title = 'Google Keep permission required';
         throw err;
       }
 
-      const err: any = new Error(rawMsg);
+      const err: any = new Error(
+        'Unable to retrieve Google Keep notes right now. You can retry or import via Google Takeout.'
+      );
       err.status = status;
       throw err;
     }
@@ -478,7 +667,7 @@ export async function fetchAllGoogleKeepApiNotes(
       const keepName = String(raw?.name || '');
       if (!keepName) continue;
 
-      const textContent = String(raw?.body?.text?.text || '');
+      let textContent = String(raw?.body?.text?.text || '');
       const listItemsRaw = Array.isArray(raw?.body?.list?.listItems)
         ? raw.body.list.listItems
         : [];
@@ -490,10 +679,22 @@ export async function fetchAllGoogleKeepApiNotes(
             .filter(Boolean)
         : [];
 
+      // Preserve collaborators / permissions metadata cleanly if present
+      if (Array.isArray(raw?.permissions) && raw.permissions.length > 0) {
+        const sharedEmails = raw.permissions
+          .map((p: any) => String(p?.email || p?.family?.email || '').trim())
+          .filter(Boolean);
+        if (sharedEmails.length > 0) {
+          const footer = `[Google Keep collaborators: ${sharedEmails.join(', ')}]`;
+          textContent = textContent ? `${textContent}\n\n${footer}` : footer;
+        }
+      }
+
       const createdAt = raw?.createTime ? Date.parse(raw.createTime) || Date.now() : Date.now();
       const updatedAt = raw?.updateTime ? Date.parse(raw.updateTime) || createdAt : createdAt;
 
       const attachments: ParsedKeepAttachment[] = [];
+      const unsupportedAttachments: string[] = [];
       if (Array.isArray(raw?.attachments)) {
         for (let idx = 0; idx < raw.attachments.length; idx++) {
           const att = raw.attachments[idx];
@@ -508,6 +709,7 @@ export async function fetchAllGoogleKeepApiNotes(
             mimeTypes[0] ||
             '';
           if (!attName || (!primaryMime.startsWith('image/') && !primaryMime.startsWith('audio/'))) {
+            if (primaryMime) unsupportedAttachments.push(primaryMime);
             continue;
           }
           const isAudio = primaryMime.startsWith('audio/');
@@ -521,9 +723,7 @@ export async function fetchAllGoogleKeepApiNotes(
               const mediaUrl = `https://keep.googleapis.com/v1/${attName}?mimeType=${encodeURIComponent(
                 primaryMime
               )}&alt=media`;
-              const mediaRes = await fetch(mediaUrl, {
-                headers: { Authorization: `Bearer ${accessToken}` },
-              });
+              const mediaRes = await fetchWithKeepRetry(mediaUrl, accessToken, signal);
               if (!mediaRes.ok) {
                 throw new Error(`Failed to download Keep attachment (${mediaRes.status})`);
               }
@@ -531,6 +731,11 @@ export async function fetchAllGoogleKeepApiNotes(
             },
           });
         }
+      }
+
+      if (unsupportedAttachments.length > 0) {
+        const noteFooter = `[Note conversion: unsupported Keep attachment type(s): ${unsupportedAttachments.join(', ')}]`;
+        textContent = textContent ? `${textContent}\n\n${noteFooter}` : noteFooter;
       }
 
       parsed.push({
@@ -551,7 +756,12 @@ export async function fetchAllGoogleKeepApiNotes(
     }
 
     onProgress?.(parsed.length);
-    pageToken = data.nextPageToken || '';
+    const nextToken = String(data.nextPageToken || '');
+    if (nextToken && seenTokens.has(nextToken)) {
+      break;
+    }
+    if (nextToken) seenTokens.add(nextToken);
+    pageToken = nextToken;
   } while (pageToken);
 
   return parsed;
@@ -607,14 +817,31 @@ function inferMimeFromFilename(filename: string, rawMime?: string): string {
 function parseTakeoutTimestamp(usec: unknown, fallback: number): number {
   const num = Number(usec);
   if (!Number.isFinite(num) || num <= 0) return fallback;
-  // Takeout uses microseconds (1e15+); convert to milliseconds
   return num > 1e14 ? Math.round(num / 1000) : num > 1e11 ? Math.round(num) : Math.round(num * 1000);
+}
+
+function extractPlainTextFromSafeHtml(html: string): string {
+  if (!html || typeof DOMParser === 'undefined') return '';
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    // Convert block breaks cleanly
+    doc.querySelectorAll('br').forEach((el) => el.replaceWith('\n'));
+    doc.querySelectorAll('p, div, li').forEach((el) => {
+      if (el.lastChild && el.lastChild.nodeType === 3) {
+        el.append('\n');
+      }
+    });
+    return (doc.body?.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+  } catch {
+    return '';
+  }
 }
 
 function looksLikeGoogleKeepTakeoutJson(obj: any): boolean {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
   return (
     'textContent' in obj ||
+    'textContentHtml' in obj ||
     'listContent' in obj ||
     'isPinned' in obj ||
     'isArchived' in obj ||
@@ -624,31 +851,60 @@ function looksLikeGoogleKeepTakeoutJson(obj: any): boolean {
   );
 }
 
+const DANGEROUS_EXTENSIONS = new Set([
+  'exe', 'bat', 'cmd', 'sh', 'ps1', 'vbs', 'vbe', 'js', 'jse', 'mjs', 'cjs',
+  'msi', 'dll', 'scr', 'pif', 'com', 'php', 'py', 'rb', 'pl', 'jar', 'apk',
+]);
+
+function isSafeArchiveEntryPath(rawPath: string): { safe: boolean; normalized: string } {
+  if (!rawPath || rawPath.includes('\0') || rawPath.length > 512) {
+    return { safe: false, normalized: '' };
+  }
+  const normalized = rawPath.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+    return { safe: false, normalized: '' };
+  }
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (seg === '..' || seg === '.') {
+      return { safe: false, normalized: '' };
+    }
+  }
+  const baseName = segments[segments.length - 1] || '';
+  if (!baseName) return { safe: false, normalized: '' };
+  const ext = baseName.includes('.') ? baseName.split('.').pop()!.toLowerCase() : '';
+  if (DANGEROUS_EXTENSIONS.has(ext)) {
+    return { safe: false, normalized: '' };
+  }
+  return { safe: true, normalized };
+}
+
 function findZipAttachmentEntry(
   zipEntries: Map<string, JSZip.JSZipObject>,
-  jsonPath: string,
+  noteFilePath: string,
   filePath: string
 ): JSZip.JSZipObject | null {
-  const cleanFilePath = filePath.replace(/^\/+/, '');
-  const jsonDir = jsonPath.includes('/')
-    ? jsonPath.slice(0, jsonPath.lastIndexOf('/') + 1)
+  const pathCheck = isSafeArchiveEntryPath(filePath.replace(/^\/+/, ''));
+  if (!pathCheck.safe) return null;
+  const cleanFilePath = pathCheck.normalized;
+  const noteDir = noteFilePath.includes('/')
+    ? noteFilePath.slice(0, noteFilePath.lastIndexOf('/') + 1)
     : '';
   const baseName = cleanFilePath.split('/').pop() || cleanFilePath;
   const stem = baseName.replace(/\.[^.]+$/, '');
 
   const candidates = [
-    `${jsonDir}${cleanFilePath}`,
+    `${noteDir}${cleanFilePath}`,
     cleanFilePath,
     `Takeout/Keep/${cleanFilePath}`,
     `Keep/${cleanFilePath}`,
-    `${jsonDir}${baseName}`,
+    `${noteDir}${baseName}`,
   ];
   for (const cand of candidates) {
     const exact = zipEntries.get(cand.toLowerCase());
     if (exact) return exact;
   }
 
-  // Fallback: match by basename or stem (Takeout sometimes rewrites .jpeg -> .jpg in JSON)
   for (const [key, entry] of zipEntries.entries()) {
     const entryBase = key.split('/').pop() || '';
     if (entryBase === baseName.toLowerCase()) return entry;
@@ -657,13 +913,137 @@ function findZipAttachmentEntry(
   return null;
 }
 
+function parseGoogleKeepTakeoutHtml(
+  htmlString: string
+): {
+  title: string;
+  content: string;
+  checklist: ChecklistItem[];
+  labels: string[];
+  color: string;
+  isPinned: boolean;
+  isArchived: boolean;
+  isInTrash: boolean;
+  createdAt: number;
+  attachmentPaths: string[];
+} | null {
+  if (typeof DOMParser === 'undefined') return null;
+  const doc = new DOMParser().parseFromString(htmlString, 'text/html');
+  const noteRoot = doc.querySelector('.note');
+  if (!noteRoot) return null;
+
+  const classTokens = Array.from(noteRoot.classList).map((c) => c.toUpperCase());
+  const isPinned = noteRoot.classList.contains('pinned');
+  const isArchived = noteRoot.classList.contains('archived');
+  const isInTrash = noteRoot.classList.contains('trashed');
+  let detectedColor = '#FFFFFF';
+  for (const token of classTokens) {
+    const mapped = normalizeHexColor(token);
+    if (mapped !== '#FFFFFF' || token === 'DEFAULT' || token === 'WHITE') {
+      detectedColor = mapped;
+      if (mapped !== '#FFFFFF') break;
+    }
+  }
+
+  const title = (doc.querySelector('.note .title')?.textContent || '').trim();
+  const headingRaw = (doc.querySelector('.note .heading')?.textContent || '').trim();
+  const parsedHeading = headingRaw ? Date.parse(headingRaw) : NaN;
+  const createdAt = Number.isFinite(parsedHeading) ? parsedHeading : Date.now();
+
+  const checklist: ChecklistItem[] = [];
+  const listNodes = doc.querySelectorAll('.note ul.list li.listitem');
+  listNodes.forEach((li, idx) => {
+    const isChecked =
+      li.classList.contains('checked') ||
+      (li.querySelector('.bullet')?.textContent || '').includes('☑');
+    const textEl = li.querySelector('.text');
+    const text = (textEl ? textEl.textContent : li.textContent || '')
+      .replace(/^[☐☑]\s*/, '')
+      .trim();
+    if (text) {
+      checklist.push({
+        id: `keep_html_ci_${idx}_${safeRandomId().slice(0, 6)}`,
+        text,
+        isChecked,
+      });
+    }
+  });
+
+  const contentEl = doc.querySelector('.note .content');
+  let content = '';
+  if (contentEl && checklist.length === 0) {
+    contentEl.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+    content = (contentEl.textContent || '').trim();
+  }
+
+  const labels: string[] = [];
+  doc.querySelectorAll('.note .labels .label').forEach((lbl) => {
+    const name = (lbl.textContent || '').trim();
+    if (name && !labels.includes(name)) labels.push(name);
+  });
+
+  const attachmentPaths: string[] = [];
+  doc.querySelectorAll('.note .attachments img, .note .attachments audio, .note .attachments a').forEach((el) => {
+    const ref = el.getAttribute('src') || el.getAttribute('href') || '';
+    if (ref && !ref.startsWith('http://') && !ref.startsWith('https://') && !ref.startsWith('data:')) {
+      attachmentPaths.push(ref);
+    }
+  });
+
+  return {
+    title,
+    content,
+    checklist,
+    labels,
+    color: detectedColor,
+    isPinned,
+    isArchived,
+    isInTrash,
+    createdAt,
+    attachmentPaths,
+  };
+}
+
 export async function parseGoogleKeepTakeoutFiles(
   files: File[]
 ): Promise<ParsedKeepNote[]> {
+  if (!files || files.length === 0) {
+    throw new Error('Please choose a Google Takeout .zip archive, .json, or .html Keep files.');
+  }
+
+  const MAX_SINGLE_FILE_BYTES = 500 * 1024 * 1024;
+  const MAX_ZIP_ENTRIES = 25_000;
+  const MAX_TOTAL_UNCOMPRESSED_BYTES = 500 * 1024 * 1024;
+
+  const allowedLooseExts = new Set([
+    'zip', 'json', 'html', 'htm',
+    'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif',
+    'mp3', 'm4a', 'wav', 'ogg', 'opus', 'aac', 'flac', 'webm', '3gp', 'amr',
+  ]);
+
+  for (const file of files) {
+    if (file.size > MAX_SINGLE_FILE_BYTES) {
+      throw new Error(`File "${file.name}" exceeds the 500 MB upload limit.`);
+    }
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!allowedLooseExts.has(ext)) {
+      throw new Error(
+        `Unsupported file "${file.name}". Please upload a Google Takeout .zip archive or Google Keep .json / .html files.`
+      );
+    }
+  }
+
   const parsed: ParsedKeepNote[] = [];
   const rawJsonItems: Array<{
     jsonPath: string;
+    stemKey: string;
     data: any;
+    resolveAttachmentBlob?: (filePath: string) => Promise<Blob | null>;
+  }> = [];
+  const rawHtmlItems: Array<{
+    htmlPath: string;
+    stemKey: string;
+    html: string;
     resolveAttachmentBlob?: (filePath: string) => Promise<Blob | null>;
   }> = [];
 
@@ -675,28 +1055,62 @@ export async function parseGoogleKeepTakeoutFiles(
   for (const file of files) {
     const lower = file.name.toLowerCase();
     if (lower.endsWith('.zip')) {
-      const zip = await JSZip.loadAsync(file);
+      let zip: JSZip;
+      try {
+        zip = await JSZip.loadAsync(file);
+      } catch {
+        throw new Error(`"${file.name}" is not a valid ZIP archive.`);
+      }
+
       const entryMap = new Map<string, JSZip.JSZipObject>();
+      const jsonEntries: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
+      const htmlEntries: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
+      let entryCount = 0;
+      let cumulativeUncompressed = 0;
+
       zip.forEach((relPath, entry) => {
-        if (!entry.dir) {
-          entryMap.set(relPath.toLowerCase(), entry);
+        if (entry.dir) return;
+        entryCount++;
+        if (entryCount > MAX_ZIP_ENTRIES) return;
+        if (relPath.startsWith('__MACOSX/') || relPath.includes('/__MACOSX/')) return;
+
+        const check = isSafeArchiveEntryPath(relPath);
+        if (!check.safe) {
+          throw new Error(
+            `Security check rejected unsafe archive entry path "${relPath}".`
+          );
+        }
+
+        const uncompressed = Number((entry as any)?._data?.uncompressedSize || 0);
+        if (Number.isFinite(uncompressed) && uncompressed > 0) {
+          cumulativeUncompressed += uncompressed;
+        }
+
+        const normLower = check.normalized.toLowerCase();
+        entryMap.set(normLower, entry);
+        if (normLower.endsWith('.json')) {
+          jsonEntries.push({ path: check.normalized, entry });
+        } else if (normLower.endsWith('.html') || normLower.endsWith('.htm')) {
+          htmlEntries.push({ path: check.normalized, entry });
         }
       });
 
-      const jsonEntries: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
-      zip.forEach((relPath, entry) => {
-        if (!entry.dir && relPath.toLowerCase().endsWith('.json')) {
-          jsonEntries.push({ path: relPath, entry });
-        }
-      });
+      if (entryCount > MAX_ZIP_ENTRIES) {
+        throw new Error('This ZIP archive contains too many files to process safely.');
+      }
+      if (cumulativeUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+        throw new Error('Archive extracted size exceeds the 500 MB safety limit.');
+      }
 
       for (const { path, entry } of jsonEntries) {
         try {
           const text = await entry.async('string');
           const data = JSON.parse(text);
           if (looksLikeGoogleKeepTakeoutJson(data)) {
+            const stemKey = path.replace(/\.json$/i, '').toLowerCase();
             rawJsonItems.push({
               jsonPath: path,
+              stemKey,
               data,
               resolveAttachmentBlob: async (attPath: string) => {
                 const matched = findZipAttachmentEntry(entryMap, path, attPath);
@@ -706,7 +1120,27 @@ export async function parseGoogleKeepTakeoutFiles(
             });
           }
         } catch {
-          // Ignore malformed/non-note JSON files inside Takeout zip
+          // Ignore non-note JSON files (e.g. Labels.json / archive_browser)
+        }
+      }
+
+      for (const { path, entry } of htmlEntries) {
+        try {
+          const stemKey = path.replace(/\.(html|htm)$/i, '').toLowerCase();
+          if (stemKey.endsWith('/index') || stemKey === 'index') continue;
+          const html = await entry.async('string');
+          rawHtmlItems.push({
+            htmlPath: path,
+            stemKey,
+            html,
+            resolveAttachmentBlob: async (attPath: string) => {
+              const matched = findZipAttachmentEntry(entryMap, path, attPath);
+              if (!matched) return null;
+              return matched.async('blob');
+            },
+          });
+        } catch {
+          // Ignore unreadable HTML
         }
       }
     } else if (lower.endsWith('.json')) {
@@ -714,15 +1148,19 @@ export async function parseGoogleKeepTakeoutFiles(
         const text = await file.text();
         const data = JSON.parse(text);
         const list = Array.isArray(data) ? data : [data];
+        const stemKey = file.name.replace(/\.json$/i, '').toLowerCase();
         for (const item of list) {
           if (looksLikeGoogleKeepTakeoutJson(item)) {
             rawJsonItems.push({
               jsonPath: file.name,
+              stemKey,
               data: item,
               resolveAttachmentBlob: async (attPath: string) => {
-                const base = attPath.split('/').pop()?.toLowerCase() || '';
+                const check = isSafeArchiveEntryPath(attPath.replace(/^\/+/, ''));
+                if (!check.safe) return null;
+                const base = check.normalized.split('/').pop()?.toLowerCase() || '';
                 return (
-                  looseFilesByName.get(attPath.toLowerCase()) ||
+                  looseFilesByName.get(check.normalized.toLowerCase()) ||
                   looseFilesByName.get(base) ||
                   null
                 );
@@ -733,13 +1171,41 @@ export async function parseGoogleKeepTakeoutFiles(
       } catch {
         // Ignore unreadable JSON file
       }
+    } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+      try {
+        const html = await file.text();
+        const stemKey = file.name.replace(/\.(html|htm)$/i, '').toLowerCase();
+        rawHtmlItems.push({
+          htmlPath: file.name,
+          stemKey,
+          html,
+          resolveAttachmentBlob: async (attPath: string) => {
+            const check = isSafeArchiveEntryPath(attPath.replace(/^\/+/, ''));
+            if (!check.safe) return null;
+            const base = check.normalized.split('/').pop()?.toLowerCase() || '';
+            return (
+              looseFilesByName.get(check.normalized.toLowerCase()) ||
+              looseFilesByName.get(base) ||
+              null
+            );
+          },
+        });
+      } catch {
+        // Ignore unreadable HTML file
+      }
     }
   }
 
+  const parsedJsonStems = new Set<string>();
+
   for (const item of rawJsonItems) {
+    parsedJsonStems.add(item.stemKey);
     const raw = item.data;
     const title = String(raw.title || '');
     let content = String(raw.textContent || '');
+    if (!content && typeof raw.textContentHtml === 'string' && raw.textContentHtml.trim()) {
+      content = extractPlainTextFromSafeHtml(raw.textContentHtml);
+    }
 
     const rawList = Array.isArray(raw.listContent) ? raw.listContent : [];
     const checklist: ChecklistItem[] = rawList.map((entry: any, idx: number) => ({
@@ -748,7 +1214,6 @@ export async function parseGoogleKeepTakeoutFiles(
       isChecked: Boolean(entry?.isChecked),
     }));
 
-    // Append web link annotations cleanly if not already in text
     if (Array.isArray(raw.annotations) && raw.annotations.length > 0) {
       const extraUrls: string[] = [];
       for (const ann of raw.annotations) {
@@ -759,6 +1224,16 @@ export async function parseGoogleKeepTakeoutFiles(
       }
       if (extraUrls.length > 0) {
         content = content ? `${content}\n\n${extraUrls.join('\n')}` : extraUrls.join('\n');
+      }
+    }
+
+    if (Array.isArray(raw.sharees) && raw.sharees.length > 0) {
+      const shareEmails = raw.sharees
+        .map((s: any) => String(s?.email || '').trim())
+        .filter(Boolean);
+      if (shareEmails.length > 0) {
+        const shareNote = `[Google Keep collaborators: ${shareEmails.join(', ')}]`;
+        content = content ? `${content}\n\n${shareNote}` : shareNote;
       }
     }
 
@@ -823,6 +1298,61 @@ export async function parseGoogleKeepTakeoutFiles(
     });
   }
 
+  // Fallback: parse Keep HTML notes that do NOT have a paired JSON file
+  for (const htmlItem of rawHtmlItems) {
+    if (parsedJsonStems.has(htmlItem.stemKey)) continue;
+    const extracted = parseGoogleKeepTakeoutHtml(htmlItem.html);
+    if (!extracted) continue;
+
+    const fingerprintInput = JSON.stringify({
+      title: extracted.title,
+      content: extracted.content,
+      checklist: extracted.checklist.map((c) => ({ t: c.text, c: c.isChecked })),
+      labels: extracted.labels,
+      createdAt: extracted.createdAt,
+    });
+    const externalKeepId = await computeFingerprintId(fingerprintInput);
+
+    const attachments: ParsedKeepAttachment[] = [];
+    if (htmlItem.resolveAttachmentBlob) {
+      const resolver = htmlItem.resolveAttachmentBlob;
+      for (const attPath of extracted.attachmentPaths) {
+        const mimeType = inferMimeFromFilename(attPath);
+        const kind = isSupportedMediaMime(mimeType, attPath);
+        if (!kind) continue;
+        const filename = attPath.split('/').pop() || `attachment-${attachments.length + 1}`;
+        attachments.push({
+          kind,
+          filename,
+          mimeType,
+          loadBlob: async () => {
+            const blob = await resolver(attPath);
+            if (!blob) {
+              throw new Error(`Attachment "${filename}" was not found in the Takeout export.`);
+            }
+            return blob;
+          },
+        });
+      }
+    }
+
+    parsed.push({
+      externalKeepId,
+      title: extracted.title,
+      content: extracted.content,
+      checklist: extracted.checklist,
+      labels: extracted.labels,
+      color: extracted.color,
+      isPinned: extracted.isPinned,
+      isArchived: extracted.isArchived,
+      isInTrash: extracted.isInTrash,
+      createdAt: extracted.createdAt,
+      updatedAt: extracted.createdAt,
+      method: 'google_takeout',
+      attachments,
+    });
+  }
+
   return parsed;
 }
 
@@ -831,6 +1361,10 @@ export async function importParsedKeepNotes(options: {
   userEmail: string;
   parsedNotes: ParsedKeepNote[];
   existingNotes: Note[];
+  reimportMode?: 'skip_existing' | 'update_imported';
+  startIndex?: number;
+  onlyExternalIds?: Set<string>;
+  signal?: AbortSignal;
   onProgress?: (progress: KeepImportProgress) => void;
   onRegisterFallback?: (primary: string, fallback: string) => void;
 }): Promise<KeepImportResult> {
@@ -839,27 +1373,123 @@ export async function importParsedKeepNotes(options: {
     userEmail,
     parsedNotes,
     existingNotes,
+    reimportMode = 'skip_existing',
+    startIndex = 0,
+    onlyExternalIds,
+    signal,
     onProgress,
     onRegisterFallback,
   } = options;
 
-  const existingExternalIds = new Set<string>();
+  // Map ONLY previously imported Google Keep notes belonging to the authenticated uid.
+  // Native user-created notes never have externalKeepId / importSource === 'google_keep' and are never touched.
+  const existingImportedByExternalId = new Map<string, Note>();
   for (const note of existingNotes) {
-    if (note.userId === uid && note.importSource === 'google_keep' && note.externalKeepId) {
-      existingExternalIds.add(note.externalKeepId);
+    if (
+      note.userId === uid &&
+      note.importSource === 'google_keep' &&
+      note.externalKeepId
+    ) {
+      existingImportedByExternalId.set(note.externalKeepId, note);
     }
   }
 
   const seenInBatch = new Set<string>();
   let importedCount = 0;
+  let updatedCount = 0;
   let skippedDuplicates = 0;
   let failedCount = 0;
+  const failedExternalIds: string[] = [];
   const discoveredLabelsSet = new Set<string>();
   const errors: string[] = [];
   const total = parsedNotes.length;
+  let nextResumeIndex = total;
+  let interrupted = false;
 
-  for (let i = 0; i < total; i++) {
+  const uploadAttachmentsForNote = async (
+    noteId: string,
+    displayTitle: string,
+    attachments: ParsedKeepAttachment[]
+  ) => {
+    const imageUris: string[] = [];
+    const audioUris: string[] = [];
+
+    for (const att of attachments) {
+      try {
+        const rawBlob = await att.loadBlob();
+        if (!rawBlob || rawBlob.size === 0) continue;
+
+        if (att.kind === 'image') {
+          const file = new File([rawBlob], att.filename, {
+            type: att.mimeType || rawBlob.type || 'image/jpeg',
+          });
+          const compressed = await compressImageFile(file);
+          const attachmentId = safeRandomId();
+          const res = await api.uploadMedia({
+            attachmentId,
+            noteId,
+            kind: 'image',
+            filename: att.filename,
+            mimeType: compressed.mimeType,
+            base64Data: compressed.base64,
+            thumbnailBase64: compressed.thumbnailBase64 || undefined,
+            width: compressed.width,
+            height: compressed.height,
+            sourcePlatform: 'web',
+          });
+          if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
+            onRegisterFallback?.(res.url, res.fallbackUrl);
+          }
+          if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
+            onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
+          }
+          await cacheMediaDataUrl(res.url, compressed.base64);
+          if (compressed.thumbnailBase64) {
+            await cacheMediaDataUrl(res.url, compressed.thumbnailBase64, true);
+          }
+          imageUris.push(res.url);
+        } else {
+          if (rawBlob.size > 20 * 1024 * 1024) continue;
+          const base64Data = await blobToBase64(rawBlob);
+          const attachmentId = safeRandomId();
+          const mimeType = inferAudioMimeType(att.filename, att.mimeType || rawBlob.type);
+          const res = await api.uploadMedia({
+            attachmentId,
+            noteId,
+            kind: 'audio',
+            filename: att.filename,
+            mimeType,
+            base64Data,
+            sourcePlatform: 'web',
+          });
+          if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
+            onRegisterFallback?.(res.url, res.fallbackUrl);
+          }
+          await cacheMediaDataUrl(res.url, base64Data);
+          audioUris.push(res.url);
+        }
+      } catch (attErr: any) {
+        errors.push(
+          `Attachment "${att.filename}" on "${displayTitle}": ${attErr?.message || 'upload skipped'}`
+        );
+      }
+    }
+
+    return { imageUris, audioUris };
+  };
+
+  for (let i = Math.max(0, startIndex); i < total; i++) {
+    if (signal?.aborted) {
+      interrupted = true;
+      nextResumeIndex = i;
+      break;
+    }
+
     const item = parsedNotes[i];
+    if (onlyExternalIds && !onlyExternalIds.has(item.externalKeepId)) {
+      continue;
+    }
+
     const displayTitle =
       item.title.trim() ||
       item.content.trim().split('\n')[0]?.slice(0, 48) ||
@@ -871,89 +1501,67 @@ export async function importParsedKeepNotes(options: {
       current: i + 1,
       total,
       importedCount,
+      updatedCount,
       skippedDuplicates,
       failedCount,
       currentTitle: displayTitle,
     });
 
-    if (
-      existingExternalIds.has(item.externalKeepId) ||
-      seenInBatch.has(item.externalKeepId)
-    ) {
+    if (seenInBatch.has(item.externalKeepId)) {
       skippedDuplicates++;
       continue;
     }
     seenInBatch.add(item.externalKeepId);
 
+    const existingMatch = existingImportedByExternalId.get(item.externalKeepId);
+    if (existingMatch) {
+      if (reimportMode === 'skip_existing') {
+        skippedDuplicates++;
+        continue;
+      }
+
+      // Synchronize / update previously imported Google Keep note belonging strictly to uid
+      try {
+        for (const lbl of item.labels) {
+          discoveredLabelsSet.add(lbl);
+        }
+        const now = Date.now();
+        await updateNoteInFirestore(uid, existingMatch.id, {
+          title: item.title,
+          content: item.content,
+          color: item.color,
+          isPinned: item.isInTrash ? false : item.isPinned,
+          isArchived: item.isInTrash ? false : item.isArchived,
+          isInTrash: item.isInTrash,
+          labels: item.labels,
+          checklist: item.checklist,
+          lastSyncedAt: now,
+          importedFromEmail: userEmail,
+          importedMethod: item.method,
+        });
+        updatedCount++;
+      } catch (err: any) {
+        failedCount++;
+        failedExternalIds.push(item.externalKeepId);
+        errors.push(`"${displayTitle}": ${err?.message || 'Failed to update imported note'}`);
+      }
+      continue;
+    }
+
     try {
       const noteId = safeRandomId();
-      const imageUris: string[] = [];
-      const audioUris: string[] = [];
-
-      for (const att of item.attachments) {
-        try {
-          const rawBlob = await att.loadBlob();
-          if (!rawBlob || rawBlob.size === 0) continue;
-
-          if (att.kind === 'image') {
-            const file = new File([rawBlob], att.filename, {
-              type: att.mimeType || rawBlob.type || 'image/jpeg',
-            });
-            const compressed = await compressImageFile(file);
-            const attachmentId = safeRandomId();
-            const res = await api.uploadMedia({
-              attachmentId,
-              noteId,
-              kind: 'image',
-              filename: att.filename,
-              mimeType: compressed.mimeType,
-              base64Data: compressed.base64,
-              thumbnailBase64: compressed.thumbnailBase64 || undefined,
-              width: compressed.width,
-              height: compressed.height,
-              sourcePlatform: 'web',
-            });
-            if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
-              onRegisterFallback?.(res.url, res.fallbackUrl);
-            }
-            if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
-              onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
-            }
-            await cacheMediaDataUrl(res.url, compressed.base64);
-            if (compressed.thumbnailBase64) {
-              await cacheMediaDataUrl(res.url, compressed.thumbnailBase64, true);
-            }
-            imageUris.push(res.url);
-          } else {
-            if (rawBlob.size > 20 * 1024 * 1024) continue;
-            const base64Data = await blobToBase64(rawBlob);
-            const attachmentId = safeRandomId();
-            const mimeType = inferAudioMimeType(att.filename, att.mimeType || rawBlob.type);
-            const res = await api.uploadMedia({
-              attachmentId,
-              noteId,
-              kind: 'audio',
-              filename: att.filename,
-              mimeType,
-              base64Data,
-              sourcePlatform: 'web',
-            });
-            if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
-              onRegisterFallback?.(res.url, res.fallbackUrl);
-            }
-            await cacheMediaDataUrl(res.url, base64Data);
-            audioUris.push(res.url);
-          }
-        } catch (attErr: any) {
-          errors.push(`Attachment "${att.filename}" on "${displayTitle}": ${attErr?.message || 'upload skipped'}`);
-        }
-      }
+      const { imageUris, audioUris } = await uploadAttachmentsForNote(
+        noteId,
+        displayTitle,
+        item.attachments
+      );
 
       for (const lbl of item.labels) {
         discoveredLabelsSet.add(lbl);
       }
 
-      await createNoteInFirestore(uid, {
+      const now = Date.now();
+      const createdNoteId = await createNoteInFirestore(uid, {
         id: noteId,
         title: item.title,
         content: item.content,
@@ -970,24 +1578,56 @@ export async function importParsedKeepNotes(options: {
         updatedAt: item.updatedAt,
         importSource: 'google_keep',
         externalKeepId: item.externalKeepId,
-        importedAt: Date.now(),
+        importedAt: now,
+        lastSyncedAt: now,
         importedFromEmail: userEmail,
         importedMethod: item.method,
       });
 
-      existingExternalIds.add(item.externalKeepId);
+      existingImportedByExternalId.set(item.externalKeepId, {
+        id: createdNoteId,
+        userId: uid,
+        title: item.title,
+        content: item.content,
+        color: item.color,
+        isPinned: item.isInTrash ? false : item.isPinned,
+        isArchived: item.isInTrash ? false : item.isArchived,
+        isInTrash: item.isInTrash,
+        trashDeletedAt: item.isInTrash ? now : null,
+        labels: item.labels,
+        checklist: item.checklist,
+        imageUris,
+        drawingUris: [],
+        audioUris,
+        reminderTime: null,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        importSource: 'google_keep',
+        externalKeepId: item.externalKeepId,
+        importedAt: now,
+        lastSyncedAt: now,
+        importedFromEmail: userEmail,
+        importedMethod: item.method,
+      });
       importedCount++;
     } catch (err: any) {
       failedCount++;
+      failedExternalIds.push(item.externalKeepId);
       errors.push(`"${displayTitle}": ${err?.message || 'Failed to save note'}`);
+    }
+
+    // Yield briefly on large imports so React renders progress smoothly & cancel responds fast
+    if (i % 5 === 4) {
+      await new Promise((r) => setTimeout(r, 0));
     }
   }
 
   onProgress?.({
-    phase: 'done',
-    current: total,
+    phase: interrupted ? 'interrupted' : 'done',
+    current: interrupted ? nextResumeIndex : total,
     total,
     importedCount,
+    updatedCount,
     skippedDuplicates,
     failedCount,
     currentTitle: '',
@@ -996,15 +1636,19 @@ export async function importParsedKeepNotes(options: {
   return {
     totalFound: total,
     importedCount,
+    updatedCount,
     skippedDuplicates,
     failedCount,
+    interrupted,
+    nextResumeIndex,
+    failedExternalIds,
     discoveredLabels: Array.from(discoveredLabelsSet),
     errors,
   };
 }
 
 /**
- * Deletes imported Google Keep notes ONLY from TonyGists Keep (never from Google Keep).
+ * Deletes imported Google Keep notes ONLY from Tonygists Keep (never from Google Keep).
  */
 export async function deleteImportedKeepNotes(
   uid: string,
@@ -1015,7 +1659,6 @@ export async function deleteImportedKeepNotes(
   );
   if (verifiedImported.length === 0) return 0;
 
-  // Clean up cloud media for deleted imported notes (best-effort)
   for (const n of verifiedImported) {
     const mediaUrls = [...n.imageUris, ...n.drawingUris, ...n.audioUris];
     if (mediaUrls.length > 0) {

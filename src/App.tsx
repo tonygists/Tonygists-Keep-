@@ -181,7 +181,16 @@ export default function App() {
   const [googleKeepImportOpen, setGoogleKeepImportOpen] = useState(
     initialUrlState.modal === 'import-google-keep'
   );
-  const [googleKeepImportTab, setGoogleKeepImportTab] = useState<'import' | 'manage'>('import');
+  const [googleKeepImportTab, setGoogleKeepImportTab] = useState<'import' | 'manage' | 'history'>(
+    'import'
+  );
+  const [googleKeepSourceMode, setGoogleKeepSourceMode] = useState<'google_account' | 'takeout'>(
+    'google_account'
+  );
+  const [googleKeepReimportMode, setGoogleKeepReimportMode] = useState<
+    'skip_existing' | 'update_imported'
+  >('skip_existing');
+  const [keepHistoryRefreshKey, setKeepHistoryRefreshKey] = useState(0);
   const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
   const [hasActiveApk, setHasActiveApk] = useState(false);
@@ -1237,6 +1246,8 @@ export default function App() {
         }}
         onOpenGoogleKeepImport={() => {
           setGoogleKeepImportTab('import');
+          setGoogleKeepSourceMode('google_account');
+          setGoogleKeepReimportMode('skip_existing');
           setGoogleKeepImportOpen(true);
         }}
         importedKeepCount={importedKeepCount}
@@ -1576,10 +1587,13 @@ export default function App() {
           setPremiumInitialTab(tab);
           setPremiumModalOpen(true);
         }}
-        onOpenGoogleKeepImport={(tab = 'import') => {
-          setGoogleKeepImportTab(tab);
+        onOpenGoogleKeepImport={(opts) => {
+          setGoogleKeepImportTab(opts?.tab || 'import');
+          setGoogleKeepSourceMode(opts?.sourceMode || 'google_account');
+          setGoogleKeepReimportMode(opts?.reimportMode || 'skip_existing');
           setGoogleKeepImportOpen(true);
         }}
+        historyRefreshKey={keepHistoryRefreshKey}
         onUpdatePreferences={handleUpdatePreferences}
         onSignOut={handleSignOut}
       />
@@ -1596,6 +1610,9 @@ export default function App() {
         notes={notes}
         existingLabels={allLabels}
         initialTab={googleKeepImportTab}
+        initialSourceMode={googleKeepSourceMode}
+        initialReimportMode={googleKeepReimportMode}
+        onHistoryUpdated={() => setKeepHistoryRefreshKey((k) => k + 1)}
         onAddLabels={async (newLabels) => {
           const next = Array.from(new Set([...allLabels, ...newLabels]));
           await handleUpdatePreferences({ customLabels: next });

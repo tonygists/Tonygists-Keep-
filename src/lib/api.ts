@@ -6,6 +6,7 @@ import type {
   CleanupAuditResult,
   EntitlementState,
   HomepagePromotion,
+  ImportHistoryRecord,
   Note,
   PublicAndroidAppConfig,
   ShareInfo,
@@ -222,6 +223,31 @@ export const api = {
     return apiFetch<{ preferences: UserPreferences }>('/api/preferences', {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    });
+  },
+
+  getKeepImportHistory() {
+    return apiFetch<{ history: ImportHistoryRecord[] }>('/api/import/keep/history', {
+      cache: 'no-store',
+    });
+  },
+
+  recordKeepImportHistory(payload: {
+    source: string;
+    method: 'google_keep_api' | 'google_takeout';
+    accountEmail: string;
+    filename: string;
+    reimportMode: 'skip_existing' | 'update_imported';
+    totalFound: number;
+    importedCount: number;
+    updatedCount: number;
+    skippedDuplicates: number;
+    failedCount: number;
+    status: 'completed' | 'interrupted' | 'partial' | 'failed';
+  }) {
+    return apiFetch<{ record: ImportHistoryRecord }>('/api/import/keep/history', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

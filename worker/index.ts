@@ -3394,6 +3394,126 @@ export default {
       }
     }
 
+    // ---------- GOOGLE KEEP IMPORT HISTORY ----------
+    if (pathname === '/api/import/keep/history') {
+      if (!user) return json({ error: 'Authentication required' }, 401);
+      if (!env.DB) {
+        return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
+      }
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS google_keep_import_history (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'google_takeout',
+          method TEXT NOT NULL DEFAULT 'google_takeout',
+          account_email TEXT NOT NULL DEFAULT '',
+          filename TEXT NOT NULL DEFAULT '',
+          reimport_mode TEXT NOT NULL DEFAULT 'skip_existing',
+          total_found INTEGER NOT NULL DEFAULT 0,
+          imported_count INTEGER NOT NULL DEFAULT 0,
+          updated_count INTEGER NOT NULL DEFAULT 0,
+          skipped_duplicates INTEGER NOT NULL DEFAULT 0,
+          failed_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'completed',
+          created_at INTEGER NOT NULL
+        )`
+      ).run();
+      if (request.method === 'GET') {
+        const res = await env.DB.prepare(
+          `SELECT id, source, method, account_email, filename, reimport_mode,
+                  total_found, imported_count, updated_count, skipped_duplicates,
+                  failed_count, status, created_at
+           FROM google_keep_import_history
+           WHERE user_id = ?
+           ORDER BY created_at DESC
+           LIMIT 25`
+        )
+          .bind(user.uid)
+          .all<any>();
+        const history = (res.results || []).map((r: any) => ({
+          id: String(r.id),
+          source: String(r.source || 'google_takeout'),
+          method: r.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout',
+          accountEmail: String(r.account_email || ''),
+          filename: String(r.filename || ''),
+          reimportMode: r.reimport_mode === 'update_imported' ? 'update_imported' : 'skip_existing',
+          totalFound: Number(r.total_found) || 0,
+          importedCount: Number(r.imported_count) || 0,
+          updatedCount: Number(r.updated_count) || 0,
+          skippedDuplicates: Number(r.skipped_duplicates) || 0,
+          failedCount: Number(r.failed_count) || 0,
+          status: ['completed', 'interrupted', 'partial', 'failed'].includes(r.status)
+            ? r.status
+            : 'completed',
+          createdAt: Number(r.created_at) || Date.now(),
+        }));
+        return json({ history });
+      }
+      if (request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as any;
+        const id = crypto.randomUUID();
+        const method = body.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
+        const source = String(
+          body.source || (method === 'google_keep_api' ? 'Google Keep API' : 'Google Takeout')
+        ).slice(0, 120);
+        const accountEmail = String(body.accountEmail || user.email || '').slice(0, 320);
+        const filename = String(body.filename || '').slice(0, 260);
+        const reimportMode =
+          body.reimportMode === 'update_imported' ? 'update_imported' : 'skip_existing';
+        const totalFound = Math.max(0, Math.round(Number(body.totalFound) || 0));
+        const importedCount = Math.max(0, Math.round(Number(body.importedCount) || 0));
+        const updatedCount = Math.max(0, Math.round(Number(body.updatedCount) || 0));
+        const skippedDuplicates = Math.max(0, Math.round(Number(body.skippedDuplicates) || 0));
+        const failedCount = Math.max(0, Math.round(Number(body.failedCount) || 0));
+        const status = ['completed', 'interrupted', 'partial', 'failed'].includes(body.status)
+          ? body.status
+          : 'completed';
+        const createdAt = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO google_keep_import_history
+            (id, user_id, source, method, account_email, filename, reimport_mode, total_found, imported_count, updated_count, skipped_duplicates, failed_count, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(
+            id,
+            user.uid,
+            source,
+            method,
+            accountEmail,
+            filename,
+            reimportMode,
+            totalFound,
+            importedCount,
+            updatedCount,
+            skippedDuplicates,
+            failedCount,
+            status,
+            createdAt
+          )
+          .run();
+        return json(
+          {
+            record: {
+              id,
+              source,
+              method,
+              accountEmail,
+              filename,
+              reimportMode,
+              totalFound,
+              importedCount,
+              updatedCount,
+              skippedDuplicates,
+              failedCount,
+              status,
+              createdAt,
+            },
+          },
+          201
+        );
+      }
+    }
+
       return json({ error: 'API route not found' }, 404);
     } catch (err: any) {
       return json({ error: err?.message || 'Internal Cloudflare worker error' }, 500);
