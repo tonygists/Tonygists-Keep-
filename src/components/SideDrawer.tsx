@@ -63,6 +63,7 @@ interface SideDrawerProps {
   importedKeepCount?: number;
   onOpenAbout: () => void;
   onOpenSettings: () => void;
+  onOpenDeleteAllNotes?: () => void;
 }
 
 export const SideDrawer: React.FC<SideDrawerProps> = ({
@@ -84,6 +85,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   importedKeepCount = 0,
   onOpenAbout,
   onOpenSettings,
+  onOpenDeleteAllNotes,
 }) => {
   const navBtnClass = (active: boolean) =>
     `w-full flex items-center gap-3.5 px-4 py-3 rounded-r-full text-sm font-medium transition-colors min-h-[44px] ${
@@ -291,6 +293,20 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             <Settings className="w-5 h-5 shrink-0" />
             <span>Settings</span>
           </a>
+
+          {onOpenDeleteAllNotes && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenDeleteAllNotes();
+                onClose();
+              }}
+              className="w-full flex items-center gap-3.5 px-4 py-3 rounded-r-full text-sm font-medium transition-colors min-h-[44px] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            >
+              <Trash2 className="w-5 h-5 shrink-0" />
+              <span>Delete All Notes...</span>
+            </button>
+          )}
         </div>
       </nav>
     </div>

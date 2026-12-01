@@ -258,7 +258,7 @@ async function runAllTests() {
   assert.match(resDropDeleted.reason || '', /Deleted more recently/i);
 
   // Scenario 5d: Offline permanent delete hides note immediately via applyOfflineQueueToNotes
-  enqueueDeleteForeverMutation(UID_A, editNoteId, 'keep_xyz');
+  enqueueDeleteForeverMutation(UID_A, editNoteId, [], 'keep_xyz');
   const overlaid = applyOfflineQueueToNotes(UID_A, [baseRemoteNote], {});
   assert.equal(overlaid.length, 0, 'Queued delete_forever must immediately hide note in UI overlay');
   cancelQueuedMutationsForNote(UID_A, editNoteId);
@@ -277,7 +277,6 @@ async function runAllTests() {
     content: `Content body ${idx}`,
     color: '#FFFFFF',
     isPinned: idx % 10 === 0,
-    isStarred: false,
     isArchived: false,
     isInTrash: false,
     labels: ['Imported'],
@@ -285,7 +284,7 @@ async function runAllTests() {
     attachments: [],
     createdAt: 1700000000000 + idx,
     updatedAt: 1700000000000 + idx,
-    importedMethod: 'google_takeout',
+    method: 'google_takeout',
   }));
 
   // Suppose 10 Keep notes were previously deleted forever (stored in keepTombstones)
@@ -336,7 +335,7 @@ async function runAllTests() {
         return initial.id || 'single';
       },
       persistSingleUpdate: async () => {},
-      uploadAttachment: async (_uid, att) => ({ kind: att.kind, url: att.localUri }),
+      uploadAttachment: async ({ attachment }) => ({ kind: attachment.kind, url: 'https://example.com/att.jpg' }),
     },
   });
 

@@ -5,6 +5,7 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   serverTimestamp,
@@ -15,10 +16,30 @@ import {
   type DocumentData,
   type Firestore,
 } from 'firebase/firestore';
-import type { ChecklistItem, EntitlementState, Note } from '../types';
+import type {
+  ChecklistItem,
+  EntitlementState,
+  KeepTombstone,
+  Note,
+  NoteTombstone,
+} from '../types';
 import { normalizeHexColor } from './colors';
 import { safeRandomId } from './id';
 import { androidDb, db, defaultDb, handleFirestoreError, OperationType } from './firebase';
+import {
+  applyOfflineQueueToNotes,
+  cancelQueuedMutationsForNote,
+  getKnownDbIds,
+  getLocalKeepTombstones,
+  getLocalNoteTombstones,
+  getQueuedCreateOrUpdateNoteIds,
+  recordLocalKeepTombstone,
+  recordLocalNoteTombstone,
+  removeNoteFromLocalCache,
+  saveCachedSyncedLabels,
+  saveKnownDbIds,
+  saveLocalCachedNotes,
+} from './offlineSyncQueue';
 
 function toEpochMs(value: unknown, fallback = Date.now()): number {
   if (value == null) return fallback;
@@ -27,10 +48,11 @@ function toEpochMs(value: unknown, fallback = Date.now()): number {
     return (value as any).toMillis();
   }
   if (typeof (value as any)?.seconds === 'number') {
-    return Math.round((value as any).seconds * 1000 + Number((value as any).nanoseconds || 0) / 1e6);
+    return Math.round(
+      (value as any).seconds * 1000 + Number((value as any).nanoseconds || 0) / 1e6
+    );
   }
   if (typeof value === 'number' && Number.isFinite(value)) {
-    // Treat epoch seconds (< 1e12) as seconds and convert to ms
     return value > 0 && value < 1_000_000_000_000 ? Math.round(value * 1000) : value;
   }
   if (typeof value === 'string') {
@@ -65,14 +87,61 @@ function extractStringArray(raw: unknown): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Produces a deterministic Firestore-safe document ID (matching ^[a-zA-Z0-9_-]+$)
+ * from any Google Keep externalKeepId (such as "notes/abc123" or "takeout:deadbeef").
+ */
+export function computeSafeKeepTombstoneDocId(externalKeepId: string): string {
+  const clean = String(externalKeepId || '').trim();
+  const slug = clean
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  let h1 = 2166136261;
+  let h2 = 3735928559;
+  for (let i = 0; i < clean.length; i++) {
+    const code = clean.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= code + i;
+    h2 = Math.imul(h2, 2246822519);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return slug ? `keep_${slug}_${hex1}${hex2}` : `keep_${hex1}${hex2}`;
+}
+
 export function parseDocToNote(
   id: string,
   data: DocumentData,
   hasPendingWrites = false
 ): Note {
   const isPinned = Boolean(data.isPinned ?? data.pinned ?? false);
+  const isStarred = Boolean(
+    data.isStarred ?? data.starred ?? data.isFavorite ?? data.favorite ?? false
+  );
   const isArchived = Boolean(data.isArchived ?? data.archived ?? false);
-  const isInTrash = Boolean(data.isInTrash ?? data.inTrash ?? data.isDeleted ?? data.deleted ?? false);
+
+  const explicitPermanentDelete = Boolean(
+    data.permanentlyDeleted === true ||
+      data.isPermanentlyDeleted === true ||
+      data.deletedForever === true ||
+      data.status === 'deleted' ||
+      ((data.isDeleted === true || data.deleted === true) &&
+        (data.isInTrash === false || data.inTrash === false))
+  );
+
+  const isInTrash = explicitPermanentDelete
+    ? false
+    : Boolean(
+        data.isInTrash ??
+          data.inTrash ??
+          data.isTrashed ??
+          data.trashed ??
+          data.isDeleted ??
+          data.deleted ??
+          false
+      );
 
   const rawChecklist = Array.isArray(data.checklist)
     ? data.checklist
@@ -88,7 +157,6 @@ export function parseDocToNote(
     isChecked: Boolean(item?.isChecked ?? item?.checked ?? item?.completed ?? false),
   }));
 
-  // Collect images from both direct fields and structured attachments array
   const imageUrisSet = new Set<string>([
     ...extractStringArray(data.imageUris),
     ...extractStringArray(data.images),
@@ -115,12 +183,13 @@ export function parseDocToNote(
   }
 
   const rawReminder = data.reminderTime ?? data.reminderAt ?? null;
-  const parsedReminder =
-    rawReminder != null ? toEpochMs(rawReminder, 0) || null : null;
+  const parsedReminder = rawReminder != null ? toEpochMs(rawReminder, 0) || null : null;
 
   const rawTrashAt = data.trashDeletedAt ?? data.deletedAt ?? null;
-  const parsedTrashAt =
-    rawTrashAt != null ? toEpochMs(rawTrashAt, 0) || null : null;
+  const parsedTrashAt = rawTrashAt != null ? toEpochMs(rawTrashAt, 0) || null : null;
+
+  const parsedDeletedAt =
+    data.deletedAt != null ? toEpochMs(data.deletedAt, 0) || null : null;
 
   return {
     id,
@@ -129,9 +198,12 @@ export function parseDocToNote(
     content: String(data.content ?? data.body ?? data.text ?? ''),
     color: normalizeHexColor(data.color),
     isPinned,
+    isStarred,
     isArchived,
     isInTrash,
     trashDeletedAt: parsedTrashAt,
+    deletedAt: parsedDeletedAt,
+    isPermanentlyDeleted: explicitPermanentDelete,
     labels: Array.isArray(data.labels) ? data.labels.map(String).filter(Boolean) : [],
     checklist,
     imageUris: Array.from(imageUrisSet),
@@ -140,7 +212,14 @@ export function parseDocToNote(
     reminderTime: parsedReminder,
     createdAt: toEpochMs(data.createdAt, Date.now()),
     updatedAt: toEpochMs(data.updatedAt, Date.now()),
-    sourcePlatform: data.sourcePlatform === 'android' ? 'android' : undefined,
+    syncVersion:
+      typeof data.syncVersion === 'number' && Number.isFinite(data.syncVersion)
+        ? data.syncVersion
+        : undefined,
+    sourcePlatform:
+      data.sourcePlatform === 'android' || data.sourcePlatform === 'web'
+        ? data.sourcePlatform
+        : undefined,
     importSource: data.importSource === 'google_keep' ? 'google_keep' : undefined,
     externalKeepId: data.externalKeepId ? String(data.externalKeepId) : undefined,
     importedAt:
@@ -156,11 +235,22 @@ export function parseDocToNote(
   };
 }
 
+function parseDocToNoteTombstone(id: string, data: DocumentData): NoteTombstone {
+  const deletedAt = toEpochMs(data.deletedAtMs ?? data.deletedAt, Date.now());
+  return {
+    noteId: String(data.noteId || id),
+    userId: String(data.userId || data.uid || ''),
+    deletedAt,
+    deletedByPlatform: data.deletedByPlatform === 'web' ? 'web' : 'android',
+    externalKeepId: data.externalKeepId ? String(data.externalKeepId) : undefined,
+    noteUpdatedAt:
+      data.noteUpdatedAt != null ? toEpochMs(data.noteUpdatedAt, 0) || undefined : undefined,
+  };
+}
+
 // Tracks which Firestore database(s) hold each noteId so edits/deletes update all copies
 const noteDbTracker = new Map<string, Set<'android' | 'default'>>();
 
-// Caches whichever Firestore database is confirmed reachable/configured for this client
-// so bulk imports don't burn 15s timeouts repeatedly on a missing/unreachable database.
 let preferredDbKey: 'android' | 'default' | null = null;
 
 export function getPreferredFirestoreDbKey(): 'android' | 'default' | null {
@@ -180,73 +270,437 @@ function getOrderedDbTargets(): Array<{ key: 'android' | 'default'; db: Firestor
   ];
 }
 
-function getTargetDbsForNote(noteId: string): Firestore[] {
+function getTargetDbsForNote(noteId: string): Array<{ key: 'android' | 'default'; db: Firestore }> {
   const tracked = noteDbTracker.get(noteId);
   if (!tracked || tracked.size === 0) {
-    return preferredDbKey === 'default' ? [defaultDb] : [androidDb];
+    return getOrderedDbTargets().slice(0, 1);
   }
-  const targets: Firestore[] = [];
-  if (tracked.has('android')) targets.push(androidDb);
-  if (tracked.has('default')) targets.push(defaultDb);
-  return targets.length > 0 ? targets : [preferredDbKey === 'default' ? defaultDb : androidDb];
+  const targets: Array<{ key: 'android' | 'default'; db: Firestore }> = [];
+  if (tracked.has('android')) targets.push({ key: 'android', db: androidDb });
+  if (tracked.has('default')) targets.push({ key: 'default', db: defaultDb });
+  return targets.length > 0 ? targets : getOrderedDbTargets().slice(0, 1);
+}
+
+export interface MergeSnapshotInput {
+  uid: string;
+  androidNotes: Map<string, Note>;
+  defaultNotes: Map<string, Note>;
+  remoteTombstones: Map<string, NoteTombstone>;
+  localTombstones: Record<string, NoteTombstone>;
+  androidRemovedIds?: Set<string>;
+  defaultRemovedIds?: Set<string>;
+  activeLocalPendingIds?: Set<string>;
+  nowMs?: number;
+}
+
+export interface DetectedDeletedNoteInfo {
+  noteId: string;
+  deletedAt: number;
+  deletedByPlatform: 'android' | 'web';
+  externalKeepId?: string;
+  source: 'android' | 'default' | 'flag' | 'tombstone';
+}
+
+export interface MergeSnapshotResult {
+  notes: Note[];
+  detectedDeletedIds: DetectedDeletedNoteInfo[];
+  orphanDeleteFromAndroid: string[];
+  orphanDeleteFromDefault: string[];
+  mergedTombstones: Record<string, NoteTombstone>;
+  trackerUpdates: Array<{ noteId: string; dbs: Set<'android' | 'default'> }>;
+}
+
+/**
+ * Deterministic multi-DB reconciliation helper.
+ * Prevents split-brain ghost copies across androidDb / defaultDb from resurrecting
+ * a note deleted on the Android mobile app or another web client.
+ */
+export function mergeSyncedNotesSnapshot(input: MergeSnapshotInput): MergeSnapshotResult {
+  const {
+    uid,
+    androidNotes,
+    defaultNotes,
+    remoteTombstones,
+    localTombstones,
+    androidRemovedIds = new Set<string>(),
+    defaultRemovedIds = new Set<string>(),
+    activeLocalPendingIds = new Set<string>(),
+    nowMs = Date.now(),
+  } = input;
+
+  const mergedTombstones: Record<string, NoteTombstone> = { ...localTombstones };
+  for (const [id, rt] of remoteTombstones.entries()) {
+    const existing = mergedTombstones[id];
+    if (!existing || rt.deletedAt >= existing.deletedAt) {
+      mergedTombstones[id] = rt;
+    }
+  }
+
+  const detectedMap = new Map<string, DetectedDeletedNoteInfo>();
+  const orphanAndroidSet = new Set<string>();
+  const orphanDefaultSet = new Set<string>();
+
+  const registerDeleted = (
+    noteId: string,
+    info: DetectedDeletedNoteInfo
+  ) => {
+    const prev = mergedTombstones[noteId];
+    if (!prev || info.deletedAt >= prev.deletedAt) {
+      mergedTombstones[noteId] = {
+        noteId,
+        userId: uid,
+        deletedAt: info.deletedAt,
+        deletedByPlatform: info.deletedByPlatform,
+        externalKeepId: info.externalKeepId || prev?.externalKeepId,
+      };
+    }
+    if (!detectedMap.has(noteId)) {
+      detectedMap.set(noteId, info);
+    }
+  };
+
+  for (const id of androidRemovedIds) {
+    if (activeLocalPendingIds.has(id)) continue;
+    const ghostDefault = defaultNotes.get(id);
+    const existingTomb = mergedTombstones[id];
+    const deletedAt = Math.max(
+      existingTomb?.deletedAt || 0,
+      ghostDefault?.updatedAt ? ghostDefault.updatedAt + 1 : 0,
+      nowMs
+    );
+    registerDeleted(id, {
+      noteId: id,
+      deletedAt,
+      deletedByPlatform: 'android',
+      externalKeepId: ghostDefault?.externalKeepId || existingTomb?.externalKeepId,
+      source: 'android',
+    });
+    if (ghostDefault) {
+      orphanDefaultSet.add(id);
+    }
+  }
+
+  for (const id of defaultRemovedIds) {
+    if (activeLocalPendingIds.has(id)) continue;
+    const ghostAndroid = androidNotes.get(id);
+    const existingTomb = mergedTombstones[id];
+    const deletedAt = Math.max(
+      existingTomb?.deletedAt || 0,
+      ghostAndroid?.updatedAt ? ghostAndroid.updatedAt + 1 : 0,
+      nowMs
+    );
+    registerDeleted(id, {
+      noteId: id,
+      deletedAt,
+      deletedByPlatform: 'android',
+      externalKeepId: ghostAndroid?.externalKeepId || existingTomb?.externalKeepId,
+      source: 'default',
+    });
+    if (ghostAndroid) {
+      orphanAndroidSet.add(id);
+    }
+  }
+
+  const allIds = new Set([...androidNotes.keys(), ...defaultNotes.keys()]);
+  const merged = new Map<string, Note>();
+  const trackerUpdates: Array<{ noteId: string; dbs: Set<'android' | 'default'> }> = [];
+
+  for (const id of allIds) {
+    const a = androidNotes.get(id);
+    const d = defaultNotes.get(id);
+
+    // Check explicit soft permanent-delete markers from mobile/legacy docs
+    const aFlagDeleted = Boolean(a?.isPermanentlyDeleted);
+    const dFlagDeleted = Boolean(d?.isPermanentlyDeleted);
+    if (aFlagDeleted || dFlagDeleted) {
+      const refNote = aFlagDeleted ? a! : d!;
+      const deletedAt = Math.max(
+        refNote.deletedAt || 0,
+        refNote.updatedAt || 0,
+        nowMs
+      );
+      registerDeleted(id, {
+        noteId: id,
+        deletedAt,
+        deletedByPlatform: 'android',
+        externalKeepId: a?.externalKeepId || d?.externalKeepId,
+        source: 'flag',
+      });
+      if (a) orphanAndroidSet.add(id);
+      if (d) orphanDefaultSet.add(id);
+      continue;
+    }
+
+    const best =
+      a && d ? (a.updatedAt >= d.updatedAt ? a : d) : (a || d)!;
+
+    // Cross-user isolation guard
+    if (best.userId && best.userId !== uid) {
+      continue;
+    }
+
+    const tomb = mergedTombstones[id];
+    const wasRemoved = androidRemovedIds.has(id) || defaultRemovedIds.has(id);
+    if (
+      wasRemoved ||
+      (tomb && tomb.deletedAt >= best.updatedAt && !best.hasPendingWrites && !activeLocalPendingIds.has(id))
+    ) {
+      if (a) orphanAndroidSet.add(id);
+      if (d) orphanDefaultSet.add(id);
+      registerDeleted(id, {
+        noteId: id,
+        deletedAt: tomb?.deletedAt || nowMs,
+        deletedByPlatform: tomb?.deletedByPlatform || 'android',
+        externalKeepId: best.externalKeepId || tomb?.externalKeepId,
+        source: tomb ? 'tombstone' : 'android',
+      });
+      continue;
+    }
+
+    const dbs = new Set<'android' | 'default'>();
+    if (a) dbs.add('android');
+    if (d) dbs.add('default');
+    trackerUpdates.push({ noteId: id, dbs });
+
+    merged.set(id, best);
+  }
+
+  const notes = Array.from(merged.values());
+  notes.sort((a, b) => {
+    if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  return {
+    notes,
+    detectedDeletedIds: Array.from(detectedMap.values()),
+    orphanDeleteFromAndroid: Array.from(orphanAndroidSet),
+    orphanDeleteFromDefault: Array.from(orphanDefaultSet),
+    mergedTombstones,
+    trackerUpdates,
+  };
+}
+
+async function writeTombstonesToDbs(
+  uid: string,
+  items: DetectedDeletedNoteInfo[]
+): Promise<void> {
+  if (items.length === 0) return;
+  const nowTs = Timestamp.now();
+  for (const targetDb of [androidDb, defaultDb]) {
+    try {
+      const batch = writeBatch(targetDb);
+      let ops = 0;
+      for (const item of items.slice(0, 150)) {
+        const tombRef = doc(targetDb, 'users', uid, 'noteTombstones', item.noteId);
+        batch.set(
+          tombRef,
+          {
+            noteId: item.noteId,
+            userId: uid,
+            deletedAt: Timestamp.fromMillis(item.deletedAt),
+            deletedAtMs: item.deletedAt,
+            deletedByPlatform: item.deletedByPlatform,
+            updatedAt: nowTs,
+            ...(item.externalKeepId ? { externalKeepId: item.externalKeepId } : {}),
+          },
+          { merge: true }
+        );
+        ops++;
+        if (item.externalKeepId) {
+          const keepDocId = computeSafeKeepTombstoneDocId(item.externalKeepId);
+          const keepRef = doc(targetDb, 'users', uid, 'keepTombstones', keepDocId);
+          batch.set(
+            keepRef,
+            {
+              externalKeepId: item.externalKeepId,
+              noteId: item.noteId,
+              userId: uid,
+              deletedAt: Timestamp.fromMillis(item.deletedAt),
+              deletedAtMs: item.deletedAt,
+            },
+            { merge: true }
+          );
+          ops++;
+        }
+      }
+      if (ops > 0) await batch.commit();
+    } catch {
+      // Non-fatal background tombstone sync
+    }
+  }
+}
+
+async function deleteOrphanCopiesFromDb(
+  uid: string,
+  targetDb: Firestore,
+  noteIds: string[]
+): Promise<void> {
+  if (noteIds.length === 0) return;
+  try {
+    const batch = writeBatch(targetDb);
+    for (const id of noteIds.slice(0, 300)) {
+      batch.delete(doc(targetDb, 'users', uid, 'notes', id));
+    }
+    await batch.commit();
+  } catch {
+    // Non-fatal orphan cleanup
+  }
+}
+
+export interface SubscribeToNotesOptions {
+  onNotesRemovedRemotely?: (removedNoteIds: string[]) => void;
 }
 
 export function subscribeToNotes(
   uid: string,
   onNotes: (notes: Note[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  options?: SubscribeToNotesOptions
 ): () => void {
   const path = `users/${uid}/notes`;
   const androidMap = new Map<string, Note>();
   const defaultMap = new Map<string, Note>();
+  const remoteTombstonesMap = new Map<string, NoteTombstone>();
+  const androidKnownIds = new Set<string>(getKnownDbIds(uid, 'android'));
+  const defaultKnownIds = new Set<string>(getKnownDbIds(uid, 'default'));
+  const sessionCleanedOrphans = new Set<string>();
+  const sessionPropagatedTombs = new Set<string>();
+
   let androidReady = false;
   let defaultReady = false;
   let androidErrored = false;
   let defaultErrored = false;
 
-  const emitMerged = () => {
-    const merged = new Map<string, Note>();
-    const allIds = new Set([...androidMap.keys(), ...defaultMap.keys()]);
+  const reconcileAndEmit = (
+    androidRemovedIds = new Set<string>(),
+    defaultRemovedIds = new Set<string>()
+  ) => {
+    const activeLocalPendingIds = new Set<string>([
+      ...Array.from(inFlightNoteCreations.keys()),
+      ...Array.from(getQueuedCreateOrUpdateNoteIds(uid)),
+    ]);
 
-    for (const id of allIds) {
-      const a = androidMap.get(id);
-      const d = defaultMap.get(id);
-      const set = new Set<'android' | 'default'>();
-      if (a) set.add('android');
-      if (d) set.add('default');
-      noteDbTracker.set(id, set);
+    const result = mergeSyncedNotesSnapshot({
+      uid,
+      androidNotes: androidMap,
+      defaultNotes: defaultMap,
+      remoteTombstones: remoteTombstonesMap,
+      localTombstones: getLocalNoteTombstones(uid),
+      androidRemovedIds,
+      defaultRemovedIds,
+      activeLocalPendingIds,
+    });
 
-      if (a && !d) {
-        merged.set(id, a);
-      } else if (!a && d) {
-        merged.set(id, d);
-      } else if (a && d) {
-        merged.set(id, a.updatedAt >= d.updatedAt ? a : d);
-      }
+    for (const { noteId, dbs } of result.trackerUpdates) {
+      noteDbTracker.set(noteId, dbs);
     }
 
-    const list = Array.from(merged.values());
-    list.sort((a, b) => {
-      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-      return b.updatedAt - a.updatedAt;
-    });
-    onNotes(list);
+    // Persist newly detected deletions & suppress stale local mutations/caches
+    const newlyPropagatable: DetectedDeletedNoteInfo[] = [];
+    const removedForUiCallback: string[] = [];
+
+    for (const del of result.detectedDeletedIds) {
+      noteDbTracker.delete(del.noteId);
+      cancelQueuedMutationsForNote(uid, del.noteId);
+      removeNoteFromLocalCache(uid, del.noteId);
+      recordLocalNoteTombstone(uid, {
+        noteId: del.noteId,
+        userId: uid,
+        deletedAt: del.deletedAt,
+        deletedByPlatform: del.deletedByPlatform,
+        externalKeepId: del.externalKeepId,
+      });
+      if (del.externalKeepId) {
+        recordLocalKeepTombstone(uid, {
+          externalKeepId: del.externalKeepId,
+          noteId: del.noteId,
+          userId: uid,
+          deletedAt: del.deletedAt,
+        });
+      }
+      if (!sessionPropagatedTombs.has(del.noteId)) {
+        sessionPropagatedTombs.add(del.noteId);
+        newlyPropagatable.push(del);
+      }
+      removedForUiCallback.push(del.noteId);
+    }
+
+    if (newlyPropagatable.length > 0) {
+      writeTombstonesToDbs(uid, newlyPropagatable).catch(() => {});
+    }
+
+    const toCleanAndroid = result.orphanDeleteFromAndroid.filter(
+      (id) => !sessionCleanedOrphans.has(`a:${id}`)
+    );
+    const toCleanDefault = result.orphanDeleteFromDefault.filter(
+      (id) => !sessionCleanedOrphans.has(`d:${id}`)
+    );
+    for (const id of toCleanAndroid) {
+      sessionCleanedOrphans.add(`a:${id}`);
+      androidMap.delete(id);
+    }
+    for (const id of toCleanDefault) {
+      sessionCleanedOrphans.add(`d:${id}`);
+      defaultMap.delete(id);
+    }
+    if (toCleanAndroid.length > 0) {
+      deleteOrphanCopiesFromDb(uid, androidDb, toCleanAndroid).catch(() => {});
+    }
+    if (toCleanDefault.length > 0) {
+      deleteOrphanCopiesFromDb(uid, defaultDb, toCleanDefault).catch(() => {});
+    }
+
+    if (removedForUiCallback.length > 0) {
+      options?.onNotesRemovedRemotely?.(removedForUiCallback);
+    }
+
+    // Cache authoritative server-merged snapshot and overlay offline queue so offline mutations never vanish
+    saveLocalCachedNotes(uid, result.notes);
+    const effectiveList = applyOfflineQueueToNotes(uid, result.notes, result.mergedTombstones);
+    onNotes(effectiveList);
   };
 
   const unsubAndroid = onSnapshot(
     collection(androidDb, 'users', uid, 'notes'),
     { includeMetadataChanges: true },
     (snapshot) => {
+      const removedIds = new Set<string>();
+      for (const change of snapshot.docChanges()) {
+        if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
+          removedIds.add(change.doc.id);
+        }
+      }
+
       androidMap.clear();
+      const currentIds = new Set<string>();
       for (const d of snapshot.docs) {
+        currentIds.add(d.id);
         androidMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
       }
+
+      if (!snapshot.metadata.fromCache) {
+        const pendingIds = getQueuedCreateOrUpdateNoteIds(uid);
+        for (const prevId of androidKnownIds) {
+          if (
+            !currentIds.has(prevId) &&
+            !pendingIds.has(prevId) &&
+            !inFlightNoteCreations.has(prevId)
+          ) {
+            removedIds.add(prevId);
+          }
+        }
+        androidKnownIds.clear();
+        for (const cid of currentIds) androidKnownIds.add(cid);
+        saveKnownDbIds(uid, 'android', currentIds);
+      }
+
       androidReady = true;
       androidErrored = false;
       if (snapshot.docs.length > 0 || defaultErrored || preferredDbKey === null) {
         preferredDbKey = 'android';
       }
-      emitMerged();
+      reconcileAndEmit(removedIds, new Set());
     },
     (error) => {
       androidErrored = true;
@@ -267,23 +721,48 @@ export function subscribeToNotes(
     collection(defaultDb, 'users', uid, 'notes'),
     { includeMetadataChanges: true },
     (snapshot) => {
+      const removedIds = new Set<string>();
+      for (const change of snapshot.docChanges()) {
+        if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
+          removedIds.add(change.doc.id);
+        }
+      }
+
       defaultMap.clear();
+      const currentIds = new Set<string>();
       for (const d of snapshot.docs) {
+        currentIds.add(d.id);
         defaultMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
       }
+
+      if (!snapshot.metadata.fromCache) {
+        const pendingIds = getQueuedCreateOrUpdateNoteIds(uid);
+        for (const prevId of defaultKnownIds) {
+          if (
+            !currentIds.has(prevId) &&
+            !pendingIds.has(prevId) &&
+            !inFlightNoteCreations.has(prevId)
+          ) {
+            removedIds.add(prevId);
+          }
+        }
+        defaultKnownIds.clear();
+        for (const cid of currentIds) defaultKnownIds.add(cid);
+        saveKnownDbIds(uid, 'default', currentIds);
+      }
+
       defaultReady = true;
       defaultErrored = false;
       if (androidErrored || (snapshot.docs.length > 0 && androidMap.size === 0)) {
         preferredDbKey = 'default';
       }
-      emitMerged();
+      reconcileAndEmit(new Set(), removedIds);
     },
     (error) => {
       defaultErrored = true;
       if (androidReady) {
         preferredDbKey = 'android';
       }
-      // Only raise error if BOTH Android named DB and (default) DB failed
       if (androidErrored) {
         try {
           handleFirestoreError(error, OperationType.LIST, path);
@@ -291,15 +770,174 @@ export function subscribeToNotes(
           onError?.(e);
         }
       } else if (!androidReady && defaultMap.size === 0) {
-        emitMerged();
+        reconcileAndEmit();
       }
     }
+  );
+
+  const handleTombstoneSnap = (docs: Array<{ id: string; data: () => DocumentData }>) => {
+    let changed = false;
+    for (const d of docs) {
+      const parsed = parseDocToNoteTombstone(d.id, d.data());
+      const existing = remoteTombstonesMap.get(parsed.noteId);
+      if (!existing || parsed.deletedAt > existing.deletedAt) {
+        remoteTombstonesMap.set(parsed.noteId, parsed);
+        recordLocalNoteTombstone(uid, parsed);
+        if (parsed.externalKeepId) {
+          recordLocalKeepTombstone(uid, {
+            externalKeepId: parsed.externalKeepId,
+            noteId: parsed.noteId,
+            userId: uid,
+            deletedAt: parsed.deletedAt,
+          });
+        }
+        changed = true;
+      }
+    }
+    if (changed && (androidReady || defaultReady)) {
+      reconcileAndEmit();
+    }
+  };
+
+  const unsubAndroidTombstones = onSnapshot(
+    collection(androidDb, 'users', uid, 'noteTombstones'),
+    (snap) => handleTombstoneSnap(snap.docs),
+    () => {}
+  );
+
+  const unsubDefaultTombstones = onSnapshot(
+    collection(defaultDb, 'users', uid, 'noteTombstones'),
+    (snap) => handleTombstoneSnap(snap.docs),
+    () => {}
+  );
+
+  return () => {
+    unsubAndroid();
+    unsubDefault();
+    unsubAndroidTombstones();
+    unsubDefaultTombstones();
+  };
+}
+
+export function subscribeToKeepTombstones(
+  uid: string,
+  onUpdate: (deletedKeepIds: Set<string>) => void
+): () => void {
+  const deletedMap = new Map<string, KeepTombstone>(
+    Object.entries(getLocalKeepTombstones(uid))
+  );
+
+  const emit = () => {
+    onUpdate(new Set(deletedMap.keys()));
+  };
+  emit();
+
+  const handleSnap = (docs: Array<{ id: string; data: () => DocumentData }>) => {
+    let changed = false;
+    for (const d of docs) {
+      const data = d.data();
+      const extId = String(data.externalKeepId || '').trim();
+      if (!extId) continue;
+      const tomb: KeepTombstone = {
+        externalKeepId: extId,
+        noteId: String(data.noteId || ''),
+        userId: String(data.userId || uid),
+        deletedAt: toEpochMs(data.deletedAtMs ?? data.deletedAt, Date.now()),
+      };
+      const prev = deletedMap.get(extId);
+      if (!prev || tomb.deletedAt > prev.deletedAt) {
+        deletedMap.set(extId, tomb);
+        recordLocalKeepTombstone(uid, tomb);
+        changed = true;
+      }
+    }
+    if (changed) emit();
+  };
+
+  const unsubAndroid = onSnapshot(
+    collection(androidDb, 'users', uid, 'keepTombstones'),
+    (snap) => handleSnap(snap.docs),
+    () => {}
+  );
+  const unsubDefault = onSnapshot(
+    collection(defaultDb, 'users', uid, 'keepTombstones'),
+    (snap) => handleSnap(snap.docs),
+    () => {}
   );
 
   return () => {
     unsubAndroid();
     unsubDefault();
   };
+}
+
+export function subscribeToSyncedLabels(
+  uid: string,
+  onUpdate: (labels: string[]) => void
+): () => void {
+  let latestMs = 0;
+
+  const handleDoc = (data: DocumentData | undefined) => {
+    if (!data || !Array.isArray(data.labels)) return;
+    const updatedMs = toEpochMs(data.updatedAtMs ?? data.updatedAt, Date.now());
+    if (updatedMs < latestMs) return;
+    latestMs = updatedMs;
+    const clean = Array.from(new Set(data.labels.map(String).map((s) => s.trim()).filter(Boolean)));
+    saveCachedSyncedLabels(uid, clean);
+    onUpdate(clean);
+  };
+
+  const unsubAndroid = onSnapshot(
+    doc(androidDb, 'users', uid, 'syncMeta', 'labels'),
+    (snap) => {
+      if (snap.exists()) handleDoc(snap.data());
+    },
+    () => {}
+  );
+  const unsubDefault = onSnapshot(
+    doc(defaultDb, 'users', uid, 'syncMeta', 'labels'),
+    (snap) => {
+      if (snap.exists()) handleDoc(snap.data());
+    },
+    () => {}
+  );
+
+  return () => {
+    unsubAndroid();
+    unsubDefault();
+  };
+}
+
+export async function saveSyncedLabelsToFirestore(
+  uid: string,
+  labels: string[]
+): Promise<void> {
+  const clean = Array.from(
+    new Set(labels.map(String).map((s) => s.trim()).filter(Boolean))
+  ).slice(0, 100);
+  saveCachedSyncedLabels(uid, clean);
+  const payload = {
+    userId: uid,
+    labels: clean,
+    updatedAtMs: Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const [primary, secondary] = getOrderedDbTargets();
+  try {
+    await setDoc(doc(primary.db, 'users', uid, 'syncMeta', 'labels'), payload, { merge: true });
+    setDoc(doc(secondary.db, 'users', uid, 'syncMeta', 'labels'), payload, { merge: true }).catch(
+      () => {}
+    );
+  } catch (err) {
+    try {
+      await setDoc(doc(secondary.db, 'users', uid, 'syncMeta', 'labels'), payload, {
+        merge: true,
+      });
+    } catch {
+      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/syncMeta/labels`);
+    }
+  }
 }
 
 export function subscribeToEntitlement(
@@ -389,6 +1027,7 @@ export function subscribeToEntitlement(
 function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   const payload: Record<string, any> = {
     userId: uid,
+    sourcePlatform: 'web',
     updatedAt: serverTimestamp(),
   };
 
@@ -399,6 +1038,10 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   if (patch.isPinned !== undefined) {
     payload.isPinned = Boolean(patch.isPinned);
     payload.pinned = Boolean(patch.isPinned);
+  }
+  if (patch.isStarred !== undefined) {
+    payload.isStarred = Boolean(patch.isStarred);
+    payload.starred = Boolean(patch.isStarred);
   }
   if (patch.isArchived !== undefined) {
     payload.isArchived = Boolean(patch.isArchived);
@@ -485,15 +1128,22 @@ async function withFirestoreTimeout<T>(
   }
 }
 
-export function buildCreateNotePayload(uid: string, initial: Partial<Note> & { id?: string } = {}) {
+export function buildCreateNotePayload(
+  uid: string,
+  initial: Partial<Note> & { id?: string } = {}
+) {
   const isInTrash = Boolean(initial.isInTrash);
+  const isStarred = Boolean(initial.isStarred);
   return {
     userId: uid,
+    sourcePlatform: initial.sourcePlatform || 'web',
     title: String(initial.title || '').slice(0, 5000),
     content: String(initial.content || '').slice(0, 200000),
     color: normalizeHexColor(initial.color).slice(0, 32),
     isPinned: isInTrash ? false : Boolean(initial.isPinned),
     pinned: isInTrash ? false : Boolean(initial.isPinned),
+    isStarred,
+    starred: isStarred,
     isArchived: isInTrash ? false : Boolean(initial.isArchived),
     archived: isInTrash ? false : Boolean(initial.isArchived),
     isInTrash,
@@ -630,6 +1280,37 @@ export async function createNoteInFirestore(
   return noteId;
 }
 
+export async function fetchRemoteNoteAndTombstone(
+  uid: string,
+  noteId: string
+): Promise<{ note: Note | null; tombstone: NoteTombstone | null }> {
+  let latestNote: Note | null = null;
+  let latestTomb: NoteTombstone | null = getLocalNoteTombstones(uid)[noteId] || null;
+
+  await Promise.allSettled(
+    [androidDb, defaultDb].map(async (targetDb) => {
+      const [noteSnap, tombSnap] = await Promise.all([
+        getDoc(doc(targetDb, 'users', uid, 'notes', noteId)).catch(() => null),
+        getDoc(doc(targetDb, 'users', uid, 'noteTombstones', noteId)).catch(() => null),
+      ]);
+      if (noteSnap && noteSnap.exists()) {
+        const parsed = parseDocToNote(noteSnap.id, noteSnap.data(), noteSnap.metadata.hasPendingWrites);
+        if (!latestNote || parsed.updatedAt >= latestNote.updatedAt) {
+          latestNote = parsed;
+        }
+      }
+      if (tombSnap && tombSnap.exists()) {
+        const parsedTomb = parseDocToNoteTombstone(tombSnap.id, tombSnap.data());
+        if (!latestTomb || parsedTomb.deletedAt >= latestTomb.deletedAt) {
+          latestTomb = parsedTomb;
+        }
+      }
+    })
+  );
+
+  return { note: latestNote, tombstone: latestTomb };
+}
+
 export async function updateNoteInFirestore(
   uid: string,
   noteId: string,
@@ -640,23 +1321,53 @@ export async function updateNoteInFirestore(
   if (pendingCreate) {
     await pendingCreate.catch(() => {});
   }
+
+  // Tombstone guard: never update/resurrect a note permanently deleted locally or remotely
+  const localTomb = getLocalNoteTombstones(uid)[noteId];
+  if (localTomb) {
+    return;
+  }
+
   const path = `users/${uid}/notes/${noteId}`;
   const payload = sanitizeNotePayload(uid, patch);
   const targets = getTargetDbsForNote(noteId);
   let lastError: unknown = null;
   let succeeded = false;
+  let allNotFound = true;
 
-  for (const targetDb of targets) {
+  for (const target of targets) {
     try {
       await withFirestoreTimeout(
-        setDoc(doc(targetDb, 'users', uid, 'notes', noteId), payload, { merge: true }),
+        updateDoc(doc(target.db, 'users', uid, 'notes', noteId), payload),
         timeoutMs,
         'Firestore note update'
       );
       succeeded = true;
-    } catch (err) {
+      allNotFound = false;
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'not-found') {
+        // Document was deleted remotely on another device (Android/another tab) — never resurrect it!
+        continue;
+      }
+      allNotFound = false;
       lastError = err;
     }
+  }
+
+  if (!succeeded && allNotFound) {
+    // Confirm document is absent from primary and record local tombstone so UI converges cleanly
+    const now = Date.now();
+    noteDbTracker.delete(noteId);
+    cancelQueuedMutationsForNote(uid, noteId);
+    removeNoteFromLocalCache(uid, noteId);
+    recordLocalNoteTombstone(uid, {
+      noteId,
+      userId: uid,
+      deletedAt: now,
+      deletedByPlatform: 'android',
+    });
+    return;
   }
 
   if (!succeeded && lastError) {
@@ -664,20 +1375,76 @@ export async function updateNoteInFirestore(
   }
 }
 
-export async function deleteNoteForeverInFirestore(uid: string, noteId: string): Promise<void> {
+export async function deleteNoteForeverInFirestore(
+  uid: string,
+  noteId: string,
+  meta?: { externalKeepId?: string }
+): Promise<void> {
   const path = `users/${uid}/notes/${noteId}`;
-  const targets = getTargetDbsForNote(noteId);
+  const now = Date.now();
+  const externalKeepId = meta?.externalKeepId;
+
+  recordLocalNoteTombstone(uid, {
+    noteId,
+    userId: uid,
+    deletedAt: now,
+    deletedByPlatform: 'web',
+    externalKeepId,
+  });
+  if (externalKeepId) {
+    recordLocalKeepTombstone(uid, {
+      externalKeepId,
+      noteId,
+      userId: uid,
+      deletedAt: now,
+    });
+  }
+  noteDbTracker.delete(noteId);
+  cancelQueuedMutationsForNote(uid, noteId);
+  removeNoteFromLocalCache(uid, noteId);
+
   let lastError: unknown = null;
   let succeeded = false;
 
-  for (const targetDb of targets) {
-    try {
-      await deleteDoc(doc(targetDb, 'users', uid, 'notes', noteId));
-      succeeded = true;
-    } catch (err) {
-      lastError = err;
-    }
-  }
+  await Promise.all(
+    [androidDb, defaultDb].map(async (targetDb) => {
+      try {
+        const batch = writeBatch(targetDb);
+        batch.delete(doc(targetDb, 'users', uid, 'notes', noteId));
+        batch.set(
+          doc(targetDb, 'users', uid, 'noteTombstones', noteId),
+          {
+            noteId,
+            userId: uid,
+            deletedAt: Timestamp.fromMillis(now),
+            deletedAtMs: now,
+            deletedByPlatform: 'web',
+            updatedAt: serverTimestamp(),
+            ...(externalKeepId ? { externalKeepId } : {}),
+          },
+          { merge: true }
+        );
+        if (externalKeepId) {
+          const keepDocId = computeSafeKeepTombstoneDocId(externalKeepId);
+          batch.set(
+            doc(targetDb, 'users', uid, 'keepTombstones', keepDocId),
+            {
+              externalKeepId,
+              noteId,
+              userId: uid,
+              deletedAt: Timestamp.fromMillis(now),
+              deletedAtMs: now,
+            },
+            { merge: true }
+          );
+        }
+        await batch.commit();
+        succeeded = true;
+      } catch (err) {
+        lastError = err;
+      }
+    })
+  );
 
   if (!succeeded && lastError) {
     handleFirestoreError(lastError, OperationType.DELETE, path);
@@ -692,65 +1459,258 @@ export async function batchUpdateNotesInFirestore(
   if (noteIds.length === 0) return;
   const path = `users/${uid}/notes`;
   const payload = sanitizeNotePayload(uid, patch);
+  const localTombs = getLocalNoteTombstones(uid);
 
   const byDb = new Map<Firestore, string[]>();
   for (const id of noteIds) {
-    for (const tdb of getTargetDbsForNote(id)) {
-      if (!byDb.has(tdb)) byDb.set(tdb, []);
-      byDb.get(tdb)!.push(id);
+    if (localTombs[id]) continue;
+    for (const target of getTargetDbsForNote(id)) {
+      if (!byDb.has(target.db)) byDb.set(target.db, []);
+      byDb.get(target.db)!.push(id);
     }
   }
 
   try {
     for (const [tdb, ids] of byDb.entries()) {
-      const batch = writeBatch(tdb);
       for (const id of ids) {
-        batch.set(doc(tdb, 'users', uid, 'notes', id), payload, { merge: true });
+        await updateDoc(doc(tdb, 'users', uid, 'notes', id), payload).catch((err: any) => {
+          if (err?.code === 'not-found') return;
+          throw err;
+        });
       }
-      await batch.commit();
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function batchDeleteNotesForeverInFirestore(
+/**
+ * Bulk moves multiple notes to Trash in safe batches.
+ * Synchronizes to both androidDb and defaultDb.
+ */
+export async function batchTrashNotesInFirestore(
   uid: string,
-  noteIds: string[]
+  noteIds: string[],
+  onProgress?: (progress: { current: number; total: number }) => void
 ): Promise<void> {
   if (noteIds.length === 0) return;
   const path = `users/${uid}/notes`;
+  const CHUNK_SIZE = 100;
+  const total = noteIds.length;
+  let processed = 0;
 
-  const byDb = new Map<Firestore, string[]>();
-  for (const id of noteIds) {
-    for (const tdb of getTargetDbsForNote(id)) {
-      if (!byDb.has(tdb)) byDb.set(tdb, []);
-      byDb.get(tdb)!.push(id);
-    }
-  }
-
-  try {
-    for (const [tdb, ids] of byDb.entries()) {
-      const batch = writeBatch(tdb);
-      for (const id of ids) {
-        batch.delete(doc(tdb, 'users', uid, 'notes', id));
+  for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
+    const chunk = noteIds.slice(i, i + CHUNK_SIZE);
+    const nowTs = Timestamp.now();
+    for (const targetDb of [androidDb, defaultDb]) {
+      try {
+        const batch = writeBatch(targetDb);
+        for (const id of chunk) {
+          batch.update(doc(targetDb, 'users', uid, 'notes', id), {
+            isInTrash: true,
+            inTrash: true,
+            isPinned: false,
+            pinned: false,
+            trashDeletedAt: nowTs,
+            sourcePlatform: 'web',
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      } catch (err: any) {
+        // Non-fatal if target DB does not hold doc
       }
-      await batch.commit();
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    processed += chunk.length;
+    onProgress?.({ current: processed, total });
   }
 }
 
-export async function emptyTrashInFirestore(uid: string, trashedIds: string[]): Promise<void> {
-  return batchDeleteNotesForeverInFirestore(uid, trashedIds);
+/**
+ * Bulk restores multiple notes from Trash in safe batches.
+ */
+export async function batchRestoreFromTrashInFirestore(
+  uid: string,
+  noteIds: string[],
+  onProgress?: (progress: { current: number; total: number }) => void
+): Promise<void> {
+  if (noteIds.length === 0) return;
+  const CHUNK_SIZE = 100;
+  const total = noteIds.length;
+  let processed = 0;
+
+  for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
+    const chunk = noteIds.slice(i, i + CHUNK_SIZE);
+    for (const targetDb of [androidDb, defaultDb]) {
+      try {
+        const batch = writeBatch(targetDb);
+        for (const id of chunk) {
+          batch.update(doc(targetDb, 'users', uid, 'notes', id), {
+            isInTrash: false,
+            inTrash: false,
+            isPinned: false,
+            pinned: false,
+            trashDeletedAt: deleteField(),
+            sourcePlatform: 'web',
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      } catch (err) {
+        // Continue
+      }
+    }
+    processed += chunk.length;
+    onProgress?.({ current: processed, total });
+  }
 }
 
-export async function restoreAllTrashInFirestore(uid: string, trashedIds: string[]): Promise<void> {
-  return batchUpdateNotesInFirestore(uid, trashedIds, {
-    isInTrash: false,
-    isPinned: false,
-  });
+/**
+ * Bulk permanently deletes notes forever across both androidDb and defaultDb,
+ * writes noteTombstones and keepTombstones, cancels offline mutations, and
+ * invokes progress callbacks so users see real-time deletion progress.
+ */
+export async function batchDeleteNotesForeverInFirestore(
+  uid: string,
+  noteIds: string[],
+  notesMeta?: Array<{ id: string; externalKeepId?: string }>,
+  onProgress?: (progress: { current: number; total: number }) => void
+): Promise<void> {
+  if (noteIds.length === 0) return;
+  const path = `users/${uid}/notes`;
+  const now = Date.now();
+  const extMap = new Map<string, string>();
+  if (notesMeta) {
+    for (const m of notesMeta) {
+      if (m.externalKeepId) extMap.set(m.id, m.externalKeepId);
+    }
+  }
+
+  for (const id of noteIds) {
+    const ext = extMap.get(id);
+    recordLocalNoteTombstone(uid, {
+      noteId: id,
+      userId: uid,
+      deletedAt: now,
+      deletedByPlatform: 'web',
+      externalKeepId: ext,
+    });
+    if (ext) {
+      recordLocalKeepTombstone(uid, {
+        externalKeepId: ext,
+        noteId: id,
+        userId: uid,
+        deletedAt: now,
+      });
+    }
+    noteDbTracker.delete(id);
+    cancelQueuedMutationsForNote(uid, id);
+    removeNoteFromLocalCache(uid, id);
+  }
+
+  // Max 3 writes per note -> chunk size 100 stays safely at 300 ops (well under 500 limit)
+  const CHUNK_SIZE = 100;
+  const total = noteIds.length;
+  let processed = 0;
+  let lastError: unknown = null;
+  let anyDbSucceeded = false;
+
+  for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
+    const chunk = noteIds.slice(i, i + CHUNK_SIZE);
+
+    for (const targetDb of [androidDb, defaultDb]) {
+      try {
+        const batch = writeBatch(targetDb);
+        for (const id of chunk) {
+          const ext = extMap.get(id);
+          batch.delete(doc(targetDb, 'users', uid, 'notes', id));
+          batch.set(
+            doc(targetDb, 'users', uid, 'noteTombstones', id),
+            {
+              noteId: id,
+              userId: uid,
+              deletedAt: Timestamp.fromMillis(now),
+              deletedAtMs: now,
+              deletedByPlatform: 'web',
+              updatedAt: serverTimestamp(),
+              ...(ext ? { externalKeepId: ext } : {}),
+            },
+            { merge: true }
+          );
+          if (ext) {
+            const keepDocId = computeSafeKeepTombstoneDocId(ext);
+            batch.set(
+              doc(targetDb, 'users', uid, 'keepTombstones', keepDocId),
+              {
+                externalKeepId: ext,
+                noteId: id,
+                userId: uid,
+                deletedAt: Timestamp.fromMillis(now),
+                deletedAtMs: now,
+              },
+              { merge: true }
+            );
+          }
+        }
+        await batch.commit();
+        anyDbSucceeded = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+
+    processed += chunk.length;
+    onProgress?.({ current: processed, total });
+  }
+
+  if (!anyDbSucceeded && lastError) {
+    handleFirestoreError(lastError, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Permanently empties all trash notes across both databases.
+ */
+export async function emptyTrashInFirestore(
+  uid: string,
+  trashedIds: string[],
+  notesMeta?: Array<{ id: string; externalKeepId?: string }>,
+  onProgress?: (progress: { current: number; total: number }) => void
+): Promise<void> {
+  return batchDeleteNotesForeverInFirestore(uid, trashedIds, notesMeta, onProgress);
+}
+
+/**
+ * High-performance "Delete All Notes" operation.
+ * Strictly scoped to `users/${uid}/...` so it never affects other users.
+ * Supports moving all to Trash or permanently deleting forever with tombstones.
+ */
+export async function deleteAllNotesInFirestore(
+  uid: string,
+  mode: 'trash' | 'forever',
+  allNotes: Note[],
+  onProgress?: (progress: { current: number; total: number }) => void
+): Promise<void> {
+  if (!uid || allNotes.length === 0) return;
+  const userNotes = allNotes.filter((n) => n.userId === uid);
+  const noteIds = userNotes.map((n) => n.id);
+  const notesMeta = userNotes.map((n) => ({ id: n.id, externalKeepId: n.externalKeepId }));
+
+  if (mode === 'trash') {
+    // Only trash notes that are not already in trash
+    const activeIds = userNotes.filter((n) => !n.isInTrash).map((n) => n.id);
+    await batchTrashNotesInFirestore(uid, activeIds, onProgress);
+  } else {
+    // Permanent deletion forever with tombstones
+    await batchDeleteNotesForeverInFirestore(uid, noteIds, notesMeta, onProgress);
+  }
+}
+
+export async function restoreAllTrashInFirestore(
+  uid: string,
+  trashedIds: string[]
+): Promise<void> {
+  return batchRestoreFromTrashInFirestore(uid, trashedIds);
 }
 
 export async function cleanupExpiredTrashInFirestore(
@@ -769,16 +1729,19 @@ export async function cleanupExpiredTrashInFirestore(
           : 30 * 24 * 60 * 60 * 1000;
 
   const now = Date.now();
-  const expiredIds = notes
-    .filter((n) => {
-      if (!n.isInTrash) return false;
-      const deletedAt = n.trashDeletedAt ?? n.updatedAt;
-      return durationMs === 0 || now - deletedAt >= durationMs;
-    })
-    .map((n) => n.id);
+  const expiredNotes = notes.filter((n) => {
+    if (!n.isInTrash) return false;
+    const deletedAt = n.trashDeletedAt ?? n.updatedAt;
+    return durationMs === 0 || now - deletedAt >= durationMs;
+  });
 
-  if (expiredIds.length === 0) return [];
-  await batchDeleteNotesForeverInFirestore(uid, expiredIds);
+  if (expiredNotes.length === 0) return [];
+  const expiredIds = expiredNotes.map((n) => n.id);
+  await batchDeleteNotesForeverInFirestore(
+    uid,
+    expiredIds,
+    expiredNotes.map((n) => ({ id: n.id, externalKeepId: n.externalKeepId }))
+  );
   return expiredIds;
 }
 
@@ -799,7 +1762,11 @@ export async function renameLabelAcrossNotesInFirestore(
           const nextLabels = Array.from(
             new Set(labels.map((l) => (l === oldName ? newName : l)))
           );
-          batch.update(d.ref, { labels: nextLabels, updatedAt: serverTimestamp() });
+          batch.update(d.ref, {
+            labels: nextLabels,
+            sourcePlatform: 'web',
+            updatedAt: serverTimestamp(),
+          });
           count++;
         }
       }
@@ -831,6 +1798,7 @@ export async function removeLabelFromNotesInFirestore(
         if (labels.includes(labelName)) {
           batch.update(d.ref, {
             labels: arrayRemove(labelName),
+            sourcePlatform: 'web',
             updatedAt: serverTimestamp(),
           });
           count++;
@@ -857,15 +1825,16 @@ export async function addLabelToNotesInFirestore(
   if (noteIds.length === 0 || !labelName.trim()) return;
   const path = `users/${uid}/notes`;
   try {
-    for (const targetDb of [androidDb]) {
+    for (const targetDb of [androidDb, defaultDb]) {
       const batch = writeBatch(targetDb);
       for (const id of noteIds) {
         batch.update(doc(targetDb, 'users', uid, 'notes', id), {
           labels: arrayUnion(labelName.trim()),
+          sourcePlatform: 'web',
           updatedAt: serverTimestamp(),
         });
       }
-      await batch.commit();
+      await batch.commit().catch(() => {});
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

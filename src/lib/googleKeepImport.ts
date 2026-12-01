@@ -1967,6 +1967,8 @@ export async function importParsedKeepNotes(options: {
   parsedNotes: ParsedKeepNote[];
   existingNotes: Note[];
   reimportMode?: 'skip_existing' | 'update_imported';
+  deletedKeepIds?: Set<string>;
+  respectDeletedTombstones?: boolean;
   onlyExternalIds?: Set<string>;
   skipCompletedExternalIds?: Set<string>;
   concurrency?: number;
@@ -1997,6 +1999,8 @@ export async function importParsedKeepNotes(options: {
     parsedNotes,
     existingNotes,
     reimportMode = 'skip_existing',
+    deletedKeepIds,
+    respectDeletedTombstones = true,
     onlyExternalIds,
     skipCompletedExternalIds,
     concurrency = 8,
@@ -2119,6 +2123,17 @@ export async function importParsedKeepNotes(options: {
 
     if (skipCompletedExternalIds?.has(item.externalKeepId)) {
       alreadyImportedCount++;
+      continue;
+    }
+
+    if (respectDeletedTombstones && deletedKeepIds?.has(item.externalKeepId)) {
+      alreadyImportedCount++;
+      pushLog(
+        'info',
+        'Scanning eligible notes',
+        `Skipped previously deleted Keep note (${item.externalKeepId}) to respect user deletion tombstone.`,
+        item.externalKeepId
+      );
       continue;
     }
 
@@ -2838,10 +2853,16 @@ export async function deleteImportedKeepNotes(
     }
   }
 
+  const notesMeta = verifiedImported.map((n) => ({
+    id: n.id,
+    externalKeepId: n.externalKeepId,
+  }));
   const ids = verifiedImported.map((n) => n.id);
-  const chunkSize = 200;
+  const chunkSize = 120;
   for (let i = 0; i < ids.length; i += chunkSize) {
-    await batchDeleteNotesForeverInFirestore(uid, ids.slice(i, i + chunkSize));
+    const chunkIds = ids.slice(i, i + chunkSize);
+    const chunkMeta = notesMeta.slice(i, i + chunkSize);
+    await batchDeleteNotesForeverInFirestore(uid, chunkIds, chunkMeta);
   }
 
   return ids.length;

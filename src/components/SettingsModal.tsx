@@ -68,6 +68,7 @@ interface SettingsModalProps {
     >
   ) => Promise<void>;
   onSignOut: () => void;
+  onOpenDeleteAllNotes?: () => void;
   historyRefreshKey?: number;
 }
 
@@ -94,6 +95,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenGoogleKeepImport,
   onUpdatePreferences,
   onSignOut,
+  onOpenDeleteAllNotes,
   historyRefreshKey = 0,
 }) => {
   const [keepAuthState, setKeepAuthState] = useState(() => getCachedGoogleKeepAuth(user.uid));
@@ -791,6 +793,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+          </section>
+
+          {/* Account Data & Danger Zone */}
+          <section className="space-y-3 pt-2">
+            <h3 className="text-xs font-semibold text-rose-600 dark:text-rose-400 uppercase tracking-wider">
+              Account Data &amp; Bulk Deletion
+            </h3>
+            <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/20 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Delete All Notes
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Total notes in account: <strong className="font-semibold text-slate-800 dark:text-slate-200">{notes.length}</strong> (
+                    {notes.filter((n) => !n.isInTrash).length} active,{' '}
+                    {notes.filter((n) => n.isInTrash).length} in trash)
+                  </div>
+                </div>
+
+                {onOpenDeleteAllNotes && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenDeleteAllNotes();
+                    }}
+                    disabled={notes.length === 0}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete All Notes...</span>
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-rose-700/80 dark:text-rose-300/80">
+                This operation strictly targets notes belonging to your Google account (<strong>{user.email}</strong>) and synchronizes removals across all connected devices and the mobile app.
+              </p>
             </div>
           </section>
         </div>

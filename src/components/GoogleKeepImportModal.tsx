@@ -52,6 +52,7 @@ interface GoogleKeepImportModalProps {
     name: string;
   };
   notes: Note[];
+  deletedKeepIds?: Set<string>;
   existingLabels: string[];
   onAddLabels: (newLabels: string[]) => Promise<void>;
   onRegisterFallback?: (primary: string, fallback: string) => void;
@@ -72,6 +73,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   onClose,
   user,
   notes,
+  deletedKeepIds,
   existingLabels,
   onAddLabels,
   onRegisterFallback,
@@ -486,6 +488,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         parsedNotes,
         existingNotes: notes,
         reimportMode: activeMode,
+        deletedKeepIds,
+        respectDeletedTombstones: true,
         onlyExternalIds: runOpts?.onlyExternalIds,
         skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
         concurrency: 8,

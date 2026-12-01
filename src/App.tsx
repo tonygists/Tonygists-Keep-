@@ -14,6 +14,10 @@ import {
 import { AboutKeepModal } from './components/AboutKeepModal';
 import { AdminApkManagerModal } from './components/AdminApkManagerModal';
 import { AdminPromotionModal } from './components/AdminPromotionModal';
+import {
+  BulkDeleteConfirmModal,
+  type BulkDeleteModalMode,
+} from './components/BulkDeleteConfirmModal';
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { GoogleKeepImportModal } from './components/GoogleKeepImportModal';
@@ -48,15 +52,19 @@ import {
 import { clearGoogleKeepAuthCache } from './lib/googleKeepImport';
 import {
   batchDeleteNotesForeverInFirestore,
+  batchRestoreFromTrashInFirestore,
+  batchTrashNotesInFirestore,
   batchUpdateNotesInFirestore,
   cleanupExpiredTrashInFirestore,
   createNoteInFirestore,
+  deleteAllNotesInFirestore,
   deleteNoteForeverInFirestore,
   emptyTrashInFirestore,
   removeLabelFromNotesInFirestore,
   renameLabelAcrossNotesInFirestore,
   restoreAllTrashInFirestore,
   subscribeToEntitlement,
+  subscribeToKeepTombstones,
   subscribeToNotes,
   updateNoteInFirestore,
 } from './lib/firestoreNotes';
@@ -158,6 +166,13 @@ export default function App() {
   const [sharesMap, setSharesMap] = useState<Record<string, ShareInfo>>({});
   const [attachmentFallbacks, setAttachmentFallbacks] = useState<Record<string, string>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [deletedKeepIds, setDeletedKeepIds] = useState<Set<string>>(new Set());
+
+  // Bulk deletion & selection state
+  const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
+  const [bulkDeleteModalMode, setBulkDeleteModalMode] = useState<BulkDeleteModalMode>('trash_selected');
+  const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ current: number; total: number } | null>(null);
 
   // Editor & modals
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -370,6 +385,13 @@ export default function App() {
       (state) => setFirestoreEntitlement(state)
     );
 
+    const unsubKeepTombstones = subscribeToKeepTombstones(
+      fbUser.uid,
+      (tombstones) => {
+        setDeletedKeepIds(new Set(tombstones.map((t) => t.externalKeepId)));
+      }
+    );
+
     api
       .getBillingStatus()
       .then((access) => setBackendAccess(access))
@@ -457,6 +479,7 @@ export default function App() {
     return () => {
       unsubNotes();
       unsubEntitlement();
+      unsubKeepTombstones();
     };
   }, [fbUser, showToast]);
 
