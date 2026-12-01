@@ -897,11 +897,33 @@ export async function createImageThumbnail(
   });
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
+function readFileAsDataUrl(file: File, timeoutMs = 12_000): Promise<string> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read image file'));
-    reader.onload = () => resolve(String(reader.result));
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        reader.abort();
+      } catch {
+        // Ignore abort failure
+      }
+      reject(new Error('Reading image file timed out'));
+    }, timeoutMs);
+
+    reader.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('Failed to read image file'));
+    };
+    reader.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(String(reader.result));
+    };
     reader.readAsDataURL(file);
   });
 }
@@ -937,9 +959,13 @@ export async function compressImageFile(
   }
 
   return new Promise((resolve, reject) => {
+    let settled = false;
     const img = new Image();
-    img.onerror = () => {
-      // Fallback for formats the browser cannot decode onto Canvas (e.g. HEIC)
+
+    const finishWithFallbackOrError = (reason: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (rawDataUrl.startsWith('data:')) {
         resolve({
           base64: rawDataUrl,
@@ -949,10 +975,21 @@ export async function compressImageFile(
           height: 0,
         });
       } else {
-        reject(new Error('Unsupported or unreadable image format'));
+        reject(new Error(reason));
       }
     };
+
+    const timer = setTimeout(() => {
+      finishWithFallbackOrError('Image decode timed out');
+    }, 12_000);
+
+    img.onerror = () => {
+      finishWithFallbackOrError('Unsupported or unreadable image format');
+    };
     img.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       let width = img.naturalWidth || img.width;
       let height = img.naturalHeight || img.height;
       if (width > maxWidth) {
@@ -1012,11 +1049,33 @@ export async function compressImageFile(
   });
 }
 
-export function blobToBase64(blob: Blob): Promise<string> {
+export function blobToBase64(blob: Blob, timeoutMs = 12_000): Promise<string> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read audio/file blob'));
-    reader.onload = () => resolve(String(reader.result));
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        reader.abort();
+      } catch {
+        // Ignore
+      }
+      reject(new Error('Reading audio/file blob timed out'));
+    }, timeoutMs);
+
+    reader.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('Failed to read audio/file blob'));
+    };
+    reader.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(String(reader.result));
+    };
     reader.readAsDataURL(blob);
   });
 }

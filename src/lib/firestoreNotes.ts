@@ -159,13 +159,36 @@ export function parseDocToNote(
 // Tracks which Firestore database(s) hold each noteId so edits/deletes update all copies
 const noteDbTracker = new Map<string, Set<'android' | 'default'>>();
 
+// Caches whichever Firestore database is confirmed reachable/configured for this client
+// so bulk imports don't burn 15s timeouts repeatedly on a missing/unreachable database.
+let preferredDbKey: 'android' | 'default' | null = null;
+
+export function getPreferredFirestoreDbKey(): 'android' | 'default' | null {
+  return preferredDbKey;
+}
+
+function getOrderedDbTargets(): Array<{ key: 'android' | 'default'; db: Firestore }> {
+  if (preferredDbKey === 'default') {
+    return [
+      { key: 'default', db: defaultDb },
+      { key: 'android', db: androidDb },
+    ];
+  }
+  return [
+    { key: 'android', db: androidDb },
+    { key: 'default', db: defaultDb },
+  ];
+}
+
 function getTargetDbsForNote(noteId: string): Firestore[] {
   const tracked = noteDbTracker.get(noteId);
-  if (!tracked || tracked.size === 0) return [androidDb];
+  if (!tracked || tracked.size === 0) {
+    return preferredDbKey === 'default' ? [defaultDb] : [androidDb];
+  }
   const targets: Firestore[] = [];
   if (tracked.has('android')) targets.push(androidDb);
   if (tracked.has('default')) targets.push(defaultDb);
-  return targets.length > 0 ? targets : [androidDb];
+  return targets.length > 0 ? targets : [preferredDbKey === 'default' ? defaultDb : androidDb];
 }
 
 export function subscribeToNotes(
@@ -220,10 +243,16 @@ export function subscribeToNotes(
       }
       androidReady = true;
       androidErrored = false;
+      if (snapshot.docs.length > 0 || defaultErrored || preferredDbKey === null) {
+        preferredDbKey = 'android';
+      }
       emitMerged();
     },
     (error) => {
       androidErrored = true;
+      if (defaultReady) {
+        preferredDbKey = 'default';
+      }
       if (defaultErrored || defaultReady) {
         try {
           handleFirestoreError(error, OperationType.LIST, path);
@@ -244,10 +273,16 @@ export function subscribeToNotes(
       }
       defaultReady = true;
       defaultErrored = false;
+      if (androidErrored || (snapshot.docs.length > 0 && androidMap.size === 0)) {
+        preferredDbKey = 'default';
+      }
       emitMerged();
     },
     (error) => {
       defaultErrored = true;
+      if (androidReady) {
+        preferredDbKey = 'android';
+      }
       // Only raise error if BOTH Android named DB and (default) DB failed
       if (androidErrored) {
         try {
@@ -502,13 +537,13 @@ export interface BatchUpsertNoteItem {
 }
 
 /**
- * Bulk writes up to 400 notes per Firestore WriteBatch with timeout protection
- * and automatic fallback between androidDb and defaultDb.
+ * Bulk writes up to 400 notes per Firestore WriteBatch with hard timeout protection
+ * and smart cached routing between androidDb and defaultDb.
  */
 export async function batchUpsertNotesInFirestore(
   uid: string,
   items: BatchUpsertNoteItem[],
-  timeoutMs = 15_000
+  timeoutMs = 8_000
 ): Promise<void> {
   if (items.length === 0) return;
   const path = `users/${uid}/notes`;
@@ -532,6 +567,7 @@ export async function batchUpsertNotesInFirestore(
         timeoutMs,
         `Firestore batch upsert (${chunk.length} notes)`
       );
+      preferredDbKey = dbKey;
       for (const entry of chunk) {
         const existing = noteDbTracker.get(entry.id) || new Set<'android' | 'default'>();
         existing.add(dbKey);
@@ -539,11 +575,12 @@ export async function batchUpsertNotesInFirestore(
       }
     };
 
+    const [primary, secondary] = getOrderedDbTargets();
     try {
-      await commitToDb(androidDb, 'android');
+      await commitToDb(primary.db, primary.key);
     } catch (primaryError) {
       try {
-        await commitToDb(defaultDb, 'default');
+        await commitToDb(secondary.db, secondary.key);
       } catch {
         handleFirestoreError(primaryError, OperationType.WRITE, path);
       }
@@ -554,28 +591,31 @@ export async function batchUpsertNotesInFirestore(
 export async function createNoteInFirestore(
   uid: string,
   initial: Partial<Note> & { id?: string } = {},
-  timeoutMs = 15_000
+  timeoutMs = 8_000
 ): Promise<string> {
   const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
   const payload = buildCreateNotePayload(uid, { ...initial, id: noteId });
 
   const runCreate = async () => {
+    const [primary, secondary] = getOrderedDbTargets();
     try {
       await withFirestoreTimeout(
-        setDoc(doc(androidDb, 'users', uid, 'notes', noteId), payload, { merge: true }),
+        setDoc(doc(primary.db, 'users', uid, 'notes', noteId), payload, { merge: true }),
         timeoutMs,
         'Firestore note create'
       );
-      noteDbTracker.set(noteId, new Set(['android']));
+      preferredDbKey = primary.key;
+      noteDbTracker.set(noteId, new Set([primary.key]));
     } catch (primaryError) {
       try {
         await withFirestoreTimeout(
-          setDoc(doc(defaultDb, 'users', uid, 'notes', noteId), payload, { merge: true }),
+          setDoc(doc(secondary.db, 'users', uid, 'notes', noteId), payload, { merge: true }),
           timeoutMs,
           'Firestore fallback note create'
         );
-        noteDbTracker.set(noteId, new Set(['default']));
+        preferredDbKey = secondary.key;
+        noteDbTracker.set(noteId, new Set([secondary.key]));
       } catch {
         handleFirestoreError(primaryError, OperationType.CREATE, path);
       }
@@ -594,7 +634,7 @@ export async function updateNoteInFirestore(
   uid: string,
   noteId: string,
   patch: Partial<Note>,
-  timeoutMs = 15_000
+  timeoutMs = 8_000
 ): Promise<void> {
   const pendingCreate = inFlightNoteCreations.get(noteId);
   if (pendingCreate) {

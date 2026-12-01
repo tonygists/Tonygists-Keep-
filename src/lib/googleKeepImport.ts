@@ -181,12 +181,67 @@ export interface ParsedKeepNote {
   attachments: ParsedKeepAttachment[];
 }
 
+export type KeepImportStageLabel =
+  | 'Scanning eligible notes'
+  | 'Processing note'
+  | 'Saving note'
+  | 'Retrying note'
+  | 'Recovering stalled worker'
+  | 'Importing attachments'
+  | 'Finalizing import'
+  | 'Completed'
+  | 'Paused';
+
+export interface KeepImportLogEntry {
+  timestamp: number;
+  level: 'info' | 'warning' | 'error' | 'success';
+  stage: KeepImportStageLabel;
+  message: string;
+  externalKeepId?: string;
+}
+
+export interface KeepBackgroundAttachmentsStatus {
+  running: boolean;
+  total: number;
+  completed: number;
+  failed: number;
+  remaining: number;
+  progressPct: number;
+  currentFilename: string;
+  interrupted: boolean;
+}
+
+export interface KeepBackgroundAttachmentsResult {
+  total: number;
+  completed: number;
+  failed: number;
+  interrupted: boolean;
+  failedAttachmentExternalIds: string[];
+  errors: string[];
+}
+
+export interface KeepImportTimeoutConfig {
+  /** Hard per-batch timeout in ms (default 9000ms) */
+  batchTaskTimeoutMs?: number;
+  /** Hard per-note timeout in ms (default 8500ms) */
+  noteTaskTimeoutMs?: number;
+  /** Hard per-attachment timeout in ms (default 25000ms) */
+  attachmentTaskTimeoutMs?: number;
+  /** Watchdog polling cadence in ms (default 2000ms) */
+  watchdogIntervalMs?: number;
+  /** Watchdog global stall threshold in ms (default 15000ms) */
+  stallThresholdMs?: number;
+  /** Base retry backoff delay in ms (default 250ms) */
+  retryBaseDelayMs?: number;
+}
+
 export interface KeepImportProgress {
   phase:
     | 'fetching'
     | 'parsing'
     | 'preparing'
     | 'importing_notes'
+    | 'retrying_notes'
     | 'processing_attachments'
     | 'done'
     | 'interrupted';
@@ -195,6 +250,10 @@ export interface KeepImportProgress {
   totalEligible: number;
   completedEligible: number;
   remainingEligible: number;
+  pendingCount: number;
+  retryingCount: number;
+  stalledRecoveries: number;
+  activeWorkers: number;
   /** Alias for completedEligible */
   current: number;
   /** Alias for totalEligible */
@@ -209,10 +268,12 @@ export interface KeepImportProgress {
   attachmentsCompleted: number;
   attachmentsFailed: number;
   attachmentsRemaining: number;
+  attachmentsInBackground: boolean;
   notesProgressPct: number;
   attachmentsProgressPct: number;
   progressPct: number;
   concurrency: number;
+  stageStatus: KeepImportStageLabel;
   currentStage: string;
   currentTitle: string;
 }
@@ -229,9 +290,11 @@ export interface KeepImportResult {
   intraBatchSkipped: number;
   invalidSkipped: number;
   failedCount: number;
+  stalledRecoveries: number;
   attachmentsTotal: number;
   attachmentsCompleted: number;
   attachmentsFailed: number;
+  attachmentsInBackground: boolean;
   interrupted: boolean;
   completedExternalIds: string[];
   remainingExternalIds: string[];
@@ -239,7 +302,10 @@ export interface KeepImportResult {
   failedAttachmentExternalIds: string[];
   discoveredLabels: string[];
   errors: string[];
+  importLogs: KeepImportLogEntry[];
   durationMs: number;
+  /** Resolves when detached background attachment uploads settle */
+  attachmentsPromise?: Promise<KeepBackgroundAttachmentsResult>;
 }
 
 export interface KeepImportCheckpoint {
@@ -1585,26 +1651,219 @@ async function retryWithBackoff<T>(
   throw lastError;
 }
 
-async function runConcurrentPool<T>(
-  items: T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<void>,
-  signal?: AbortSignal
-): Promise<void> {
-  if (items.length === 0) return;
-  const limit = Math.max(1, Math.min(concurrency, items.length));
-  let cursor = 0;
+interface SelfRecoveringQueueOptions<T> {
+  items: T[];
+  concurrency: number;
+  taskTimeoutMs: number;
+  watchdogIntervalMs: number;
+  stallThresholdMs: number;
+  signal?: AbortSignal;
+  getLabel?: (item: T) => string;
+  runTask: (item: T, workerSignal: AbortSignal) => Promise<void>;
+  onTaskStalled?: (item: T, reason: string, isTimeout: boolean) => void;
+  onActiveWorkersChange?: (activeCount: number) => void;
+  onWatchdogRecovery?: (recoveredCount: number, reason: string) => void;
+}
 
-  const workers = Array.from({ length: limit }, async () => {
-    while (true) {
-      if (signal?.aborted) break;
-      const nextIdx = cursor++;
-      if (nextIdx >= items.length) break;
-      await worker(items[nextIdx], nextIdx);
+/**
+ * Self-recovering concurrent worker queue with hard per-task deadlines and an active watchdog.
+ * Guarantees forward progress even if an inner Promise hangs, stalls, or crashes silently:
+ * hung worker slots are force-released, reported to onTaskStalled, and immediately replaced.
+ */
+async function runSelfRecoveringQueue<T>(opts: SelfRecoveringQueueOptions<T>): Promise<void> {
+  const {
+    items,
+    concurrency,
+    taskTimeoutMs,
+    watchdogIntervalMs,
+    stallThresholdMs,
+    signal,
+    getLabel,
+    runTask,
+    onTaskStalled,
+    onActiveWorkersChange,
+    onWatchdogRecovery,
+  } = opts;
+
+  if (items.length === 0 || signal?.aborted) return;
+
+  const workerLimit = Math.max(1, Math.min(8, concurrency, items.length));
+  const pending = [...items];
+
+  interface ActiveSlot {
+    id: number;
+    item: T;
+    startedAt: number;
+    deadlineAt: number;
+    controller: AbortController;
+    settled: boolean;
+  }
+
+  const activeSlots = new Map<number, ActiveSlot>();
+  let nextSlotId = 1;
+  let lastProgressAt = Date.now();
+  let finished = false;
+  let watchdogTimer: ReturnType<typeof setInterval> | undefined;
+  let abortListener: (() => void) | undefined;
+
+  await new Promise<void>((resolve) => {
+    const cleanupAndResolve = () => {
+      if (finished) return;
+      finished = true;
+      if (watchdogTimer !== undefined) clearInterval(watchdogTimer);
+      if (signal && abortListener) signal.removeEventListener('abort', abortListener);
+      onActiveWorkersChange?.(0);
+      resolve();
+    };
+
+    const forceReleaseSlot = (slot: ActiveSlot, reason: string, triggerRecoveryHook: boolean) => {
+      if (slot.settled) return;
+      slot.settled = true;
+      activeSlots.delete(slot.id);
+      try {
+        slot.controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      lastProgressAt = Date.now();
+      onActiveWorkersChange?.(activeSlots.size);
+      if (triggerRecoveryHook) {
+        onTaskStalled?.(slot.item, reason, true);
+      }
+    };
+
+    const launchWorker = (item: T) => {
+      if (finished || signal?.aborted) return;
+      const slotId = nextSlotId++;
+      const now = Date.now();
+      const slotController = new AbortController();
+      const slot: ActiveSlot = {
+        id: slotId,
+        item,
+        startedAt: now,
+        deadlineAt: now + Math.max(200, taskTimeoutMs),
+        controller: slotController,
+        settled: false,
+      };
+      activeSlots.set(slotId, slot);
+      onActiveWorkersChange?.(activeSlots.size);
+
+      // Run task raced cleanly against hard slot timeout & abort signal
+      Promise.race([
+        Promise.resolve().then(() => runTask(item, slotController.signal)),
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => {
+            const err: any = new Error(
+              `${getLabel ? getLabel(item) : 'Task'} exceeded ${Math.round(taskTimeoutMs / 1000)}s hard timeout`
+            );
+            err.isTimeout = true;
+            reject(err);
+          }, Math.max(200, taskTimeoutMs));
+          slotController.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+        }),
+      ])
+        .then(() => {
+          if (slot.settled) return;
+          slot.settled = true;
+          activeSlots.delete(slotId);
+          lastProgressAt = Date.now();
+          onActiveWorkersChange?.(activeSlots.size);
+          pump();
+        })
+        .catch((err) => {
+          if (slot.settled) return;
+          slot.settled = true;
+          activeSlots.delete(slotId);
+          lastProgressAt = Date.now();
+          onActiveWorkersChange?.(activeSlots.size);
+          if (!signal?.aborted) {
+            const timedOut = Boolean(err?.isTimeout || err?.code === 'deadline-exceeded' || /timed out|timeout/i.test(String(err?.message || '')));
+            onTaskStalled?.(
+              item,
+              err?.message || 'Worker task failed unexpectedly',
+              timedOut
+            );
+          }
+          pump();
+        });
+    };
+
+    const pump = () => {
+      if (finished) return;
+      if (signal?.aborted) {
+        for (const slot of Array.from(activeSlots.values())) {
+          forceReleaseSlot(slot, 'Cancelled by user', false);
+        }
+        cleanupAndResolve();
+        return;
+      }
+
+      while (activeSlots.size < workerLimit && pending.length > 0) {
+        const nextItem = pending.shift();
+        if (nextItem !== undefined) {
+          launchWorker(nextItem);
+        }
+      }
+
+      if (pending.length === 0 && activeSlots.size === 0) {
+        cleanupAndResolve();
+      }
+    };
+
+    watchdogTimer = setInterval(() => {
+      if (finished) return;
+      if (signal?.aborted) {
+        pump();
+        return;
+      }
+
+      const now = Date.now();
+      let recoveredInSweep = 0;
+      let sweepReason = '';
+
+      // 1. Evict any worker slot whose hard deadline elapsed without settling
+      for (const slot of Array.from(activeSlots.values())) {
+        if (!slot.settled && now >= slot.deadlineAt + 150) {
+          sweepReason = `Worker timed out on ${getLabel ? getLabel(slot.item) : 'task'}`;
+          forceReleaseSlot(slot, sweepReason, true);
+          recoveredInSweep++;
+        }
+      }
+
+      // 2. Global stall detector: if workers have been completely idle without progress for >= stallThresholdMs,
+      // forcibly recover the oldest active worker so the queue resumes immediately.
+      if (
+        recoveredInSweep === 0 &&
+        activeSlots.size > 0 &&
+        now - lastProgressAt >= Math.max(500, stallThresholdMs)
+      ) {
+        const oldest = Array.from(activeSlots.values()).sort(
+          (a, b) => a.startedAt - b.startedAt
+        )[0];
+        if (oldest && !oldest.settled) {
+          sweepReason = `Stalled import watchdog recovered ${getLabel ? getLabel(oldest.item) : 'task'} after ${Math.round((now - oldest.startedAt) / 1000)}s`;
+          forceReleaseSlot(oldest, sweepReason, true);
+          recoveredInSweep++;
+        }
+      }
+
+      if (recoveredInSweep > 0) {
+        onWatchdogRecovery?.(recoveredInSweep, sweepReason);
+        pump();
+      } else if (pending.length === 0 && activeSlots.size === 0) {
+        cleanupAndResolve();
+      }
+    }, Math.max(150, watchdogIntervalMs));
+
+    if (signal) {
+      abortListener = () => {
+        pump();
+      };
+      signal.addEventListener('abort', abortListener, { once: true });
     }
-  });
 
-  await Promise.all(workers);
+    pump();
+  });
 }
 
 async function defaultUploadKeepAttachment(params: {
@@ -1618,7 +1877,7 @@ async function defaultUploadKeepAttachment(params: {
   const { noteId, attachment, signal, onRegisterFallback } = params;
   const rawBlob = await withPromiseTimeout(
     attachment.loadBlob(),
-    25_000,
+    15_000,
     `Loading "${attachment.filename}"`,
     signal
   );
@@ -1632,7 +1891,7 @@ async function defaultUploadKeepAttachment(params: {
     });
     const compressed = await withPromiseTimeout(
       compressImageFile(file),
-      20_000,
+      14_000,
       `Compressing "${attachment.filename}"`,
       signal
     );
@@ -1650,7 +1909,7 @@ async function defaultUploadKeepAttachment(params: {
         height: compressed.height,
         sourcePlatform: 'web',
       }),
-      35_000,
+      22_000,
       `Uploading "${attachment.filename}"`,
       signal
     );
@@ -1672,7 +1931,7 @@ async function defaultUploadKeepAttachment(params: {
   }
   const base64Data = await withPromiseTimeout(
     blobToBase64(rawBlob),
-    15_000,
+    12_000,
     `Encoding "${attachment.filename}"`,
     signal
   );
@@ -1691,7 +1950,7 @@ async function defaultUploadKeepAttachment(params: {
       base64Data,
       sourcePlatform: 'web',
     }),
-    35_000,
+    22_000,
     `Uploading "${attachment.filename}"`,
     signal
   );
@@ -1713,6 +1972,7 @@ export async function importParsedKeepNotes(options: {
   concurrency?: number;
   batchSize?: number;
   attachmentConcurrency?: number;
+  timeouts?: KeepImportTimeoutConfig;
   signal?: AbortSignal;
   attachmentSignal?: AbortSignal;
   onProgress?: (progress: KeepImportProgress) => void;
@@ -1726,6 +1986,8 @@ export async function importParsedKeepNotes(options: {
     failedCount: number;
     attachmentsTotal: number;
   }) => void;
+  onAttachmentsProgress?: (status: KeepBackgroundAttachmentsStatus) => void;
+  onAttachmentsComplete?: (result: KeepBackgroundAttachmentsResult) => void;
   onRegisterFallback?: (primary: string, fallback: string) => void;
   adapters?: KeepImportAdapters;
 }): Promise<KeepImportResult> {
@@ -1737,21 +1999,31 @@ export async function importParsedKeepNotes(options: {
     reimportMode = 'skip_existing',
     onlyExternalIds,
     skipCompletedExternalIds,
-    concurrency = 5,
-    batchSize = 10,
+    concurrency = 8,
+    batchSize = 5,
     attachmentConcurrency = 3,
+    timeouts,
     signal,
     attachmentSignal,
     onProgress,
     onNotesPhaseComplete,
+    onAttachmentsProgress,
+    onAttachmentsComplete,
     onRegisterFallback,
     adapters,
   } = options;
 
   const startedAt = Date.now();
-  const workerConcurrency = Math.max(1, Math.min(10, Math.round(concurrency)));
-  const chunkBatchSize = Math.max(1, Math.min(50, Math.round(batchSize)));
+  const workerConcurrency = Math.max(1, Math.min(8, Math.round(concurrency)));
+  const chunkBatchSize = Math.max(1, Math.min(25, Math.round(batchSize)));
   const mediaConcurrency = Math.max(1, Math.min(6, Math.round(attachmentConcurrency)));
+
+  const batchTaskTimeoutMs = timeouts?.batchTaskTimeoutMs ?? 9_000;
+  const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 8_500;
+  const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 25_000;
+  const watchdogIntervalMs = timeouts?.watchdogIntervalMs ?? 2_000;
+  const stallThresholdMs = timeouts?.stallThresholdMs ?? 15_000;
+  const retryBaseDelayMs = timeouts?.retryBaseDelayMs ?? 250;
 
   const persistBatch = adapters?.persistBatch || batchUpsertNotesInFirestore;
   const persistSingleCreate = adapters?.persistSingleCreate || createNoteInFirestore;
@@ -1770,7 +2042,6 @@ export async function importParsedKeepNotes(options: {
     }
   }
 
-  // Step 1: Pre-classify every discovered note upfront for mathematically accurate progress
   interface EligibleEntry {
     item: ParsedKeepNote;
     existingMatch: Note | null;
@@ -1778,6 +2049,32 @@ export async function importParsedKeepNotes(options: {
     displayTitle: string;
   }
 
+  const importLogs: KeepImportLogEntry[] = [];
+  const pushLog = (
+    level: KeepImportLogEntry['level'],
+    stage: KeepImportStageLabel,
+    message: string,
+    externalKeepId?: string
+  ) => {
+    if (importLogs.length >= 300) {
+      importLogs.shift();
+    }
+    importLogs.push({
+      timestamp: Date.now(),
+      level,
+      stage,
+      message,
+      externalKeepId,
+    });
+  };
+
+  pushLog(
+    'info',
+    'Scanning eligible notes',
+    `Inspecting ${parsedNotes.length} discovered Keep entries.`
+  );
+
+  // Step 1: Pre-classify every discovered note upfront for mathematically accurate counters
   const totalDiscovered = parsedNotes.length;
   const seenInBatch = new Set<string>();
   const eligibleEntries: EligibleEntry[] = [];
@@ -1790,6 +2087,7 @@ export async function importParsedKeepNotes(options: {
     const item = parsedNotes[i];
     if (!item || !item.externalKeepId) {
       invalidSkipped++;
+      pushLog('warning', 'Scanning eligible notes', `Skipped entry #${i + 1} (missing identifier).`);
       continue;
     }
 
@@ -1800,6 +2098,12 @@ export async function importParsedKeepNotes(options: {
       item.attachments.length > 0;
     if (!hasContent) {
       invalidSkipped++;
+      pushLog(
+        'info',
+        'Scanning eligible notes',
+        `Skipped empty Keep note (${item.externalKeepId}).`,
+        item.externalKeepId
+      );
       continue;
     }
 
@@ -1849,15 +2153,17 @@ export async function importParsedKeepNotes(options: {
   let importedCount = 0;
   let updatedCount = 0;
   let failedCount = 0;
+  let stalledRecoveries = 0;
+  let activeWorkersCount = 0;
   let attachmentsTotal = plannedAttachmentsTotal;
   let attachmentsCompleted = 0;
   let attachmentsFailed = 0;
 
+  const settledExternalIds = new Set<string>();
   const completedExternalIds = new Set<string>(
     skipCompletedExternalIds ? Array.from(skipCompletedExternalIds) : []
   );
   const failedExternalIdsSet = new Set<string>();
-  const failedAttachmentExternalIdsSet = new Set<string>();
   const discoveredLabelsSet = new Set<string>();
   const errors: string[] = [];
   const methodForCheckpoint: 'google_keep_api' | 'google_takeout' =
@@ -1868,15 +2174,27 @@ export async function importParsedKeepNotes(options: {
     externalKeepId: string;
     displayTitle: string;
     attachment: ParsedKeepAttachment;
-    existingImageUris: string[];
-    existingAudioUris: string[];
   }
 
   const attachmentTasks: AttachmentTask[] = [];
+  const retryQueue: EligibleEntry[] = [];
+  const retryEnqueuedIds = new Set<string>();
   let lastEmitAt = 0;
+
+  const enqueueRetry = (entry: EligibleEntry) => {
+    if (
+      settledExternalIds.has(entry.item.externalKeepId) ||
+      retryEnqueuedIds.has(entry.item.externalKeepId)
+    ) {
+      return;
+    }
+    retryEnqueuedIds.add(entry.item.externalKeepId);
+    retryQueue.push(entry);
+  };
 
   const emitProgress = (
     phase: KeepImportProgress['phase'],
+    stageStatus: KeepImportStageLabel,
     currentStage: string,
     currentTitle: string,
     force = false
@@ -1891,9 +2209,9 @@ export async function importParsedKeepNotes(options: {
     const notesProgressPct =
       totalEligible === 0
         ? 100
-        : phase === 'importing_notes' || phase === 'preparing'
-          ? Math.min(99, Math.round((completedEligible / totalEligible) * 100))
-          : 100;
+        : phase === 'done'
+          ? 100
+          : Math.min(99, Math.round((completedEligible / totalEligible) * 100));
 
     const attachmentsHandled = Math.min(
       attachmentsTotal,
@@ -1903,20 +2221,22 @@ export async function importParsedKeepNotes(options: {
     const attachmentsProgressPct =
       attachmentsTotal === 0
         ? 100
-        : phase === 'done'
+        : attachmentsHandled >= attachmentsTotal
           ? 100
           : Math.min(99, Math.round((attachmentsHandled / attachmentsTotal) * 100));
 
-    const totalWorkUnits = totalEligible + attachmentsTotal;
-    const completedWorkUnits = completedEligible + attachmentsHandled;
-    let progressPct = 0;
-    if (phase === 'done') {
-      progressPct = 100;
-    } else if (totalWorkUnits === 0) {
-      progressPct = phase === 'interrupted' ? 0 : 100;
-    } else {
-      progressPct = Math.min(99, Math.round((completedWorkUnits / totalWorkUnits) * 100));
-    }
+    // Main import bar reaches 100% as soon as all eligible notes settle; attachments run asynchronously in background
+    const progressPct =
+      phase === 'done'
+        ? 100
+        : totalEligible === 0
+          ? phase === 'interrupted'
+            ? 0
+            : 100
+          : Math.min(99, Math.round((completedEligible / totalEligible) * 100));
+
+    const pendingCount =
+      phase === 'done' || phase === 'interrupted' ? 0 : retryQueue.length;
 
     onProgress({
       phase,
@@ -1925,6 +2245,10 @@ export async function importParsedKeepNotes(options: {
       totalEligible,
       completedEligible,
       remainingEligible,
+      pendingCount,
+      retryingCount: phase === 'retrying_notes' ? retryQueue.length : 0,
+      stalledRecoveries,
+      activeWorkers: activeWorkersCount,
       current: completedEligible,
       total: totalEligible,
       importedCount,
@@ -1937,10 +2261,12 @@ export async function importParsedKeepNotes(options: {
       attachmentsCompleted,
       attachmentsFailed,
       attachmentsRemaining,
+      attachmentsInBackground: attachmentTasks.length > 0 && phase === 'done',
       notesProgressPct,
       attachmentsProgressPct,
       progressPct,
       concurrency: workerConcurrency,
+      stageStatus,
       currentStage,
       currentTitle,
     });
@@ -1948,28 +2274,30 @@ export async function importParsedKeepNotes(options: {
 
   emitProgress(
     'preparing',
-    'Preparing concurrent import...',
-    totalEligible > 0 ? `${totalEligible} notes queued` : 'Checking notes...',
+    'Scanning eligible notes',
+    totalEligible > 0
+      ? `Queued ${totalEligible} note${totalEligible === 1 ? '' : 's'} across ${Math.min(workerConcurrency, Math.max(1, totalEligible))} workers`
+      : 'All notes already imported',
+    totalEligible > 0 ? `${totalEligible} notes queued` : '0 remaining',
     true
   );
 
-  // Build batch chunks so Phase 1 commits notes rapidly via Firestore WriteBatch workers
-  const batchChunks: EligibleEntry[][] = [];
-  for (let i = 0; i < eligibleEntries.length; i += chunkBatchSize) {
-    batchChunks.push(eligibleEntries.slice(i, i + chunkBatchSize));
-  }
-
   const recordNoteSuccess = (entry: EligibleEntry, now: number) => {
+    const extId = entry.item.externalKeepId;
+    if (settledExternalIds.has(extId)) return;
+    settledExternalIds.add(extId);
+    retryEnqueuedIds.delete(extId);
+
     const { item, existingMatch, targetNoteId, displayTitle } = entry;
     for (const lbl of item.labels) {
       discoveredLabelsSet.add(lbl);
     }
-    completedExternalIds.add(item.externalKeepId);
+    completedExternalIds.add(extId);
 
     const existingImageUris = existingMatch ? [...existingMatch.imageUris] : [];
     const existingAudioUris = existingMatch ? [...existingMatch.audioUris] : [];
 
-    existingImportedByExternalId.set(item.externalKeepId, {
+    existingImportedByExternalId.set(extId, {
       id: targetNoteId,
       userId: uid,
       title: item.title,
@@ -1988,7 +2316,7 @@ export async function importParsedKeepNotes(options: {
       createdAt: existingMatch?.createdAt ?? item.createdAt,
       updatedAt: item.updatedAt,
       importSource: 'google_keep',
-      externalKeepId: item.externalKeepId,
+      externalKeepId: extId,
       importedAt: existingMatch?.importedAt ?? now,
       lastSyncedAt: now,
       importedFromEmail: userEmail,
@@ -2001,22 +2329,31 @@ export async function importParsedKeepNotes(options: {
       importedCount++;
     }
 
-    // Enqueue Priority 3 & 4 attachments separately so they NEVER block saving note text
+    // Queue attachments separately so they NEVER block note completion
     if (!existingMatch && item.attachments.length > 0) {
       for (const att of item.attachments) {
         attachmentTasks.push({
           noteId: targetNoteId,
-          externalKeepId: item.externalKeepId,
+          externalKeepId: extId,
           displayTitle,
           attachment: att,
-          existingImageUris,
-          existingAudioUris,
         });
       }
     } else if (existingMatch && item.attachments.length > 0) {
-      // Updating existing imported note without re-uploading attachments unless missing
       attachmentsTotal = Math.max(0, attachmentsTotal - item.attachments.length);
     }
+  };
+
+  const recordNoteFailure = (entry: EligibleEntry, reason: string) => {
+    const extId = entry.item.externalKeepId;
+    if (settledExternalIds.has(extId)) return;
+    settledExternalIds.add(extId);
+    failedCount++;
+    failedExternalIdsSet.add(extId);
+    attachmentsTotal = Math.max(0, attachmentsTotal - entry.item.attachments.length);
+    const msg = `"${entry.displayTitle}": ${reason}`;
+    errors.push(msg);
+    pushLog('error', 'Retrying note', msg, extId);
   };
 
   const toBatchItem = (entry: EligibleEntry, now: number): BatchUpsertNoteItem => {
@@ -2068,111 +2405,263 @@ export async function importParsedKeepNotes(options: {
     };
   };
 
-  // Phase 1: Parallel Firestore batch note workers (saves Priority 1 & 2 content immediately)
-  if (batchChunks.length > 0) {
+  const persistCheckpointNow = () => {
+    saveKeepImportCheckpoint(uid, {
+      uid,
+      method: methodForCheckpoint,
+      reimportMode,
+      totalDiscovered,
+      completedExternalIds: Array.from(completedExternalIds),
+      failedExternalIds: Array.from(failedExternalIdsSet),
+      updatedAt: Date.now(),
+    });
+  };
+
+  // Phase 1: Self-recovering concurrent batch queue (NO inline retry stalls — failed/slow chunks split to retryQueue immediately)
+  if (eligibleEntries.length > 0 && !signal?.aborted) {
+    const batchChunks: EligibleEntry[][] = [];
+    for (let i = 0; i < eligibleEntries.length; i += chunkBatchSize) {
+      batchChunks.push(eligibleEntries.slice(i, i + chunkBatchSize));
+    }
+
     emitProgress(
       'importing_notes',
+      'Saving note',
       `Saving notes concurrently (${workerConcurrency} workers)...`,
-      eligibleEntries[0]?.displayTitle || 'Importing notes...',
+      eligibleEntries[0]?.displayTitle || 'Saving notes...',
       true
     );
 
-    await runConcurrentPool(
-      batchChunks,
-      workerConcurrency,
-      async (chunk) => {
-        if (signal?.aborted) return;
+    await runSelfRecoveringQueue<EligibleEntry[]>({
+      items: batchChunks,
+      concurrency: workerConcurrency,
+      taskTimeoutMs: batchTaskTimeoutMs,
+      watchdogIntervalMs,
+      stallThresholdMs,
+      signal,
+      getLabel: (chunk) => chunk[0]?.displayTitle || `${chunk.length} notes`,
+      onActiveWorkersChange: (count) => {
+        activeWorkersCount = count;
+      },
+      runTask: async (chunk, workerSignal) => {
+        if (signal?.aborted || workerSignal.aborted) return;
         const now = Date.now();
         const batchPayload = chunk.map((e) => toBatchItem(e, now));
         const chunkLastTitle = chunk[chunk.length - 1]?.displayTitle || 'Notes batch';
 
-        try {
-          await retryWithBackoff(
-            () => persistBatch(uid, batchPayload, 15_000),
-            { maxAttempts: 2, baseDelayMs: 300, signal }
-          );
-          for (const entry of chunk) {
-            recordNoteSuccess(entry, now);
-          }
+        emitProgress(
+          'importing_notes',
+          'Processing note',
+          `Processing notes (${workerConcurrency} workers)...`,
+          chunk[0]?.displayTitle || chunkLastTitle
+        );
+
+        await withPromiseTimeout(
+          persistBatch(uid, batchPayload, batchTaskTimeoutMs),
+          batchTaskTimeoutMs,
+          `Saving batch (${chunk.length} notes)`,
+          workerSignal
+        );
+
+        if (signal?.aborted || workerSignal.aborted) return;
+
+        for (const entry of chunk) {
+          recordNoteSuccess(entry, now);
+        }
+        persistCheckpointNow();
+
+        emitProgress(
+          'importing_notes',
+          'Saving note',
+          `Saving notes concurrently (${Math.max(1, activeWorkersCount)} active workers)...`,
+          chunkLastTitle
+        );
+      },
+      onTaskStalled: (chunk, reason, isTimeout) => {
+        if (signal?.aborted) return;
+        for (const entry of chunk) {
+          enqueueRetry(entry);
+        }
+        if (isTimeout) {
+          stalledRecoveries++;
           emitProgress(
             'importing_notes',
-            `Saving notes concurrently (${workerConcurrency} workers)...`,
-            chunkLastTitle
-          );
-        } catch (batchErr: any) {
-          if (signal?.aborted || isAbortLikeError(batchErr)) return;
-
-          // Isolate failure: fall back to concurrent single-note writes for this small chunk
-          await runConcurrentPool(
-            chunk,
-            workerConcurrency,
-            async (entry) => {
-              if (signal?.aborted) return;
-              const entryNow = Date.now();
-              const singleItem = toBatchItem(entry, entryNow);
-              try {
-                await retryWithBackoff(
-                  async () => {
-                    if (singleItem.mode === 'create') {
-                      await persistSingleCreate(
-                        uid,
-                        { ...singleItem.data, id: singleItem.id },
-                        10_000
-                      );
-                    } else {
-                      await persistSingleUpdate(uid, singleItem.id, singleItem.data, 10_000);
-                    }
-                  },
-                  { maxAttempts: 2, baseDelayMs: 250, signal }
-                );
-                recordNoteSuccess(entry, entryNow);
-              } catch (singleErr: any) {
-                if (signal?.aborted || isAbortLikeError(singleErr)) return;
-                failedCount++;
-                failedExternalIdsSet.add(entry.item.externalKeepId);
-                attachmentsTotal = Math.max(
-                  0,
-                  attachmentsTotal - entry.item.attachments.length
-                );
-                errors.push(
-                  `"${entry.displayTitle}": ${singleErr?.message || 'Failed to save note'}`
-                );
-              }
-              emitProgress(
-                'importing_notes',
-                `Saving notes concurrently (${workerConcurrency} workers)...`,
-                entry.displayTitle
-              );
-            },
-            signal
+            'Recovering stalled worker',
+            'Recovering stalled worker and deferring slow notes...',
+            reason,
+            true
           );
         }
-
-        // Persist lightweight checkpoint so interrupted runs resume accurately
-        saveKeepImportCheckpoint(uid, {
-          uid,
-          method: methodForCheckpoint,
-          reimportMode,
-          totalDiscovered,
-          completedExternalIds: Array.from(completedExternalIds),
-          failedExternalIds: Array.from(failedExternalIdsSet),
-          updatedAt: Date.now(),
-        });
-
-        // Yield cleanly to keep mobile UI/Cancel button responsive
-        await new Promise((r) => setTimeout(r, 0));
+        pushLog(
+          'warning',
+          'Recovering stalled worker',
+          `Re-queued ${chunk.length} note${chunk.length === 1 ? '' : 's'} for isolated retry (${reason}).`
+        );
       },
-      signal
-    );
+      onWatchdogRecovery: (_recoveredCount, reason) => {
+        emitProgress(
+          'importing_notes',
+          'Recovering stalled worker',
+          'Recovering stalled worker and resuming queue...',
+          reason,
+          true
+        );
+      },
+    });
   }
 
-  let interrupted = Boolean(signal?.aborted);
-  const completedCountAfterPhase1 = importedCount + updatedCount + failedCount;
-  if (completedCountAfterPhase1 < totalEligible && signal?.aborted) {
-    interrupted = true;
+  // Phase 1B: Isolated non-blocking Retry Queue (processes problematic/slow notes 1-by-1 with hard 8-10s timeout)
+  if (retryQueue.length > 0 && !signal?.aborted) {
+    const itemsToRetry = retryQueue.splice(0, retryQueue.length);
+    pushLog(
+      'info',
+      'Retrying note',
+      `Retrying ${itemsToRetry.length} deferred note${itemsToRetry.length === 1 ? '' : 's'} individually.`
+    );
+
+    emitProgress(
+      'retrying_notes',
+      'Retrying note',
+      `Retrying ${itemsToRetry.length} deferred note${itemsToRetry.length === 1 ? '' : 's'}...`,
+      itemsToRetry[0]?.displayTitle || 'Retrying note...',
+      true
+    );
+
+    await runSelfRecoveringQueue<EligibleEntry>({
+      items: itemsToRetry,
+      concurrency: workerConcurrency,
+      taskTimeoutMs: noteTaskTimeoutMs * 2 + retryBaseDelayMs * 2,
+      watchdogIntervalMs,
+      stallThresholdMs,
+      signal,
+      getLabel: (entry) => entry.displayTitle,
+      onActiveWorkersChange: (count) => {
+        activeWorkersCount = count;
+      },
+      runTask: async (entry, workerSignal) => {
+        if (signal?.aborted || workerSignal.aborted) return;
+        let lastErr: any = null;
+
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          if (signal?.aborted || workerSignal.aborted) return;
+          const entryNow = Date.now();
+          const singleItem = toBatchItem(entry, entryNow);
+
+          emitProgress(
+            'retrying_notes',
+            'Retrying note',
+            `Retrying note (attempt ${attempt}/2)...`,
+            entry.displayTitle
+          );
+
+          try {
+            await withPromiseTimeout<unknown>(
+              singleItem.mode === 'create'
+                ? persistSingleCreate(
+                    uid,
+                    { ...singleItem.data, id: singleItem.id },
+                    noteTaskTimeoutMs
+                  )
+                : persistSingleUpdate(uid, singleItem.id, singleItem.data, noteTaskTimeoutMs),
+              noteTaskTimeoutMs,
+              `Saving "${entry.displayTitle}"`,
+              workerSignal
+            );
+
+            if (signal?.aborted || workerSignal.aborted) return;
+            recordNoteSuccess(entry, entryNow);
+            persistCheckpointNow();
+            emitProgress(
+              'retrying_notes',
+              'Saving note',
+              `Saved retried note`,
+              entry.displayTitle
+            );
+            return;
+          } catch (err: any) {
+            if (signal?.aborted || workerSignal.aborted || isAbortLikeError(err)) return;
+            lastErr = err;
+            const code = String(err?.code || '');
+            const status = Number(err?.status || 0);
+            if (
+              code === 'permission-denied' ||
+              code === 'unauthenticated' ||
+              status === 401 ||
+              status === 403
+            ) {
+              break;
+            }
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, retryBaseDelayMs));
+            }
+          }
+        }
+
+        recordNoteFailure(entry, lastErr?.message || 'Failed to save note after retry');
+        persistCheckpointNow();
+        emitProgress(
+          'retrying_notes',
+          'Retrying note',
+          `Retrying remaining deferred notes...`,
+          entry.displayTitle
+        );
+      },
+      onTaskStalled: (entry, reason, isTimeout) => {
+        if (signal?.aborted) return;
+        if (isTimeout) stalledRecoveries++;
+        recordNoteFailure(entry, reason);
+        persistCheckpointNow();
+      },
+      onWatchdogRecovery: (_recoveredCount, reason) => {
+        emitProgress(
+          'retrying_notes',
+          'Recovering stalled worker',
+          'Recovering stalled retry worker...',
+          reason,
+          true
+        );
+      },
+    });
   }
+
+  // Reconcile any leftover un-settled items if aborted cleanly
+  const interrupted = Boolean(signal?.aborted);
+  const remainingExternalIds = eligibleEntries
+    .filter(
+      (e) =>
+        !completedExternalIds.has(e.item.externalKeepId) &&
+        !failedExternalIdsSet.has(e.item.externalKeepId)
+    )
+    .map((e) => e.item.externalKeepId);
+
+  if (!interrupted && remainingExternalIds.length === 0) {
+    saveKeepImportCheckpoint(uid, null);
+  } else {
+    persistCheckpointNow();
+  }
+
+  emitProgress(
+    interrupted ? 'interrupted' : 'done',
+    interrupted
+      ? 'Paused'
+      : attachmentTasks.length > 0
+        ? 'Finalizing import'
+        : 'Completed',
+    interrupted
+      ? 'Import paused safely. Your imported notes have been saved.'
+      : attachmentTasks.length > 0
+        ? 'Notes imported! Processing attachments in background...'
+        : 'Google Keep Import Completed!',
+    '',
+    true
+  );
 
   if (!interrupted) {
+    pushLog(
+      'success',
+      'Completed',
+      `Main notes queue finished: ${importedCount} imported, ${updatedCount} updated, ${skippedDuplicates} skipped, ${failedCount} failed, 0 remaining.`
+    );
     onNotesPhaseComplete?.({
       totalDiscovered,
       alreadyImportedCount,
@@ -2183,26 +2672,50 @@ export async function importParsedKeepNotes(options: {
       failedCount,
       attachmentsTotal,
     });
+  } else {
+    pushLog(
+      'warning',
+      'Paused',
+      `Import paused with ${remainingExternalIds.length} remaining eligible notes saved in checkpoint.`
+    );
   }
 
-  // Phase 2: Separate non-blocking background attachment worker queue (Priority 3 & 4)
-  if (!interrupted && attachmentTasks.length > 0) {
-    attachmentsTotal = attachmentTasks.length;
-    emitProgress(
-      'processing_attachments',
-      `Processing ${attachmentTasks.length} attachments in background...`,
-      attachmentTasks[0]?.attachment.filename || 'Uploading attachment...',
-      true
-    );
+  // Phase 2: Detached Background Attachment Runner (NEVER blocks 100% notes completion!)
+  let attachmentsPromise: Promise<KeepBackgroundAttachmentsResult> | undefined;
+  const hasBackgroundAttachments = !interrupted && attachmentTasks.length > 0;
 
-    const mediaSignal = attachmentSignal || signal;
+  if (hasBackgroundAttachments) {
+    attachmentsTotal = attachmentTasks.length;
+    const mediaSignal = attachmentSignal;
     const uploadedByNoteId = new Map<
       string,
       { imageUris: string[]; audioUris: string[] }
     >();
-
-    // Track per-note updates sequentially per noteId so imageUris arrays don't race
+    const failedAttachmentExternalIdsSet = new Set<string>();
+    const attachmentErrors: string[] = [];
     const notePatchChain = new Map<string, Promise<void>>();
+
+    const emitBgAttachmentStatus = (running: boolean, currentFilename: string) => {
+      const handled = Math.min(attachmentsTotal, attachmentsCompleted + attachmentsFailed);
+      const remaining = Math.max(0, attachmentsTotal - handled);
+      const pct =
+        attachmentsTotal === 0
+          ? 100
+          : !running && remaining === 0
+            ? 100
+            : Math.round((handled / attachmentsTotal) * 100);
+      onAttachmentsProgress?.({
+        running,
+        total: attachmentsTotal,
+        completed: attachmentsCompleted,
+        failed: attachmentsFailed,
+        remaining,
+        progressPct: pct,
+        currentFilename,
+        interrupted: Boolean(mediaSignal?.aborted),
+      });
+    };
+
     const enqueueNoteMediaPatch = (noteId: string, kind: 'image' | 'audio', url: string) => {
       const prev = notePatchChain.get(noteId) || Promise.resolve();
       const next = prev.then(async () => {
@@ -2218,93 +2731,64 @@ export async function importParsedKeepNotes(options: {
             ? { imageUris: [...state.imageUris], lastSyncedAt: Date.now() }
             : { audioUris: [...state.audioUris], lastSyncedAt: Date.now() };
         await retryWithBackoff(
-          () => persistSingleUpdate(uid, noteId, patch, 12_000),
-          { maxAttempts: 2, baseDelayMs: 300, signal: mediaSignal }
+          () => persistSingleUpdate(uid, noteId, patch, noteTaskTimeoutMs),
+          { maxAttempts: 2, baseDelayMs: retryBaseDelayMs, signal: mediaSignal }
         );
       });
-      notePatchChain.set(
-        noteId,
-        next.catch(() => {})
-      );
+      notePatchChain.set(noteId, next.catch(() => {}));
       return next;
     };
 
-    await runConcurrentPool(
-      attachmentTasks,
-      mediaConcurrency,
-      async (task) => {
-        if (mediaSignal?.aborted) return;
-        try {
-          const uploaded = await retryWithBackoff(
-            () =>
-              uploadAttachmentFn({
-                uid,
-                noteId: task.noteId,
-                displayTitle: task.displayTitle,
-                attachment: task.attachment,
-                signal: mediaSignal,
-                onRegisterFallback,
-              }),
-            { maxAttempts: 2, baseDelayMs: 400, signal: mediaSignal }
-          );
+    emitBgAttachmentStatus(true, attachmentTasks[0]?.attachment.filename || 'Uploading attachments...');
+
+    attachmentsPromise = (async (): Promise<KeepBackgroundAttachmentsResult> => {
+      await runSelfRecoveringQueue<AttachmentTask>({
+        items: attachmentTasks,
+        concurrency: mediaConcurrency,
+        taskTimeoutMs: attachmentTaskTimeoutMs,
+        watchdogIntervalMs,
+        stallThresholdMs: Math.max(stallThresholdMs, attachmentTaskTimeoutMs + 2_000),
+        signal: mediaSignal,
+        getLabel: (task) => task.attachment.filename,
+        runTask: async (task, workerSignal) => {
+          if (mediaSignal?.aborted || workerSignal.aborted) return;
+          const uploaded = await uploadAttachmentFn({
+            uid,
+            noteId: task.noteId,
+            displayTitle: task.displayTitle,
+            attachment: task.attachment,
+            signal: workerSignal,
+            onRegisterFallback,
+          });
           await enqueueNoteMediaPatch(task.noteId, uploaded.kind, uploaded.url);
           attachmentsCompleted++;
-        } catch (attErr: any) {
-          if (mediaSignal?.aborted && isAbortLikeError(attErr)) return;
+          emitBgAttachmentStatus(true, task.attachment.filename);
+        },
+        onTaskStalled: (task, reason) => {
+          if (mediaSignal?.aborted) return;
           attachmentsFailed++;
           failedAttachmentExternalIdsSet.add(task.externalKeepId);
-          errors.push(
-            `Attachment "${task.attachment.filename}" on "${task.displayTitle}": ${
-              attErr?.message || 'upload failed'
-            }`
+          attachmentErrors.push(
+            `Attachment "${task.attachment.filename}" on "${task.displayTitle}": ${reason}`
           );
-        }
+          emitBgAttachmentStatus(true, task.attachment.filename);
+        },
+      });
 
-        emitProgress(
-          'processing_attachments',
-          `Processing attachments (${attachmentsCompleted + attachmentsFailed}/${attachmentsTotal})...`,
-          task.attachment.filename
-        );
-      },
-      mediaSignal
-    );
-
-    await Promise.allSettled(Array.from(notePatchChain.values()));
-    if (mediaSignal?.aborted) {
-      interrupted = true;
-    }
+      await Promise.allSettled(Array.from(notePatchChain.values()));
+      const bgResult: KeepBackgroundAttachmentsResult = {
+        total: attachmentsTotal,
+        completed: attachmentsCompleted,
+        failed: attachmentsFailed,
+        interrupted: Boolean(mediaSignal?.aborted),
+        failedAttachmentExternalIds: Array.from(failedAttachmentExternalIdsSet),
+        errors: attachmentErrors,
+      };
+      emitBgAttachmentStatus(false, '');
+      onAttachmentsComplete?.(bgResult);
+      return bgResult;
+    })();
   }
-
-  const remainingExternalIds = eligibleEntries
-    .filter(
-      (e) =>
-        !completedExternalIds.has(e.item.externalKeepId) &&
-        !failedExternalIdsSet.has(e.item.externalKeepId)
-    )
-    .map((e) => e.item.externalKeepId);
-
-  if (!interrupted && remainingExternalIds.length === 0) {
-    saveKeepImportCheckpoint(uid, null);
-  } else {
-    saveKeepImportCheckpoint(uid, {
-      uid,
-      method: methodForCheckpoint,
-      reimportMode,
-      totalDiscovered,
-      completedExternalIds: Array.from(completedExternalIds),
-      failedExternalIds: Array.from(failedExternalIdsSet),
-      updatedAt: Date.now(),
-    });
-  }
-
-  emitProgress(
-    interrupted ? 'interrupted' : 'done',
-    interrupted
-      ? 'Import paused safely. Your imported notes have been saved.'
-      : 'Google Keep Import Completed!',
-    '',
-    true
-  );
 
   return {
     totalDiscovered,
@@ -2317,17 +2801,21 @@ export async function importParsedKeepNotes(options: {
     intraBatchSkipped,
     invalidSkipped,
     failedCount,
+    stalledRecoveries,
     attachmentsTotal,
     attachmentsCompleted,
     attachmentsFailed,
+    attachmentsInBackground: hasBackgroundAttachments,
     interrupted,
     completedExternalIds: Array.from(completedExternalIds),
     remainingExternalIds,
     failedExternalIds: Array.from(failedExternalIdsSet),
-    failedAttachmentExternalIds: Array.from(failedAttachmentExternalIdsSet),
+    failedAttachmentExternalIds: [],
     discoveredLabels: Array.from(discoveredLabelsSet),
     errors,
+    importLogs,
     durationMs: Date.now() - startedAt,
+    attachmentsPromise,
   };
 }
 

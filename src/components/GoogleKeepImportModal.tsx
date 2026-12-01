@@ -36,6 +36,7 @@ import {
   revokeAndDisconnectGoogleKeep,
   saveKeepImportCheckpoint,
   type GoogleKeepAuthResult,
+  type KeepBackgroundAttachmentsStatus,
   type KeepImportProgress,
   type KeepImportResult,
   type ParsedKeepNote,
@@ -112,6 +113,16 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<KeepImportProgress | null>(null);
   const [importResult, setImportResult] = useState<KeepImportResult | null>(null);
+  const [sessionBaseline, setSessionBaseline] = useState<{
+    total: number;
+    newCount: number;
+    duplicates: number;
+    checklists: number;
+    attachments: number;
+  } | null>(null);
+  const [backgroundAttachmentStatus, setBackgroundAttachmentStatus] =
+    useState<KeepBackgroundAttachmentsStatus | null>(null);
+  const [showImportDetails, setShowImportDetails] = useState(false);
   const [checkpointDismissed, setCheckpointDismissed] = useState(false);
 
   // Persistent import history
@@ -126,6 +137,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importAbortRef = useRef<AbortController | null>(null);
+  const attachmentAbortRef = useRef<AbortController | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
 
   const importedNotes = useMemo(
@@ -167,6 +179,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       attachments,
     };
   }, [parsedNotes, existingKeepIds]);
+
+  const displayPreviewStats = sessionBaseline || previewStats;
 
   const loadImportHistory = async () => {
     setLoadingHistory(true);
@@ -298,6 +312,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   };
 
   const handleDisconnectGoogleKeep = async () => {
+    attachmentAbortRef.current?.abort();
     await revokeAndDisconnectGoogleKeep();
     setAccessToken(null);
     setConnectedEmail(null);
@@ -307,7 +322,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setScopeError(null);
     setAuthResult(null);
     setParsedNotes(null);
+    setSessionBaseline(null);
     setImportResult(null);
+    setBackgroundAttachmentStatus(null);
     onShowToast('Google Keep access revoked and disconnected.');
   };
 
@@ -331,6 +348,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setFetchedCount(0);
     setParseError(null);
     setImportResult(null);
+    setSessionBaseline(null);
+    setBackgroundAttachmentStatus(null);
     try {
       const list = await fetchAllGoogleKeepApiNotes(
         token,
@@ -380,6 +399,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setFetchingNotes(true);
     setParseError(null);
     setImportResult(null);
+    setSessionBaseline(null);
+    setBackgroundAttachmentStatus(null);
     setSelectedTakeoutLabel(
       files.length === 1 ? files[0].name : `${files.length} files selected`
     );
@@ -407,10 +428,19 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     if (!parsedNotes || parsedNotes.length === 0 || importing) return;
     const activeMode = runOpts?.modeOverride || reimportMode;
     const controller = new AbortController();
+    const attController = new AbortController();
     importAbortRef.current = controller;
+    attachmentAbortRef.current = attController;
+
+    // Freeze baseline preview counters so live Firestore onSnapshot updates never contradict session stats
+    if (previewStats) {
+      setSessionBaseline(previewStats);
+    }
 
     setImporting(true);
     setParseError(null);
+    setShowImportDetails(false);
+    setBackgroundAttachmentStatus(null);
     if (!runOpts?.onlyExternalIds) {
       setImportResult(null);
     }
@@ -423,6 +453,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       totalEligible: totalDiscovered,
       completedEligible: 0,
       remainingEligible: totalDiscovered,
+      pendingCount: 0,
+      retryingCount: 0,
+      stalledRecoveries: 0,
+      activeWorkers: 0,
       current: 0,
       total: totalDiscovered,
       importedCount: 0,
@@ -435,15 +469,16 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       attachmentsCompleted: 0,
       attachmentsFailed: 0,
       attachmentsRemaining: 0,
+      attachmentsInBackground: false,
       notesProgressPct: 0,
       attachmentsProgressPct: 0,
       progressPct: 0,
-      concurrency: 5,
-      currentStage: 'Preparing concurrent import...',
-      currentTitle: 'Scanning eligible notes...',
+      concurrency: 8,
+      stageStatus: 'Scanning eligible notes',
+      currentStage: 'Scanning eligible notes...',
+      currentTitle: 'Preparing 8-worker queue...',
     });
 
-    let notifiedNotesPhase = false;
     try {
       const result = await importParsedKeepNotes({
         uid: user.uid,
@@ -453,16 +488,44 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         reimportMode: activeMode,
         onlyExternalIds: runOpts?.onlyExternalIds,
         skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
-        concurrency: 5,
-        batchSize: 10,
+        concurrency: 8,
+        batchSize: 5,
         attachmentConcurrency: 3,
         signal: controller.signal,
+        attachmentSignal: attController.signal,
         onProgress: (p) => setImportProgress(p),
-        onNotesPhaseComplete: (info) => {
-          if (info.attachmentsTotal > 0 && info.importedCount + info.updatedCount > 0) {
-            notifiedNotesPhase = true;
+        onAttachmentsProgress: (attStatus) => {
+          setBackgroundAttachmentStatus(attStatus);
+        },
+        onAttachmentsComplete: (bgResult) => {
+          setBackgroundAttachmentStatus({
+            running: false,
+            total: bgResult.total,
+            completed: bgResult.completed,
+            failed: bgResult.failed,
+            remaining: 0,
+            progressPct: 100,
+            currentFilename: '',
+            interrupted: bgResult.interrupted,
+          });
+          setImportResult((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  attachmentsCompleted: bgResult.completed,
+                  attachmentsFailed: bgResult.failed,
+                  attachmentsInBackground: false,
+                  failedAttachmentExternalIds: bgResult.failedAttachmentExternalIds,
+                  errors:
+                    bgResult.errors.length > 0
+                      ? [...prev.errors, ...bgResult.errors]
+                      : prev.errors,
+                }
+              : prev
+          );
+          if (!bgResult.interrupted && bgResult.total > 0) {
             onShowToast(
-              `${info.importedCount + info.updatedCount} notes saved! Processing ${info.attachmentsTotal} attachments in background...`
+              `Google Keep attachments completed (${bgResult.completed}/${bgResult.total}).`
             );
           }
         },
@@ -484,7 +547,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         ? 'interrupted'
         : result.failedCount > 0 && result.importedCount + result.updatedCount === 0
           ? 'failed'
-          : result.failedCount > 0 || result.attachmentsFailed > 0
+          : result.failedCount > 0
             ? 'partial'
             : 'completed';
 
@@ -511,9 +574,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
       if (result.interrupted) {
         onShowToast('Import paused safely. Your imported notes have been saved.');
-      } else if (notifiedNotesPhase && result.attachmentsTotal > 0) {
+      } else if (result.attachmentsInBackground && result.attachmentsTotal > 0) {
         onShowToast(
-          `Google Keep attachments completed (${result.attachmentsCompleted}/${result.attachmentsTotal}).`
+          `Notes import completed (100%)! Processing ${result.attachmentsTotal} attachments in background...`
         );
       } else if (result.importedCount > 0 || result.updatedCount > 0) {
         onShowToast(
@@ -1150,11 +1213,17 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
               )}
 
               {/* Preview, Duplicate Options, Live Progress & Completion Report */}
-              {previewStats && previewStats.total > 0 && (
+              {displayPreviewStats && displayPreviewStats.total > 0 && (
                 <section className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-sm font-semibold">Ready to Import</h3>
+                      <h3 className="text-sm font-semibold">
+                        {importing
+                          ? 'Import in Progress'
+                          : importResult && !importResult.interrupted
+                            ? 'Import Summary'
+                            : 'Ready to Import'}
+                      </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         Account: <strong>{connectedEmail || user.email}</strong> → Tonygists Keep ({user.email})
                       </p>
@@ -1164,7 +1233,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         type="button"
                         disabled={
                           importing ||
-                          (reimportMode === 'skip_existing' && previewStats.newCount === 0)
+                          (reimportMode === 'skip_existing' && (previewStats?.newCount ?? 0) === 0)
                         }
                         onClick={() => executeImportRun()}
                         className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
@@ -1172,10 +1241,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         <DownloadCloud className="w-4 h-4" />
                         <span>
                           {reimportMode === 'update_imported'
-                            ? `Import & Sync (${previewStats.total})`
-                            : previewStats.newCount === 0
+                            ? `Import & Sync (${previewStats?.total ?? displayPreviewStats.total})`
+                            : (previewStats?.newCount ?? 0) === 0
                               ? 'All Notes Already Imported'
-                              : `Import ${previewStats.newCount} New Notes`}
+                              : `Import ${previewStats?.newCount ?? displayPreviewStats.newCount} New Notes`}
                         </span>
                       </button>
                     ) : (
@@ -1240,23 +1309,23 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                     <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 p-2.5">
-                      <div className="text-base font-bold tabular-nums">{previewStats.total}</div>
+                      <div className="text-base font-bold tabular-nums">{displayPreviewStats.total}</div>
                       <div className="text-[11px] text-slate-500">Discovered</div>
                     </div>
                     <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 p-2.5">
                       <div className="text-base font-bold tabular-nums text-emerald-700 dark:text-emerald-300">
-                        {previewStats.newCount}
+                        {displayPreviewStats.newCount}
                       </div>
                       <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
                         New Notes
                       </div>
                     </div>
                     <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 p-2.5">
-                      <div className="text-base font-bold tabular-nums">{previewStats.duplicates}</div>
+                      <div className="text-base font-bold tabular-nums">{displayPreviewStats.duplicates}</div>
                       <div className="text-[11px] text-slate-500">Already Imported</div>
                     </div>
                     <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 p-2.5">
-                      <div className="text-base font-bold tabular-nums">{previewStats.attachments}</div>
+                      <div className="text-base font-bold tabular-nums">{displayPreviewStats.attachments}</div>
                       <div className="text-[11px] text-slate-500">Attachments</div>
                     </div>
                   </div>
@@ -1346,21 +1415,45 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                   )}
 
-                  {/* Live Dual-Queue Import Progress (Priority 1+2 Notes -> Priority 3+4 Background Attachments) */}
+                  {/* Live Self-Recovering Queue Progress */}
                   {importProgress && importing && (
                     <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 p-4 space-y-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="min-w-0 space-y-0.5">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                                importProgress.stageStatus === 'Recovering stalled worker'
+                                  ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                  : importProgress.stageStatus === 'Retrying note'
+                                    ? 'bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300'
+                                    : 'bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300'
+                              }`}
+                            >
+                              {importProgress.stageStatus}
+                            </span>
+                            {importProgress.activeWorkers > 0 && (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                {importProgress.activeWorkers} active workers
+                              </span>
+                            )}
+                            {importProgress.stalledRecoveries > 0 && (
+                              <span className="text-[11px] text-amber-700 dark:text-amber-300 tabular-nums">
+                                · Auto-recovered {importProgress.stalledRecoveries} slow task
+                                {importProgress.stalledRecoveries === 1 ? '' : 's'}
+                              </span>
+                            )}
+                          </div>
                           <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
                             {importProgress.currentStage}
                           </div>
                           {importProgress.currentTitle && (
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[340px]">
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[360px]">
                               {importProgress.currentTitle}
                             </div>
                           )}
                         </div>
-                        <span className="tabular-nums font-bold text-sm text-orange-600 dark:text-orange-400">
+                        <span className="tabular-nums font-bold text-base text-orange-600 dark:text-orange-400">
                           {importProgress.progressPct}%
                         </span>
                       </div>
@@ -1369,7 +1462,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
                           <span>
-                            Notes import ({importProgress.completedEligible}/
+                            Notes processed ({importProgress.completedEligible}/
                             {importProgress.totalEligible} eligible)
                           </span>
                           <span>{importProgress.notesProgressPct}%</span>
@@ -1382,47 +1475,18 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         </div>
                       </div>
 
-                      {/* Track 2: Non-blocking Background Attachment Queue */}
-                      {importProgress.attachmentsTotal > 0 && (
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
-                            <span>
-                              Attachments processing (
-                              {importProgress.attachmentsCompleted +
-                                importProgress.attachmentsFailed}
-                              /{importProgress.attachmentsTotal})
-                              {importProgress.attachmentsFailed > 0
-                                ? ` · ${importProgress.attachmentsFailed} failed`
-                                : ''}
-                            </span>
-                            <span>{importProgress.attachmentsProgressPct}%</span>
-                          </div>
-                          <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                            <div
-                              className="h-full bg-purple-600 transition-all duration-150"
-                              style={{ width: `${importProgress.attachmentsProgressPct}%` }}
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Live Counts Grid */}
+                      {/* Reconciled Live Counters Grid */}
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums pt-0.5">
                         <div>Discovered: {importProgress.totalDiscovered}</div>
                         <div>Already imported: {importProgress.alreadyImportedCount}</div>
+                        <div>Eligible: {importProgress.totalEligible}</div>
                         <div className="text-emerald-600 dark:text-emerald-400 font-semibold">
                           Imported: {importProgress.importedCount}
+                          {importProgress.updatedCount > 0
+                            ? ` (+${importProgress.updatedCount} upd)`
+                            : ''}
                         </div>
-                        {importProgress.updatedCount > 0 ? (
-                          <div className="text-purple-600 dark:text-purple-400 font-semibold">
-                            Updated: {importProgress.updatedCount}
-                          </div>
-                        ) : (
-                          <div>Skipped: {importProgress.skippedDuplicates}</div>
-                        )}
-                        {importProgress.updatedCount > 0 && (
-                          <div>Skipped: {importProgress.skippedDuplicates}</div>
-                        )}
+                        <div>Skipped: {importProgress.skippedDuplicates}</div>
                         <div>
                           Failed:{' '}
                           <span
@@ -1435,23 +1499,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             {importProgress.failedCount}
                           </span>
                         </div>
-                        <div>Remaining: {importProgress.remainingEligible}</div>
-                      </div>
-
-                      {notesSavedCanBrowseEarly && (
-                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800">
-                          <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
-                            All notes are saved! You can view them now while attachments finish in the background.
-                          </span>
-                          <button
-                            type="button"
-                            onClick={onClose}
-                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0"
-                          >
-                            View Imported Notes
-                          </button>
+                        <div>Pending retry: {importProgress.pendingCount}</div>
+                        <div className="font-semibold text-slate-800 dark:text-slate-200">
+                          Remaining: {importProgress.remainingEligible}
                         </div>
-                      )}
+                      </div>
                     </div>
                   )}
 
@@ -1464,27 +1516,75 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30'
                       }`}
                     >
-                      <div className="flex items-start gap-2.5">
-                        {importResult.interrupted ? (
-                          <PauseCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                        ) : (
-                          <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                        )}
-                        <div className="space-y-1 flex-1 min-w-0">
-                          <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                            {importResult.interrupted
-                              ? 'Import paused safely. Your imported notes have been saved. You can resume anytime.'
-                              : 'Google Keep Import Completed!'}
-                          </h4>
-                          <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                            Completed in {(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s
-                          </p>
+                      <div className="flex items-start justify-between gap-2.5">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          {importResult.interrupted ? (
+                            <PauseCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                          ) : (
+                            <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                          )}
+                          <div className="space-y-1 min-w-0">
+                            <h4 className="text-sm font-bold tracking-wide text-slate-900 dark:text-slate-100">
+                              {importResult.interrupted
+                                ? 'Import paused safely. Your imported notes have been saved.'
+                                : 'GOOGLE KEEP IMPORT COMPLETED'}
+                            </h4>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                              {importResult.interrupted
+                                ? 'Resume anytime without creating duplicate notes.'
+                                : `Finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · 100% progress`}
+                              {importResult.stalledRecoveries > 0
+                                ? ` · ${importResult.stalledRecoveries} stalled task${importResult.stalledRecoveries === 1 ? '' : 's'} auto-recovered`
+                                : ''}
+                            </p>
+                          </div>
                         </div>
+                        {!importResult.interrupted && (
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-xs font-bold tabular-nums shrink-0">
+                            100%
+                          </span>
+                        )}
                       </div>
+
+                      {/* Background Attachments Banner (non-blocking after 100% notes completion) */}
+                      {importResult.attachmentsTotal > 0 && (
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium tabular-nums">
+                            <span className="inline-flex items-center gap-1.5 text-purple-700 dark:text-purple-300">
+                              {backgroundAttachmentStatus?.running ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              )}
+                              <span>
+                                {backgroundAttachmentStatus?.running
+                                  ? `Attachments: Processing in background (${backgroundAttachmentStatus.completed + backgroundAttachmentStatus.failed}/${backgroundAttachmentStatus.total})`
+                                  : `Attachments completed (${importResult.attachmentsCompleted}/${importResult.attachmentsTotal})`}
+                                {importResult.attachmentsFailed > 0
+                                  ? ` · ${importResult.attachmentsFailed} failed`
+                                  : ''}
+                              </span>
+                            </span>
+                            <span className="font-semibold">
+                              {backgroundAttachmentStatus?.running
+                                ? `${backgroundAttachmentStatus.progressPct}%`
+                                : '100%'}
+                            </span>
+                          </div>
+                          {backgroundAttachmentStatus?.running && (
+                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full bg-purple-600 transition-all duration-150"
+                                style={{ width: `${backgroundAttachmentStatus.progressPct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs tabular-nums">
                         <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Total discovered</div>
+                          <div className="text-[11px] text-slate-500">Discovered</div>
                           <div className="font-bold text-sm">{importResult.totalDiscovered}</div>
                         </div>
                         <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
@@ -1517,9 +1617,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           </div>
                         </div>
                         <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Attachments completed</div>
+                          <div className="text-[11px] text-slate-500">Remaining</div>
                           <div className="font-bold text-sm">
-                            {importResult.attachmentsCompleted}/{importResult.attachmentsTotal}
+                            {importResult.remainingExternalIds.length}
                           </div>
                         </div>
                       </div>
@@ -1530,7 +1630,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           onClick={onClose}
                           className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                         >
-                          View Imported Notes
+                          View My Notes
                         </button>
                         {importResult.failedExternalIds.length > 0 && (
                           <button
@@ -1555,18 +1655,16 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             }
                             className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
                           >
-                            Import Remaining Notes ({importResult.remainingExternalIds.length})
+                            Resume Remaining ({importResult.remainingExternalIds.length})
                           </button>
                         )}
-                        {importedNotes.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('manage')}
-                            className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
-                          >
-                            Manage Imported
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowImportDetails((v) => !v)}
+                          className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
+                        >
+                          {showImportDetails ? 'Hide Details' : 'View Import Details'}
+                        </button>
                         <button
                           type="button"
                           onClick={onClose}
@@ -1576,7 +1674,47 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         </button>
                       </div>
 
-                      {importResult.errors.length > 0 && (
+                      {showImportDetails && (
+                        <div className="rounded-lg bg-white/90 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 p-3 space-y-2 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                            <span>Import Details &amp; Activity Log</span>
+                            <span className="tabular-nums text-slate-500">
+                              Eligible: {importResult.totalEligible} · Intra-batch duplicates:{' '}
+                              {importResult.intraBatchSkipped} · Invalid/empty:{' '}
+                              {importResult.invalidSkipped}
+                            </span>
+                          </div>
+                          {importResult.importLogs.length > 0 && (
+                            <div className="max-h-36 overflow-y-auto space-y-1 divide-y divide-slate-100 dark:divide-slate-800/70">
+                              {importResult.importLogs.slice(-25).map((entry, idx) => (
+                                <div key={`${entry.timestamp}-${idx}`} className="pt-1 flex items-start gap-2">
+                                  <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                                    {new Date(entry.timestamp).toLocaleTimeString()}
+                                  </span>
+                                  <span
+                                    className={`font-semibold shrink-0 ${
+                                      entry.level === 'error'
+                                        ? 'text-red-600 dark:text-red-400'
+                                        : entry.level === 'warning'
+                                          ? 'text-amber-600 dark:text-amber-400'
+                                          : entry.level === 'success'
+                                            ? 'text-emerald-600 dark:text-emerald-400'
+                                            : 'text-slate-600 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    [{entry.stage}]
+                                  </span>
+                                  <span className="text-slate-600 dark:text-slate-300 break-words">
+                                    {entry.message}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {importResult.errors.length > 0 && !showImportDetails && (
                         <p className="text-[11px] text-amber-800 dark:text-amber-300">
                           Notes/attachments with warnings: {importResult.errors.slice(0, 3).join(' · ')}
                         </p>
