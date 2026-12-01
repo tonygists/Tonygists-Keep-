@@ -31,8 +31,10 @@ import {
   getCachedGoogleKeepAuth,
   importParsedKeepNotes,
   isConsumerGmailAddress,
+  loadKeepImportCheckpoint,
   parseGoogleKeepTakeoutFiles,
   revokeAndDisconnectGoogleKeep,
+  saveKeepImportCheckpoint,
   type GoogleKeepAuthResult,
   type KeepImportProgress,
   type KeepImportResult,
@@ -110,6 +112,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<KeepImportProgress | null>(null);
   const [importResult, setImportResult] = useState<KeepImportResult | null>(null);
+  const [checkpointDismissed, setCheckpointDismissed] = useState(false);
 
   // Persistent import history
   const [history, setHistory] = useState<ImportHistoryRecord[]>([]);
@@ -184,6 +187,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setReimportMode(initialReimportMode);
     setDeleteBanner(null);
     setScopeError(null);
+    setCheckpointDismissed(false);
     loadImportHistory();
 
     const cached = getCachedGoogleKeepAuth(user.uid);
@@ -396,8 +400,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   };
 
   const executeImportRun = async (runOpts?: {
-    startIndex?: number;
     onlyExternalIds?: Set<string>;
+    skipCompletedExternalIds?: Set<string>;
     modeOverride?: 'skip_existing' | 'update_imported';
   }) => {
     if (!parsedNotes || parsedNotes.length === 0 || importing) return;
@@ -407,22 +411,39 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
     setImporting(true);
     setParseError(null);
-    const startIdx = runOpts?.startIndex ?? 0;
-    if (startIdx === 0 && !runOpts?.onlyExternalIds) {
+    if (!runOpts?.onlyExternalIds) {
       setImportResult(null);
     }
 
+    const totalDiscovered = parsedNotes.length;
     setImportProgress({
-      phase: 'importing',
-      current: startIdx,
-      total: parsedNotes.length,
+      phase: 'preparing',
+      totalDiscovered,
+      alreadyImportedCount: 0,
+      totalEligible: totalDiscovered,
+      completedEligible: 0,
+      remainingEligible: totalDiscovered,
+      current: 0,
+      total: totalDiscovered,
       importedCount: 0,
       updatedCount: 0,
       skippedDuplicates: 0,
+      intraBatchSkipped: 0,
+      invalidSkipped: 0,
       failedCount: 0,
-      currentTitle: 'Preparing import...',
+      attachmentsTotal: 0,
+      attachmentsCompleted: 0,
+      attachmentsFailed: 0,
+      attachmentsRemaining: 0,
+      notesProgressPct: 0,
+      attachmentsProgressPct: 0,
+      progressPct: 0,
+      concurrency: 5,
+      currentStage: 'Preparing concurrent import...',
+      currentTitle: 'Scanning eligible notes...',
     });
 
+    let notifiedNotesPhase = false;
     try {
       const result = await importParsedKeepNotes({
         uid: user.uid,
@@ -430,10 +451,21 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         parsedNotes,
         existingNotes: notes,
         reimportMode: activeMode,
-        startIndex: startIdx,
         onlyExternalIds: runOpts?.onlyExternalIds,
+        skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
+        concurrency: 5,
+        batchSize: 10,
+        attachmentConcurrency: 3,
         signal: controller.signal,
         onProgress: (p) => setImportProgress(p),
+        onNotesPhaseComplete: (info) => {
+          if (info.attachmentsTotal > 0 && info.importedCount + info.updatedCount > 0) {
+            notifiedNotesPhase = true;
+            onShowToast(
+              `${info.importedCount + info.updatedCount} notes saved! Processing ${info.attachmentsTotal} attachments in background...`
+            );
+          }
+        },
         onRegisterFallback,
       });
 
@@ -452,7 +484,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         ? 'interrupted'
         : result.failedCount > 0 && result.importedCount + result.updatedCount === 0
           ? 'failed'
-          : result.failedCount > 0
+          : result.failedCount > 0 || result.attachmentsFailed > 0
             ? 'partial'
             : 'completed';
 
@@ -466,7 +498,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
               ? `Keep API (${connectedEmail || user.email})`
               : selectedTakeoutLabel || 'Takeout archive',
           reimportMode: activeMode,
-          totalFound: result.totalFound,
+          totalFound: result.totalDiscovered,
           importedCount: result.importedCount,
           updatedCount: result.updatedCount,
           skippedDuplicates: result.skippedDuplicates,
@@ -478,7 +510,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       onHistoryUpdated?.();
 
       if (result.interrupted) {
-        onShowToast('Import paused. Already imported notes are saved safely.');
+        onShowToast('Import paused safely. Your imported notes have been saved.');
+      } else if (notifiedNotesPhase && result.attachmentsTotal > 0) {
+        onShowToast(
+          `Google Keep attachments completed (${result.attachmentsCompleted}/${result.attachmentsTotal}).`
+        );
       } else if (result.importedCount > 0 || result.updatedCount > 0) {
         onShowToast(
           `Imported ${result.importedCount} new${
@@ -544,18 +580,22 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     }
   };
 
-  const remainingCount = importProgress
-    ? Math.max(0, importProgress.total - importProgress.current)
-    : 0;
-  const progressPct = importProgress
-    ? Math.round((importProgress.current / Math.max(1, importProgress.total)) * 100)
-    : 0;
+  const savedCheckpoint = useMemo(() => loadKeepImportCheckpoint(user.uid), [user.uid, isOpen]);
+  const checkpointResumeCount = useMemo(() => {
+    if (!savedCheckpoint || !parsedNotes || parsedNotes.length === 0) return 0;
+    const completed = new Set(savedCheckpoint.completedExternalIds);
+    return parsedNotes.filter((n) => !completed.has(n.externalKeepId) && !existingKeepIds.has(n.externalKeepId)).length;
+  }, [savedCheckpoint, parsedNotes, existingKeepIds]);
+
+  const notesSavedCanBrowseEarly = Boolean(
+    importing && importProgress?.phase === 'processing_attachments'
+  );
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs"
       onClick={() => {
-        if (!importing && !deleting) onClose();
+        if ((!importing || notesSavedCanBrowseEarly) && !deleting) onClose();
       }}
     >
       <div
@@ -585,7 +625,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
           </div>
           <button
             type="button"
-            disabled={importing || deleting}
+            disabled={(importing && !notesSavedCanBrowseEarly) || deleting}
             onClick={onClose}
             aria-label="Close Google Keep import"
             className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
@@ -1271,113 +1311,274 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                   )}
 
-                  {/* Live Import Progress */}
-                  {importProgress && importing && (
-                    <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[75%]">
-                          Importing: {importProgress.currentTitle}
-                        </span>
-                        <span className="tabular-nums font-bold text-orange-600 dark:text-orange-400">
-                          {progressPct}%
-                        </span>
-                      </div>
-                      <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                        <div
-                          className="h-full bg-orange-500 transition-all duration-150"
-                          style={{ width: `${progressPct}%` }}
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                        <div>Discovered: {importProgress.total}</div>
-                        <div className="text-emerald-600 dark:text-emerald-400 font-medium">
-                          Imported: {importProgress.importedCount}
-                        </div>
-                        {importProgress.updatedCount > 0 && (
-                          <div className="text-purple-600 dark:text-purple-400 font-medium">
-                            Updated: {importProgress.updatedCount}
-                          </div>
-                        )}
-                        <div>Skipped: {importProgress.skippedDuplicates}</div>
-                        <div>Remaining: {remainingCount}</div>
+                  {/* Resume saved checkpoint banner if available */}
+                  {!importing && !importResult && !checkpointDismissed && savedCheckpoint && checkpointResumeCount > 0 && (
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-amber-900 dark:text-amber-200">
+                        Previous paused import detected — {checkpointResumeCount} remaining note
+                        {checkpointResumeCount === 1 ? '' : 's'} ready to resume without duplicates.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            executeImportRun({
+                              skipCompletedExternalIds: new Set(
+                                savedCheckpoint.completedExternalIds
+                              ),
+                            })
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold"
+                        >
+                          Resume Import
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            saveKeepImportCheckpoint(user.uid, null);
+                            setCheckpointDismissed(true);
+                          }}
+                          className="text-slate-500 hover:underline"
+                        >
+                          Dismiss
+                        </button>
                       </div>
                     </div>
                   )}
 
-                  {/* Import Completion / Interrupted Report */}
+                  {/* Live Dual-Queue Import Progress (Priority 1+2 Notes -> Priority 3+4 Background Attachments) */}
+                  {importProgress && importing && (
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 p-4 space-y-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {importProgress.currentStage}
+                          </div>
+                          {importProgress.currentTitle && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[340px]">
+                              {importProgress.currentTitle}
+                            </div>
+                          )}
+                        </div>
+                        <span className="tabular-nums font-bold text-sm text-orange-600 dark:text-orange-400">
+                          {importProgress.progressPct}%
+                        </span>
+                      </div>
+
+                      {/* Track 1: Concurrent Notes Batch Import */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                          <span>
+                            Notes import ({importProgress.completedEligible}/
+                            {importProgress.totalEligible} eligible)
+                          </span>
+                          <span>{importProgress.notesProgressPct}%</span>
+                        </div>
+                        <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-orange-500 transition-all duration-150"
+                            style={{ width: `${importProgress.notesProgressPct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Track 2: Non-blocking Background Attachment Queue */}
+                      {importProgress.attachmentsTotal > 0 && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                            <span>
+                              Attachments processing (
+                              {importProgress.attachmentsCompleted +
+                                importProgress.attachmentsFailed}
+                              /{importProgress.attachmentsTotal})
+                              {importProgress.attachmentsFailed > 0
+                                ? ` · ${importProgress.attachmentsFailed} failed`
+                                : ''}
+                            </span>
+                            <span>{importProgress.attachmentsProgressPct}%</span>
+                          </div>
+                          <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-purple-600 transition-all duration-150"
+                              style={{ width: `${importProgress.attachmentsProgressPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Live Counts Grid */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums pt-0.5">
+                        <div>Discovered: {importProgress.totalDiscovered}</div>
+                        <div>Already imported: {importProgress.alreadyImportedCount}</div>
+                        <div className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                          Imported: {importProgress.importedCount}
+                        </div>
+                        {importProgress.updatedCount > 0 ? (
+                          <div className="text-purple-600 dark:text-purple-400 font-semibold">
+                            Updated: {importProgress.updatedCount}
+                          </div>
+                        ) : (
+                          <div>Skipped: {importProgress.skippedDuplicates}</div>
+                        )}
+                        {importProgress.updatedCount > 0 && (
+                          <div>Skipped: {importProgress.skippedDuplicates}</div>
+                        )}
+                        <div>
+                          Failed:{' '}
+                          <span
+                            className={
+                              importProgress.failedCount > 0
+                                ? 'text-red-600 dark:text-red-400 font-semibold'
+                                : ''
+                            }
+                          >
+                            {importProgress.failedCount}
+                          </span>
+                        </div>
+                        <div>Remaining: {importProgress.remainingEligible}</div>
+                      </div>
+
+                      {notesSavedCanBrowseEarly && (
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800">
+                          <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                            All notes are saved! You can view them now while attachments finish in the background.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={onClose}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0"
+                          >
+                            View Imported Notes
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Import Completion / Paused Summary */}
                   {importResult && !importing && (
                     <div
-                      className={`rounded-xl border p-3.5 space-y-2.5 ${
+                      className={`rounded-xl border p-4 space-y-3.5 ${
                         importResult.interrupted
                           ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30'
                           : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30'
                       }`}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {importResult.interrupted ? (
-                            <PauseCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                          ) : (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          )}
-                          <span>
+                      <div className="flex items-start gap-2.5">
+                        {importResult.interrupted ? (
+                          <PauseCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                        ) : (
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                        )}
+                        <div className="space-y-1 flex-1 min-w-0">
+                          <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
                             {importResult.interrupted
-                              ? 'Import interrupted — your successfully imported notes are safe.'
-                              : `Import complete: ${importResult.importedCount} imported${
-                                  importResult.updatedCount > 0
-                                    ? `, ${importResult.updatedCount} updated`
-                                    : ''
-                                }${
-                                  importResult.skippedDuplicates > 0
-                                    ? `, ${importResult.skippedDuplicates} duplicates skipped`
-                                    : ''
-                                }${
-                                  importResult.failedCount > 0
-                                    ? `, ${importResult.failedCount} failed`
-                                    : ''
-                                }.`}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {importResult.interrupted &&
-                            importResult.nextResumeIndex < importResult.totalFound && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  executeImportRun({ startIndex: importResult.nextResumeIndex })
-                                }
-                                className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
-                              >
-                                Resume Import
-                              </button>
-                            )}
-                          {importResult.failedExternalIds.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                executeImportRun({
-                                  onlyExternalIds: new Set(importResult.failedExternalIds),
-                                })
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
-                            >
-                              Retry Failed ({importResult.failedExternalIds.length})
-                            </button>
-                          )}
-                          {importedNotes.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setActiveTab('manage')}
-                              className="text-xs font-semibold text-purple-700 dark:text-purple-300 hover:underline shrink-0"
-                            >
-                              Manage Imported
-                            </button>
-                          )}
+                              ? 'Import paused safely. Your imported notes have been saved. You can resume anytime.'
+                              : 'Google Keep Import Completed!'}
+                          </h4>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                            Completed in {(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s
+                          </p>
                         </div>
                       </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs tabular-nums">
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">Total discovered</div>
+                          <div className="font-bold text-sm">{importResult.totalDiscovered}</div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">Already imported</div>
+                          <div className="font-bold text-sm">{importResult.alreadyImportedCount}</div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                          <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                            Successfully imported
+                          </div>
+                          <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
+                            {importResult.importedCount}
+                            {importResult.updatedCount > 0
+                              ? ` (+${importResult.updatedCount} upd)`
+                              : ''}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">Skipped</div>
+                          <div className="font-bold text-sm">{importResult.skippedDuplicates}</div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">Failed</div>
+                          <div
+                            className={`font-bold text-sm ${
+                              importResult.failedCount > 0 ? 'text-red-600 dark:text-red-400' : ''
+                            }`}
+                          >
+                            {importResult.failedCount}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">Attachments completed</div>
+                          <div className="font-bold text-sm">
+                            {importResult.attachmentsCompleted}/{importResult.attachmentsTotal}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                        >
+                          View Imported Notes
+                        </button>
+                        {importResult.failedExternalIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              executeImportRun({
+                                onlyExternalIds: new Set(importResult.failedExternalIds),
+                              })
+                            }
+                            className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+                          >
+                            Retry Failed Notes ({importResult.failedExternalIds.length})
+                          </button>
+                        )}
+                        {importResult.remainingExternalIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              executeImportRun({
+                                onlyExternalIds: new Set(importResult.remainingExternalIds),
+                              })
+                            }
+                            className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
+                          >
+                            Import Remaining Notes ({importResult.remainingExternalIds.length})
+                          </button>
+                        )}
+                        {importedNotes.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('manage')}
+                            className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
+                          >
+                            Manage Imported
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 ml-auto"
+                        >
+                          Close
+                        </button>
+                      </div>
+
                       {importResult.errors.length > 0 && (
                         <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                          Notes with warnings: {importResult.errors.slice(0, 3).join(' · ')}
+                          Notes/attachments with warnings: {importResult.errors.slice(0, 3).join(' · ')}
                         </p>
                       )}
                     </div>

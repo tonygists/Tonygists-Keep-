@@ -22,8 +22,10 @@ import { normalizeHexColor } from './colors';
 import { firebaseAuth } from './firebase';
 import {
   batchDeleteNotesForeverInFirestore,
+  batchUpsertNotesInFirestore,
   createNoteInFirestore,
   updateNoteInFirestore,
+  type BatchUpsertNoteItem,
 } from './firestoreNotes';
 import { safeRandomId } from './id';
 import { cacheMediaDataUrl } from './mediaCache';
@@ -180,27 +182,97 @@ export interface ParsedKeepNote {
 }
 
 export interface KeepImportProgress {
-  phase: 'fetching' | 'parsing' | 'importing' | 'done' | 'interrupted';
+  phase:
+    | 'fetching'
+    | 'parsing'
+    | 'preparing'
+    | 'importing_notes'
+    | 'processing_attachments'
+    | 'done'
+    | 'interrupted';
+  totalDiscovered: number;
+  alreadyImportedCount: number;
+  totalEligible: number;
+  completedEligible: number;
+  remainingEligible: number;
+  /** Alias for completedEligible */
   current: number;
+  /** Alias for totalEligible */
   total: number;
   importedCount: number;
   updatedCount: number;
   skippedDuplicates: number;
+  intraBatchSkipped: number;
+  invalidSkipped: number;
   failedCount: number;
+  attachmentsTotal: number;
+  attachmentsCompleted: number;
+  attachmentsFailed: number;
+  attachmentsRemaining: number;
+  notesProgressPct: number;
+  attachmentsProgressPct: number;
+  progressPct: number;
+  concurrency: number;
+  currentStage: string;
   currentTitle: string;
 }
 
 export interface KeepImportResult {
+  totalDiscovered: number;
+  /** Alias for totalDiscovered */
   totalFound: number;
+  alreadyImportedCount: number;
+  totalEligible: number;
   importedCount: number;
   updatedCount: number;
   skippedDuplicates: number;
+  intraBatchSkipped: number;
+  invalidSkipped: number;
   failedCount: number;
+  attachmentsTotal: number;
+  attachmentsCompleted: number;
+  attachmentsFailed: number;
   interrupted: boolean;
-  nextResumeIndex: number;
+  completedExternalIds: string[];
+  remainingExternalIds: string[];
   failedExternalIds: string[];
+  failedAttachmentExternalIds: string[];
   discoveredLabels: string[];
   errors: string[];
+  durationMs: number;
+}
+
+export interface KeepImportCheckpoint {
+  uid: string;
+  method: 'google_keep_api' | 'google_takeout';
+  reimportMode: 'skip_existing' | 'update_imported';
+  totalDiscovered: number;
+  completedExternalIds: string[];
+  failedExternalIds: string[];
+  updatedAt: number;
+}
+
+export interface KeepImportAdapters {
+  persistBatch?: (uid: string, items: BatchUpsertNoteItem[], timeoutMs: number) => Promise<void>;
+  persistSingleCreate?: (
+    uid: string,
+    initial: Partial<Note> & { id?: string },
+    timeoutMs: number
+  ) => Promise<string>;
+  persistSingleUpdate?: (
+    uid: string,
+    noteId: string,
+    patch: Partial<Note>,
+    timeoutMs: number
+  ) => Promise<void>;
+  uploadAttachment?: (params: {
+    uid: string;
+    noteId: string;
+    displayTitle: string;
+    attachment: ParsedKeepAttachment;
+    signal?: AbortSignal;
+    onRegisterFallback?: (primary: string, fallback: string) => void;
+  }) => Promise<{ kind: 'image' | 'audio'; url: string }>;
 }
 
 async function probeGoogleKeepApiAccess(accessToken: string): Promise<{
@@ -540,7 +612,8 @@ function flattenKeepApiListItems(
 async function fetchWithKeepRetry(
   url: string,
   accessToken: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 15_000
 ): Promise<Response> {
   const maxAttempts = 4;
   let lastError: unknown;
@@ -552,10 +625,21 @@ async function fetchWithKeepRetry(
       throw abortErr;
     }
 
+    const attemptCtrl = new AbortController();
+    const onCallerAbort = () => attemptCtrl.abort();
+    if (signal) {
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      attemptCtrl.abort();
+    }, timeoutMs);
+
     try {
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
-        signal,
+        signal: attemptCtrl.signal,
       });
 
       if (res.status === 429 || (res.status >= 500 && res.status <= 504)) {
@@ -564,8 +648,8 @@ async function fetchWithKeepRetry(
           const baseDelay =
             Number.isFinite(retryAfter) && retryAfter > 0
               ? Math.min(retryAfter * 1000, 15_000)
-              : Math.min(1000 * Math.pow(2, attempt - 1), 8000);
-          const jitter = Math.floor(Math.random() * 350);
+              : Math.min(700 * Math.pow(2, attempt - 1), 6000);
+          const jitter = Math.floor(Math.random() * 250);
           await new Promise((r) => setTimeout(r, baseDelay + jitter));
           continue;
         }
@@ -573,17 +657,26 @@ async function fetchWithKeepRetry(
 
       return res;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) throw err;
-      lastError = err;
+      if (signal?.aborted && !timedOut) {
+        const abortErr: any = new Error('Import cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      lastError = timedOut ? new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`) : err;
       if (attempt < maxAttempts) {
-        const delay = 800 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+        const delay = 600 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 200);
         await new Promise((r) => setTimeout(r, delay));
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      if (signal) {
+        signal.removeEventListener('abort', onCallerAbort);
       }
     }
   }
 
   const netErr: any = new Error(
-    'Unable to reach Google Keep right now due to a network interruption. Please check your connection and try again.'
+    'Unable to reach Google Keep right now due to a network interruption or timeout. Please check your connection and try again.'
   );
   netErr.isNetworkError = true;
   netErr.cause = lastError;
@@ -1356,17 +1449,285 @@ export async function parseGoogleKeepTakeoutFiles(
   return parsed;
 }
 
+const KEEP_CHECKPOINT_PREFIX = 'tgk_keep_ckpt_';
+
+export function loadKeepImportCheckpoint(uid: string): KeepImportCheckpoint | null {
+  if (!uid || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${KEEP_CHECKPOINT_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.uid !== uid || !Array.isArray(parsed.completedExternalIds)) {
+      return null;
+    }
+    return parsed as KeepImportCheckpoint;
+  } catch {
+    return null;
+  }
+}
+
+export function saveKeepImportCheckpoint(
+  uid: string,
+  checkpoint: KeepImportCheckpoint | null
+): void {
+  if (!uid || typeof localStorage === 'undefined') return;
+  try {
+    const key = `${KEEP_CHECKPOINT_PREFIX}${uid}`;
+    if (!checkpoint) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(checkpoint));
+    }
+  } catch {
+    // Non-blocking
+  }
+}
+
+async function computeStableKeepNoteDocId(uid: string, externalKeepId: string): Promise<string> {
+  const input = `gkeep:${uid}:${externalKeepId}`;
+  try {
+    const encoded = new TextEncoder().encode(input);
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `gkeep_${hex.slice(0, 32)}`;
+  } catch {
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `gkeep_${(hash >>> 0).toString(16)}_${externalKeepId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20)}`;
+  }
+}
+
+async function withPromiseTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    const err: any = new Error('Operation cancelled.');
+    err.name = 'AbortError';
+    throw err;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        if (timeoutMs > 0) {
+          timer = setTimeout(() => {
+            const err: any = new Error(`${label} timed out`);
+            err.isTimeout = true;
+            reject(err);
+          }, timeoutMs);
+        }
+        if (signal) {
+          onAbort = () => {
+            const err: any = new Error('Operation cancelled.');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+function isAbortLikeError(err: any): boolean {
+  return err?.name === 'AbortError' || /cancelled|aborted/i.test(String(err?.message || ''));
+}
+
+async function retryWithBackoff<T>(
+  fn: () => Promise<T>,
+  options: { maxAttempts?: number; baseDelayMs?: number; signal?: AbortSignal } = {}
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? 3;
+  const baseDelayMs = options.baseDelayMs ?? 300;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (options.signal?.aborted) {
+      const err: any = new Error('Operation cancelled.');
+      err.name = 'AbortError';
+      throw err;
+    }
+    try {
+      return await fn();
+    } catch (err: any) {
+      if (isAbortLikeError(err)) throw err;
+      lastError = err;
+      const code = String(err?.code || '');
+      const status = Number(err?.status || 0);
+      if (
+        code === 'permission-denied' ||
+        code === 'unauthenticated' ||
+        status === 401 ||
+        status === 403
+      ) {
+        throw err;
+      }
+      if (attempt < maxAttempts) {
+        const jitter = Math.floor(Math.random() * 120);
+        const delay = Math.min(4000, baseDelayMs * Math.pow(2, attempt - 1)) + jitter;
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+  throw lastError;
+}
+
+async function runConcurrentPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (true) {
+      if (signal?.aborted) break;
+      const nextIdx = cursor++;
+      if (nextIdx >= items.length) break;
+      await worker(items[nextIdx], nextIdx);
+    }
+  });
+
+  await Promise.all(workers);
+}
+
+async function defaultUploadKeepAttachment(params: {
+  uid: string;
+  noteId: string;
+  displayTitle: string;
+  attachment: ParsedKeepAttachment;
+  signal?: AbortSignal;
+  onRegisterFallback?: (primary: string, fallback: string) => void;
+}): Promise<{ kind: 'image' | 'audio'; url: string }> {
+  const { noteId, attachment, signal, onRegisterFallback } = params;
+  const rawBlob = await withPromiseTimeout(
+    attachment.loadBlob(),
+    25_000,
+    `Loading "${attachment.filename}"`,
+    signal
+  );
+  if (!rawBlob || rawBlob.size === 0) {
+    throw new Error(`Attachment "${attachment.filename}" is empty.`);
+  }
+
+  if (attachment.kind === 'image') {
+    const file = new File([rawBlob], attachment.filename, {
+      type: attachment.mimeType || rawBlob.type || 'image/jpeg',
+    });
+    const compressed = await withPromiseTimeout(
+      compressImageFile(file),
+      20_000,
+      `Compressing "${attachment.filename}"`,
+      signal
+    );
+    const attachmentId = safeRandomId();
+    const res = await withPromiseTimeout(
+      api.uploadMedia({
+        attachmentId,
+        noteId,
+        kind: 'image',
+        filename: attachment.filename,
+        mimeType: compressed.mimeType,
+        base64Data: compressed.base64,
+        thumbnailBase64: compressed.thumbnailBase64 || undefined,
+        width: compressed.width,
+        height: compressed.height,
+        sourcePlatform: 'web',
+      }),
+      35_000,
+      `Uploading "${attachment.filename}"`,
+      signal
+    );
+    if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
+      onRegisterFallback?.(res.url, res.fallbackUrl);
+    }
+    if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
+      onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
+    }
+    await cacheMediaDataUrl(res.url, compressed.base64).catch(() => {});
+    if (compressed.thumbnailBase64) {
+      await cacheMediaDataUrl(res.url, compressed.thumbnailBase64, true).catch(() => {});
+    }
+    return { kind: 'image', url: res.url };
+  }
+
+  if (rawBlob.size > 20 * 1024 * 1024) {
+    throw new Error(`Audio "${attachment.filename}" exceeds the 20 MB limit.`);
+  }
+  const base64Data = await withPromiseTimeout(
+    blobToBase64(rawBlob),
+    15_000,
+    `Encoding "${attachment.filename}"`,
+    signal
+  );
+  const attachmentId = safeRandomId();
+  const mimeType = inferAudioMimeType(
+    attachment.filename,
+    attachment.mimeType || rawBlob.type
+  );
+  const res = await withPromiseTimeout(
+    api.uploadMedia({
+      attachmentId,
+      noteId,
+      kind: 'audio',
+      filename: attachment.filename,
+      mimeType,
+      base64Data,
+      sourcePlatform: 'web',
+    }),
+    35_000,
+    `Uploading "${attachment.filename}"`,
+    signal
+  );
+  if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
+    onRegisterFallback?.(res.url, res.fallbackUrl);
+  }
+  await cacheMediaDataUrl(res.url, base64Data).catch(() => {});
+  return { kind: 'audio', url: res.url };
+}
+
 export async function importParsedKeepNotes(options: {
   uid: string;
   userEmail: string;
   parsedNotes: ParsedKeepNote[];
   existingNotes: Note[];
   reimportMode?: 'skip_existing' | 'update_imported';
-  startIndex?: number;
   onlyExternalIds?: Set<string>;
+  skipCompletedExternalIds?: Set<string>;
+  concurrency?: number;
+  batchSize?: number;
+  attachmentConcurrency?: number;
   signal?: AbortSignal;
+  attachmentSignal?: AbortSignal;
   onProgress?: (progress: KeepImportProgress) => void;
+  onNotesPhaseComplete?: (info: {
+    totalDiscovered: number;
+    alreadyImportedCount: number;
+    totalEligible: number;
+    importedCount: number;
+    updatedCount: number;
+    skippedDuplicates: number;
+    failedCount: number;
+    attachmentsTotal: number;
+  }) => void;
   onRegisterFallback?: (primary: string, fallback: string) => void;
+  adapters?: KeepImportAdapters;
 }): Promise<KeepImportResult> {
   const {
     uid,
@@ -1374,15 +1735,30 @@ export async function importParsedKeepNotes(options: {
     parsedNotes,
     existingNotes,
     reimportMode = 'skip_existing',
-    startIndex = 0,
     onlyExternalIds,
+    skipCompletedExternalIds,
+    concurrency = 5,
+    batchSize = 10,
+    attachmentConcurrency = 3,
     signal,
+    attachmentSignal,
     onProgress,
+    onNotesPhaseComplete,
     onRegisterFallback,
+    adapters,
   } = options;
 
-  // Map ONLY previously imported Google Keep notes belonging to the authenticated uid.
-  // Native user-created notes never have externalKeepId / importSource === 'google_keep' and are never touched.
+  const startedAt = Date.now();
+  const workerConcurrency = Math.max(1, Math.min(10, Math.round(concurrency)));
+  const chunkBatchSize = Math.max(1, Math.min(50, Math.round(batchSize)));
+  const mediaConcurrency = Math.max(1, Math.min(6, Math.round(attachmentConcurrency)));
+
+  const persistBatch = adapters?.persistBatch || batchUpsertNotesInFirestore;
+  const persistSingleCreate = adapters?.persistSingleCreate || createNoteInFirestore;
+  const persistSingleUpdate = adapters?.persistSingleUpdate || updateNoteInFirestore;
+  const uploadAttachmentFn = adapters?.uploadAttachment || defaultUploadKeepAttachment;
+
+  // Preload ONLY imported Google Keep notes belonging to uid (manual user notes are never touched)
   const existingImportedByExternalId = new Map<string, Note>();
   for (const note of existingNotes) {
     if (
@@ -1394,99 +1770,57 @@ export async function importParsedKeepNotes(options: {
     }
   }
 
+  // Step 1: Pre-classify every discovered note upfront for mathematically accurate progress
+  interface EligibleEntry {
+    item: ParsedKeepNote;
+    existingMatch: Note | null;
+    targetNoteId: string;
+    displayTitle: string;
+  }
+
+  const totalDiscovered = parsedNotes.length;
   const seenInBatch = new Set<string>();
-  let importedCount = 0;
-  let updatedCount = 0;
-  let skippedDuplicates = 0;
-  let failedCount = 0;
-  const failedExternalIds: string[] = [];
-  const discoveredLabelsSet = new Set<string>();
-  const errors: string[] = [];
-  const total = parsedNotes.length;
-  let nextResumeIndex = total;
-  let interrupted = false;
+  const eligibleEntries: EligibleEntry[] = [];
+  let alreadyImportedCount = 0;
+  let intraBatchSkipped = 0;
+  let invalidSkipped = 0;
+  let plannedAttachmentsTotal = 0;
 
-  const uploadAttachmentsForNote = async (
-    noteId: string,
-    displayTitle: string,
-    attachments: ParsedKeepAttachment[]
-  ) => {
-    const imageUris: string[] = [];
-    const audioUris: string[] = [];
-
-    for (const att of attachments) {
-      try {
-        const rawBlob = await att.loadBlob();
-        if (!rawBlob || rawBlob.size === 0) continue;
-
-        if (att.kind === 'image') {
-          const file = new File([rawBlob], att.filename, {
-            type: att.mimeType || rawBlob.type || 'image/jpeg',
-          });
-          const compressed = await compressImageFile(file);
-          const attachmentId = safeRandomId();
-          const res = await api.uploadMedia({
-            attachmentId,
-            noteId,
-            kind: 'image',
-            filename: att.filename,
-            mimeType: compressed.mimeType,
-            base64Data: compressed.base64,
-            thumbnailBase64: compressed.thumbnailBase64 || undefined,
-            width: compressed.width,
-            height: compressed.height,
-            sourcePlatform: 'web',
-          });
-          if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
-            onRegisterFallback?.(res.url, res.fallbackUrl);
-          }
-          if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
-            onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
-          }
-          await cacheMediaDataUrl(res.url, compressed.base64);
-          if (compressed.thumbnailBase64) {
-            await cacheMediaDataUrl(res.url, compressed.thumbnailBase64, true);
-          }
-          imageUris.push(res.url);
-        } else {
-          if (rawBlob.size > 20 * 1024 * 1024) continue;
-          const base64Data = await blobToBase64(rawBlob);
-          const attachmentId = safeRandomId();
-          const mimeType = inferAudioMimeType(att.filename, att.mimeType || rawBlob.type);
-          const res = await api.uploadMedia({
-            attachmentId,
-            noteId,
-            kind: 'audio',
-            filename: att.filename,
-            mimeType,
-            base64Data,
-            sourcePlatform: 'web',
-          });
-          if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
-            onRegisterFallback?.(res.url, res.fallbackUrl);
-          }
-          await cacheMediaDataUrl(res.url, base64Data);
-          audioUris.push(res.url);
-        }
-      } catch (attErr: any) {
-        errors.push(
-          `Attachment "${att.filename}" on "${displayTitle}": ${attErr?.message || 'upload skipped'}`
-        );
-      }
-    }
-
-    return { imageUris, audioUris };
-  };
-
-  for (let i = Math.max(0, startIndex); i < total; i++) {
-    if (signal?.aborted) {
-      interrupted = true;
-      nextResumeIndex = i;
-      break;
-    }
-
+  for (let i = 0; i < totalDiscovered; i++) {
     const item = parsedNotes[i];
+    if (!item || !item.externalKeepId) {
+      invalidSkipped++;
+      continue;
+    }
+
+    const hasContent =
+      item.title.trim().length > 0 ||
+      item.content.trim().length > 0 ||
+      item.checklist.length > 0 ||
+      item.attachments.length > 0;
+    if (!hasContent) {
+      invalidSkipped++;
+      continue;
+    }
+
     if (onlyExternalIds && !onlyExternalIds.has(item.externalKeepId)) {
+      continue;
+    }
+
+    if (seenInBatch.has(item.externalKeepId)) {
+      intraBatchSkipped++;
+      continue;
+    }
+    seenInBatch.add(item.externalKeepId);
+
+    if (skipCompletedExternalIds?.has(item.externalKeepId)) {
+      alreadyImportedCount++;
+      continue;
+    }
+
+    const existingMatch = existingImportedByExternalId.get(item.externalKeepId) || null;
+    if (existingMatch && reimportMode === 'skip_existing') {
+      alreadyImportedCount++;
       continue;
     }
 
@@ -1496,37 +1830,202 @@ export async function importParsedKeepNotes(options: {
       (item.checklist[0]?.text || '').slice(0, 48) ||
       `Google Keep note ${i + 1}`;
 
-    onProgress?.({
-      phase: 'importing',
-      current: i + 1,
-      total,
+    const targetNoteId = existingMatch
+      ? existingMatch.id
+      : await computeStableKeepNoteDocId(uid, item.externalKeepId);
+
+    eligibleEntries.push({
+      item,
+      existingMatch,
+      targetNoteId,
+      displayTitle,
+    });
+    plannedAttachmentsTotal += item.attachments.length;
+  }
+
+  const totalEligible = eligibleEntries.length;
+  const skippedDuplicates = alreadyImportedCount + intraBatchSkipped;
+
+  let importedCount = 0;
+  let updatedCount = 0;
+  let failedCount = 0;
+  let attachmentsTotal = plannedAttachmentsTotal;
+  let attachmentsCompleted = 0;
+  let attachmentsFailed = 0;
+
+  const completedExternalIds = new Set<string>(
+    skipCompletedExternalIds ? Array.from(skipCompletedExternalIds) : []
+  );
+  const failedExternalIdsSet = new Set<string>();
+  const failedAttachmentExternalIdsSet = new Set<string>();
+  const discoveredLabelsSet = new Set<string>();
+  const errors: string[] = [];
+  const methodForCheckpoint: 'google_keep_api' | 'google_takeout' =
+    parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
+
+  interface AttachmentTask {
+    noteId: string;
+    externalKeepId: string;
+    displayTitle: string;
+    attachment: ParsedKeepAttachment;
+    existingImageUris: string[];
+    existingAudioUris: string[];
+  }
+
+  const attachmentTasks: AttachmentTask[] = [];
+  let lastEmitAt = 0;
+
+  const emitProgress = (
+    phase: KeepImportProgress['phase'],
+    currentStage: string,
+    currentTitle: string,
+    force = false
+  ) => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastEmitAt < 85) return;
+    lastEmitAt = now;
+
+    const completedEligible = Math.min(totalEligible, importedCount + updatedCount + failedCount);
+    const remainingEligible = Math.max(0, totalEligible - completedEligible);
+    const notesProgressPct =
+      totalEligible === 0
+        ? 100
+        : phase === 'importing_notes' || phase === 'preparing'
+          ? Math.min(99, Math.round((completedEligible / totalEligible) * 100))
+          : 100;
+
+    const attachmentsHandled = Math.min(
+      attachmentsTotal,
+      attachmentsCompleted + attachmentsFailed
+    );
+    const attachmentsRemaining = Math.max(0, attachmentsTotal - attachmentsHandled);
+    const attachmentsProgressPct =
+      attachmentsTotal === 0
+        ? 100
+        : phase === 'done'
+          ? 100
+          : Math.min(99, Math.round((attachmentsHandled / attachmentsTotal) * 100));
+
+    const totalWorkUnits = totalEligible + attachmentsTotal;
+    const completedWorkUnits = completedEligible + attachmentsHandled;
+    let progressPct = 0;
+    if (phase === 'done') {
+      progressPct = 100;
+    } else if (totalWorkUnits === 0) {
+      progressPct = phase === 'interrupted' ? 0 : 100;
+    } else {
+      progressPct = Math.min(99, Math.round((completedWorkUnits / totalWorkUnits) * 100));
+    }
+
+    onProgress({
+      phase,
+      totalDiscovered,
+      alreadyImportedCount,
+      totalEligible,
+      completedEligible,
+      remainingEligible,
+      current: completedEligible,
+      total: totalEligible,
       importedCount,
       updatedCount,
       skippedDuplicates,
+      intraBatchSkipped,
+      invalidSkipped,
       failedCount,
-      currentTitle: displayTitle,
+      attachmentsTotal,
+      attachmentsCompleted,
+      attachmentsFailed,
+      attachmentsRemaining,
+      notesProgressPct,
+      attachmentsProgressPct,
+      progressPct,
+      concurrency: workerConcurrency,
+      currentStage,
+      currentTitle,
+    });
+  };
+
+  emitProgress(
+    'preparing',
+    'Preparing concurrent import...',
+    totalEligible > 0 ? `${totalEligible} notes queued` : 'Checking notes...',
+    true
+  );
+
+  // Build batch chunks so Phase 1 commits notes rapidly via Firestore WriteBatch workers
+  const batchChunks: EligibleEntry[][] = [];
+  for (let i = 0; i < eligibleEntries.length; i += chunkBatchSize) {
+    batchChunks.push(eligibleEntries.slice(i, i + chunkBatchSize));
+  }
+
+  const recordNoteSuccess = (entry: EligibleEntry, now: number) => {
+    const { item, existingMatch, targetNoteId, displayTitle } = entry;
+    for (const lbl of item.labels) {
+      discoveredLabelsSet.add(lbl);
+    }
+    completedExternalIds.add(item.externalKeepId);
+
+    const existingImageUris = existingMatch ? [...existingMatch.imageUris] : [];
+    const existingAudioUris = existingMatch ? [...existingMatch.audioUris] : [];
+
+    existingImportedByExternalId.set(item.externalKeepId, {
+      id: targetNoteId,
+      userId: uid,
+      title: item.title,
+      content: item.content,
+      color: item.color,
+      isPinned: item.isInTrash ? false : item.isPinned,
+      isArchived: item.isInTrash ? false : item.isArchived,
+      isInTrash: item.isInTrash,
+      trashDeletedAt: item.isInTrash ? now : null,
+      labels: item.labels,
+      checklist: item.checklist,
+      imageUris: existingImageUris,
+      drawingUris: existingMatch ? [...existingMatch.drawingUris] : [],
+      audioUris: existingAudioUris,
+      reminderTime: existingMatch?.reminderTime ?? null,
+      createdAt: existingMatch?.createdAt ?? item.createdAt,
+      updatedAt: item.updatedAt,
+      importSource: 'google_keep',
+      externalKeepId: item.externalKeepId,
+      importedAt: existingMatch?.importedAt ?? now,
+      lastSyncedAt: now,
+      importedFromEmail: userEmail,
+      importedMethod: item.method,
     });
 
-    if (seenInBatch.has(item.externalKeepId)) {
-      skippedDuplicates++;
-      continue;
-    }
-    seenInBatch.add(item.externalKeepId);
-
-    const existingMatch = existingImportedByExternalId.get(item.externalKeepId);
     if (existingMatch) {
-      if (reimportMode === 'skip_existing') {
-        skippedDuplicates++;
-        continue;
-      }
+      updatedCount++;
+    } else {
+      importedCount++;
+    }
 
-      // Synchronize / update previously imported Google Keep note belonging strictly to uid
-      try {
-        for (const lbl of item.labels) {
-          discoveredLabelsSet.add(lbl);
-        }
-        const now = Date.now();
-        await updateNoteInFirestore(uid, existingMatch.id, {
+    // Enqueue Priority 3 & 4 attachments separately so they NEVER block saving note text
+    if (!existingMatch && item.attachments.length > 0) {
+      for (const att of item.attachments) {
+        attachmentTasks.push({
+          noteId: targetNoteId,
+          externalKeepId: item.externalKeepId,
+          displayTitle,
+          attachment: att,
+          existingImageUris,
+          existingAudioUris,
+        });
+      }
+    } else if (existingMatch && item.attachments.length > 0) {
+      // Updating existing imported note without re-uploading attachments unless missing
+      attachmentsTotal = Math.max(0, attachmentsTotal - item.attachments.length);
+    }
+  };
+
+  const toBatchItem = (entry: EligibleEntry, now: number): BatchUpsertNoteItem => {
+    const { item, existingMatch, targetNoteId } = entry;
+    if (existingMatch) {
+      return {
+        id: targetNoteId,
+        mode: 'update',
+        data: {
           title: item.title,
           content: item.content,
           color: item.color,
@@ -1538,112 +2037,297 @@ export async function importParsedKeepNotes(options: {
           lastSyncedAt: now,
           importedFromEmail: userEmail,
           importedMethod: item.method,
+        },
+      };
+    }
+
+    return {
+      id: targetNoteId,
+      mode: 'create',
+      data: {
+        title: item.title,
+        content: item.content,
+        color: item.color,
+        isPinned: item.isInTrash ? false : item.isPinned,
+        isArchived: item.isInTrash ? false : item.isArchived,
+        isInTrash: item.isInTrash,
+        labels: item.labels,
+        checklist: item.checklist,
+        imageUris: [],
+        drawingUris: [],
+        audioUris: [],
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        importSource: 'google_keep',
+        externalKeepId: item.externalKeepId,
+        importedAt: now,
+        lastSyncedAt: now,
+        importedFromEmail: userEmail,
+        importedMethod: item.method,
+      },
+    };
+  };
+
+  // Phase 1: Parallel Firestore batch note workers (saves Priority 1 & 2 content immediately)
+  if (batchChunks.length > 0) {
+    emitProgress(
+      'importing_notes',
+      `Saving notes concurrently (${workerConcurrency} workers)...`,
+      eligibleEntries[0]?.displayTitle || 'Importing notes...',
+      true
+    );
+
+    await runConcurrentPool(
+      batchChunks,
+      workerConcurrency,
+      async (chunk) => {
+        if (signal?.aborted) return;
+        const now = Date.now();
+        const batchPayload = chunk.map((e) => toBatchItem(e, now));
+        const chunkLastTitle = chunk[chunk.length - 1]?.displayTitle || 'Notes batch';
+
+        try {
+          await retryWithBackoff(
+            () => persistBatch(uid, batchPayload, 15_000),
+            { maxAttempts: 2, baseDelayMs: 300, signal }
+          );
+          for (const entry of chunk) {
+            recordNoteSuccess(entry, now);
+          }
+          emitProgress(
+            'importing_notes',
+            `Saving notes concurrently (${workerConcurrency} workers)...`,
+            chunkLastTitle
+          );
+        } catch (batchErr: any) {
+          if (signal?.aborted || isAbortLikeError(batchErr)) return;
+
+          // Isolate failure: fall back to concurrent single-note writes for this small chunk
+          await runConcurrentPool(
+            chunk,
+            workerConcurrency,
+            async (entry) => {
+              if (signal?.aborted) return;
+              const entryNow = Date.now();
+              const singleItem = toBatchItem(entry, entryNow);
+              try {
+                await retryWithBackoff(
+                  async () => {
+                    if (singleItem.mode === 'create') {
+                      await persistSingleCreate(
+                        uid,
+                        { ...singleItem.data, id: singleItem.id },
+                        10_000
+                      );
+                    } else {
+                      await persistSingleUpdate(uid, singleItem.id, singleItem.data, 10_000);
+                    }
+                  },
+                  { maxAttempts: 2, baseDelayMs: 250, signal }
+                );
+                recordNoteSuccess(entry, entryNow);
+              } catch (singleErr: any) {
+                if (signal?.aborted || isAbortLikeError(singleErr)) return;
+                failedCount++;
+                failedExternalIdsSet.add(entry.item.externalKeepId);
+                attachmentsTotal = Math.max(
+                  0,
+                  attachmentsTotal - entry.item.attachments.length
+                );
+                errors.push(
+                  `"${entry.displayTitle}": ${singleErr?.message || 'Failed to save note'}`
+                );
+              }
+              emitProgress(
+                'importing_notes',
+                `Saving notes concurrently (${workerConcurrency} workers)...`,
+                entry.displayTitle
+              );
+            },
+            signal
+          );
+        }
+
+        // Persist lightweight checkpoint so interrupted runs resume accurately
+        saveKeepImportCheckpoint(uid, {
+          uid,
+          method: methodForCheckpoint,
+          reimportMode,
+          totalDiscovered,
+          completedExternalIds: Array.from(completedExternalIds),
+          failedExternalIds: Array.from(failedExternalIdsSet),
+          updatedAt: Date.now(),
         });
-        updatedCount++;
-      } catch (err: any) {
-        failedCount++;
-        failedExternalIds.push(item.externalKeepId);
-        errors.push(`"${displayTitle}": ${err?.message || 'Failed to update imported note'}`);
-      }
-      continue;
-    }
 
-    try {
-      const noteId = safeRandomId();
-      const { imageUris, audioUris } = await uploadAttachmentsForNote(
+        // Yield cleanly to keep mobile UI/Cancel button responsive
+        await new Promise((r) => setTimeout(r, 0));
+      },
+      signal
+    );
+  }
+
+  let interrupted = Boolean(signal?.aborted);
+  const completedCountAfterPhase1 = importedCount + updatedCount + failedCount;
+  if (completedCountAfterPhase1 < totalEligible && signal?.aborted) {
+    interrupted = true;
+  }
+
+  if (!interrupted) {
+    onNotesPhaseComplete?.({
+      totalDiscovered,
+      alreadyImportedCount,
+      totalEligible,
+      importedCount,
+      updatedCount,
+      skippedDuplicates,
+      failedCount,
+      attachmentsTotal,
+    });
+  }
+
+  // Phase 2: Separate non-blocking background attachment worker queue (Priority 3 & 4)
+  if (!interrupted && attachmentTasks.length > 0) {
+    attachmentsTotal = attachmentTasks.length;
+    emitProgress(
+      'processing_attachments',
+      `Processing ${attachmentTasks.length} attachments in background...`,
+      attachmentTasks[0]?.attachment.filename || 'Uploading attachment...',
+      true
+    );
+
+    const mediaSignal = attachmentSignal || signal;
+    const uploadedByNoteId = new Map<
+      string,
+      { imageUris: string[]; audioUris: string[] }
+    >();
+
+    // Track per-note updates sequentially per noteId so imageUris arrays don't race
+    const notePatchChain = new Map<string, Promise<void>>();
+    const enqueueNoteMediaPatch = (noteId: string, kind: 'image' | 'audio', url: string) => {
+      const prev = notePatchChain.get(noteId) || Promise.resolve();
+      const next = prev.then(async () => {
+        let state = uploadedByNoteId.get(noteId);
+        if (!state) {
+          state = { imageUris: [], audioUris: [] };
+          uploadedByNoteId.set(noteId, state);
+        }
+        const targetArr = kind === 'image' ? state.imageUris : state.audioUris;
+        if (!targetArr.includes(url)) targetArr.push(url);
+        const patch: Partial<Note> =
+          kind === 'image'
+            ? { imageUris: [...state.imageUris], lastSyncedAt: Date.now() }
+            : { audioUris: [...state.audioUris], lastSyncedAt: Date.now() };
+        await retryWithBackoff(
+          () => persistSingleUpdate(uid, noteId, patch, 12_000),
+          { maxAttempts: 2, baseDelayMs: 300, signal: mediaSignal }
+        );
+      });
+      notePatchChain.set(
         noteId,
-        displayTitle,
-        item.attachments
+        next.catch(() => {})
       );
+      return next;
+    };
 
-      for (const lbl of item.labels) {
-        discoveredLabelsSet.add(lbl);
-      }
+    await runConcurrentPool(
+      attachmentTasks,
+      mediaConcurrency,
+      async (task) => {
+        if (mediaSignal?.aborted) return;
+        try {
+          const uploaded = await retryWithBackoff(
+            () =>
+              uploadAttachmentFn({
+                uid,
+                noteId: task.noteId,
+                displayTitle: task.displayTitle,
+                attachment: task.attachment,
+                signal: mediaSignal,
+                onRegisterFallback,
+              }),
+            { maxAttempts: 2, baseDelayMs: 400, signal: mediaSignal }
+          );
+          await enqueueNoteMediaPatch(task.noteId, uploaded.kind, uploaded.url);
+          attachmentsCompleted++;
+        } catch (attErr: any) {
+          if (mediaSignal?.aborted && isAbortLikeError(attErr)) return;
+          attachmentsFailed++;
+          failedAttachmentExternalIdsSet.add(task.externalKeepId);
+          errors.push(
+            `Attachment "${task.attachment.filename}" on "${task.displayTitle}": ${
+              attErr?.message || 'upload failed'
+            }`
+          );
+        }
 
-      const now = Date.now();
-      const createdNoteId = await createNoteInFirestore(uid, {
-        id: noteId,
-        title: item.title,
-        content: item.content,
-        color: item.color,
-        isPinned: item.isInTrash ? false : item.isPinned,
-        isArchived: item.isInTrash ? false : item.isArchived,
-        isInTrash: item.isInTrash,
-        labels: item.labels,
-        checklist: item.checklist,
-        imageUris,
-        drawingUris: [],
-        audioUris,
-        createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
-        importSource: 'google_keep',
-        externalKeepId: item.externalKeepId,
-        importedAt: now,
-        lastSyncedAt: now,
-        importedFromEmail: userEmail,
-        importedMethod: item.method,
-      });
+        emitProgress(
+          'processing_attachments',
+          `Processing attachments (${attachmentsCompleted + attachmentsFailed}/${attachmentsTotal})...`,
+          task.attachment.filename
+        );
+      },
+      mediaSignal
+    );
 
-      existingImportedByExternalId.set(item.externalKeepId, {
-        id: createdNoteId,
-        userId: uid,
-        title: item.title,
-        content: item.content,
-        color: item.color,
-        isPinned: item.isInTrash ? false : item.isPinned,
-        isArchived: item.isInTrash ? false : item.isArchived,
-        isInTrash: item.isInTrash,
-        trashDeletedAt: item.isInTrash ? now : null,
-        labels: item.labels,
-        checklist: item.checklist,
-        imageUris,
-        drawingUris: [],
-        audioUris,
-        reminderTime: null,
-        createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
-        importSource: 'google_keep',
-        externalKeepId: item.externalKeepId,
-        importedAt: now,
-        lastSyncedAt: now,
-        importedFromEmail: userEmail,
-        importedMethod: item.method,
-      });
-      importedCount++;
-    } catch (err: any) {
-      failedCount++;
-      failedExternalIds.push(item.externalKeepId);
-      errors.push(`"${displayTitle}": ${err?.message || 'Failed to save note'}`);
-    }
-
-    // Yield briefly on large imports so React renders progress smoothly & cancel responds fast
-    if (i % 5 === 4) {
-      await new Promise((r) => setTimeout(r, 0));
+    await Promise.allSettled(Array.from(notePatchChain.values()));
+    if (mediaSignal?.aborted) {
+      interrupted = true;
     }
   }
 
-  onProgress?.({
-    phase: interrupted ? 'interrupted' : 'done',
-    current: interrupted ? nextResumeIndex : total,
-    total,
-    importedCount,
-    updatedCount,
-    skippedDuplicates,
-    failedCount,
-    currentTitle: '',
-  });
+  const remainingExternalIds = eligibleEntries
+    .filter(
+      (e) =>
+        !completedExternalIds.has(e.item.externalKeepId) &&
+        !failedExternalIdsSet.has(e.item.externalKeepId)
+    )
+    .map((e) => e.item.externalKeepId);
+
+  if (!interrupted && remainingExternalIds.length === 0) {
+    saveKeepImportCheckpoint(uid, null);
+  } else {
+    saveKeepImportCheckpoint(uid, {
+      uid,
+      method: methodForCheckpoint,
+      reimportMode,
+      totalDiscovered,
+      completedExternalIds: Array.from(completedExternalIds),
+      failedExternalIds: Array.from(failedExternalIdsSet),
+      updatedAt: Date.now(),
+    });
+  }
+
+  emitProgress(
+    interrupted ? 'interrupted' : 'done',
+    interrupted
+      ? 'Import paused safely. Your imported notes have been saved.'
+      : 'Google Keep Import Completed!',
+    '',
+    true
+  );
 
   return {
-    totalFound: total,
+    totalDiscovered,
+    totalFound: totalDiscovered,
+    alreadyImportedCount,
+    totalEligible,
     importedCount,
     updatedCount,
     skippedDuplicates,
+    intraBatchSkipped,
+    invalidSkipped,
     failedCount,
+    attachmentsTotal,
+    attachmentsCompleted,
+    attachmentsFailed,
     interrupted,
-    nextResumeIndex,
-    failedExternalIds,
+    completedExternalIds: Array.from(completedExternalIds),
+    remainingExternalIds,
+    failedExternalIds: Array.from(failedExternalIdsSet),
+    failedAttachmentExternalIds: Array.from(failedAttachmentExternalIdsSet),
     discoveredLabels: Array.from(discoveredLabelsSet),
     errors,
+    durationMs: Date.now() - startedAt,
   };
 }
 

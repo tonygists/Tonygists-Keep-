@@ -426,19 +426,37 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
 
 const inFlightNoteCreations = new Map<string, Promise<void>>();
 
-export async function createNoteInFirestore(
-  uid: string,
-  initial: Partial<Note> & { id?: string } = {}
-): Promise<string> {
-  const noteId = initial.id || safeRandomId();
-  const path = `users/${uid}/notes/${noteId}`;
-  const isInTrash = Boolean(initial.isInTrash);
+async function withFirestoreTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err: any = new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
+          err.isTimeout = true;
+          err.code = 'deadline-exceeded';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
-  const payload = {
+export function buildCreateNotePayload(uid: string, initial: Partial<Note> & { id?: string } = {}) {
+  const isInTrash = Boolean(initial.isInTrash);
+  return {
     userId: uid,
     title: String(initial.title || '').slice(0, 5000),
     content: String(initial.content || '').slice(0, 200000),
-    color: normalizeHexColor(initial.color),
+    color: normalizeHexColor(initial.color).slice(0, 32),
     isPinned: isInTrash ? false : Boolean(initial.isPinned),
     pinned: isInTrash ? false : Boolean(initial.isPinned),
     isArchived: isInTrash ? false : Boolean(initial.isArchived),
@@ -446,15 +464,15 @@ export async function createNoteInFirestore(
     isInTrash,
     inTrash: isInTrash,
     trashDeletedAt: isInTrash ? Timestamp.now() : null,
-    labels: (initial.labels || []).slice(0, 50),
+    labels: (initial.labels || []).map(String).filter(Boolean).slice(0, 50),
     checklist: (initial.checklist || []).slice(0, 500).map((c) => ({
       id: String(c.id),
       text: String(c.text || ''),
       isChecked: Boolean(c.isChecked),
     })),
-    imageUris: (initial.imageUris || []).slice(0, 50),
-    drawingUris: (initial.drawingUris || []).slice(0, 50),
-    audioUris: (initial.audioUris || []).slice(0, 50),
+    imageUris: (initial.imageUris || []).map(String).filter(Boolean).slice(0, 50),
+    drawingUris: (initial.drawingUris || []).map(String).filter(Boolean).slice(0, 50),
+    audioUris: (initial.audioUris || []).map(String).filter(Boolean).slice(0, 50),
     reminderTime: initial.reminderTime ?? null,
     ...(initial.importSource ? { importSource: initial.importSource } : {}),
     ...(initial.externalKeepId
@@ -475,14 +493,88 @@ export async function createNoteInFirestore(
         ? Timestamp.fromMillis(initial.updatedAt)
         : serverTimestamp(),
   };
+}
+
+export interface BatchUpsertNoteItem {
+  id: string;
+  mode: 'create' | 'update';
+  data: Partial<Note>;
+}
+
+/**
+ * Bulk writes up to 400 notes per Firestore WriteBatch with timeout protection
+ * and automatic fallback between androidDb and defaultDb.
+ */
+export async function batchUpsertNotesInFirestore(
+  uid: string,
+  items: BatchUpsertNoteItem[],
+  timeoutMs = 15_000
+): Promise<void> {
+  if (items.length === 0) return;
+  const path = `users/${uid}/notes`;
+  const MAX_OPS_PER_BATCH = 400;
+
+  for (let offset = 0; offset < items.length; offset += MAX_OPS_PER_BATCH) {
+    const chunk = items.slice(offset, offset + MAX_OPS_PER_BATCH);
+
+    const commitToDb = async (targetDb: Firestore, dbKey: 'android' | 'default') => {
+      const batch = writeBatch(targetDb);
+      for (const entry of chunk) {
+        const ref = doc(targetDb, 'users', uid, 'notes', entry.id);
+        const payload =
+          entry.mode === 'create'
+            ? buildCreateNotePayload(uid, { ...entry.data, id: entry.id })
+            : sanitizeNotePayload(uid, entry.data);
+        batch.set(ref, payload, { merge: true });
+      }
+      await withFirestoreTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Firestore batch upsert (${chunk.length} notes)`
+      );
+      for (const entry of chunk) {
+        const existing = noteDbTracker.get(entry.id) || new Set<'android' | 'default'>();
+        existing.add(dbKey);
+        noteDbTracker.set(entry.id, existing);
+      }
+    };
+
+    try {
+      await commitToDb(androidDb, 'android');
+    } catch (primaryError) {
+      try {
+        await commitToDb(defaultDb, 'default');
+      } catch {
+        handleFirestoreError(primaryError, OperationType.WRITE, path);
+      }
+    }
+  }
+}
+
+export async function createNoteInFirestore(
+  uid: string,
+  initial: Partial<Note> & { id?: string } = {},
+  timeoutMs = 15_000
+): Promise<string> {
+  const noteId = initial.id || safeRandomId();
+  const path = `users/${uid}/notes/${noteId}`;
+  const payload = buildCreateNotePayload(uid, { ...initial, id: noteId });
 
   const runCreate = async () => {
     try {
-      await setDoc(doc(androidDb, 'users', uid, 'notes', noteId), payload, { merge: true });
+      await withFirestoreTimeout(
+        setDoc(doc(androidDb, 'users', uid, 'notes', noteId), payload, { merge: true }),
+        timeoutMs,
+        'Firestore note create'
+      );
       noteDbTracker.set(noteId, new Set(['android']));
     } catch (primaryError) {
       try {
-        await setDoc(doc(defaultDb, 'users', uid, 'notes', noteId), payload, { merge: true });
+        await withFirestoreTimeout(
+          setDoc(doc(defaultDb, 'users', uid, 'notes', noteId), payload, { merge: true }),
+          timeoutMs,
+          'Firestore fallback note create'
+        );
         noteDbTracker.set(noteId, new Set(['default']));
       } catch {
         handleFirestoreError(primaryError, OperationType.CREATE, path);
@@ -501,7 +593,8 @@ export async function createNoteInFirestore(
 export async function updateNoteInFirestore(
   uid: string,
   noteId: string,
-  patch: Partial<Note>
+  patch: Partial<Note>,
+  timeoutMs = 15_000
 ): Promise<void> {
   const pendingCreate = inFlightNoteCreations.get(noteId);
   if (pendingCreate) {
@@ -515,7 +608,11 @@ export async function updateNoteInFirestore(
 
   for (const targetDb of targets) {
     try {
-      await setDoc(doc(targetDb, 'users', uid, 'notes', noteId), payload, { merge: true });
+      await withFirestoreTimeout(
+        setDoc(doc(targetDb, 'users', uid, 'notes', noteId), payload, { merge: true }),
+        timeoutMs,
+        'Firestore note update'
+      );
       succeeded = true;
     } catch (err) {
       lastError = err;
