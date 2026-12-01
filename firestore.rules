@@ -1,0 +1,463 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net — default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // GLOBAL HARDENED PRIMITIVES (Eight Pillars)
+    // =========================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && isEmailVerified();
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'tonygists@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isTimestampOrEpoch(val) {
+      return val is timestamp || (val is int && val >= 0) || (val is float && val >= 0);
+    }
+
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data) || data[field] is int || data[field] is float;
+    }
+
+    function isOptionalNullableTimestampOrEpoch(data, field) {
+      return !(field in data) || data[field] == null || isTimestampOrEpoch(data[field]);
+    }
+
+    function isOptionalStringArray(data, field, maxLen) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= maxLen &&
+        (data[field].size() == 0 || data[field][0] is string)
+      );
+    }
+
+    function isOptionalBoundedList(data, field, maxLen) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    // =========================================================
+    // ENTITY VALIDATION BLUEPRINTS
+    // =========================================================
+    function hasValidNoteIdentity(data, userId) {
+      return (
+        (('userId' in data && data.userId is string && data.userId == userId) ||
+         ('uid' in data && data.uid is string && data.uid == userId)) &&
+        (!('userId' in data) || (data.userId is string && data.userId.size() <= 128 && data.userId == userId)) &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128 && data.uid == userId))
+      );
+    }
+
+    function hasOnlyAllowedNoteKeys(data) {
+      return data.keys().hasOnly([
+        'userId',
+        'uid',
+        'title',
+        'content',
+        'body',
+        'text',
+        'color',
+        'isPinned',
+        'pinned',
+        'isStarred',
+        'starred',
+        'isFavorite',
+        'favorite',
+        'isArchived',
+        'archived',
+        'isInTrash',
+        'inTrash',
+        'isTrashed',
+        'trashed',
+        'isDeleted',
+        'deleted',
+        'permanentlyDeleted',
+        'isPermanentlyDeleted',
+        'deletedForever',
+        'status',
+        'trashDeletedAt',
+        'deletedAt',
+        'labels',
+        'checklist',
+        'checklistItems',
+        'items',
+        'imageUris',
+        'images',
+        'drawingUris',
+        'drawings',
+        'audioUris',
+        'audios',
+        'attachments',
+        'reminderTime',
+        'reminderAt',
+        'sourcePlatform',
+        'importSource',
+        'externalKeepId',
+        'importedAt',
+        'lastSyncedAt',
+        'importedFromEmail',
+        'importedMethod',
+        'syncVersion',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    function isValidNote(data, userId) {
+      return (
+        data is map &&
+        hasValidNoteIdentity(data, userId) &&
+        hasOnlyAllowedNoteKeys(data) &&
+        isOptionalBoundedString(data, 'title', 5000) &&
+        isOptionalBoundedString(data, 'content', 200000) &&
+        isOptionalBoundedString(data, 'body', 200000) &&
+        isOptionalBoundedString(data, 'text', 200000) &&
+        isOptionalBoundedString(data, 'color', 32) &&
+        isOptionalBoundedString(data, 'status', 32) &&
+        isOptionalBoundedString(data, 'sourcePlatform', 32) &&
+        isOptionalBoundedString(data, 'importSource', 64) &&
+        isOptionalBoundedString(data, 'externalKeepId', 512) &&
+        isOptionalBoundedString(data, 'importedFromEmail', 320) &&
+        isOptionalBoundedString(data, 'importedMethod', 64) &&
+        isOptionalBool(data, 'isPinned') &&
+        isOptionalBool(data, 'pinned') &&
+        isOptionalBool(data, 'isStarred') &&
+        isOptionalBool(data, 'starred') &&
+        isOptionalBool(data, 'isFavorite') &&
+        isOptionalBool(data, 'favorite') &&
+        isOptionalBool(data, 'isArchived') &&
+        isOptionalBool(data, 'archived') &&
+        isOptionalBool(data, 'isInTrash') &&
+        isOptionalBool(data, 'inTrash') &&
+        isOptionalBool(data, 'isTrashed') &&
+        isOptionalBool(data, 'trashed') &&
+        isOptionalBool(data, 'isDeleted') &&
+        isOptionalBool(data, 'deleted') &&
+        isOptionalBool(data, 'permanentlyDeleted') &&
+        isOptionalBool(data, 'isPermanentlyDeleted') &&
+        isOptionalBool(data, 'deletedForever') &&
+        isOptionalStringArray(data, 'labels', 50) &&
+        isOptionalBoundedList(data, 'checklist', 500) &&
+        isOptionalBoundedList(data, 'checklistItems', 500) &&
+        isOptionalBoundedList(data, 'items', 500) &&
+        isOptionalStringArray(data, 'imageUris', 50) &&
+        isOptionalStringArray(data, 'images', 50) &&
+        isOptionalStringArray(data, 'drawingUris', 50) &&
+        isOptionalStringArray(data, 'drawings', 50) &&
+        isOptionalStringArray(data, 'audioUris', 50) &&
+        isOptionalStringArray(data, 'audios', 50) &&
+        isOptionalBoundedList(data, 'attachments', 50) &&
+        isOptionalNullableTimestampOrEpoch(data, 'reminderTime') &&
+        isOptionalNullableTimestampOrEpoch(data, 'reminderAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'trashDeletedAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'deletedAt') &&
+        isOptionalNumber(data, 'importedAt') &&
+        isOptionalNumber(data, 'lastSyncedAt') &&
+        isOptionalNumber(data, 'syncVersion') &&
+        isOptionalNullableTimestampOrEpoch(data, 'createdAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'updatedAt')
+      );
+    }
+
+    function isNoteImmutableFieldsUnchanged() {
+      return (
+        (!('userId' in existing()) || ('userId' in incoming() && incoming().userId == existing().userId)) &&
+        (!('uid' in existing()) || ('uid' in incoming() && incoming().uid == existing().uid)) &&
+        (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
+      );
+    }
+
+    function isValidNoteTombstone(data, userId, noteId) {
+      return (
+        data is map &&
+        data.keys().hasAll(['noteId', 'userId', 'deletedAtMs', 'deletedByPlatform']) &&
+        data.keys().hasOnly([
+          'noteId',
+          'userId',
+          'deletedAt',
+          'deletedAtMs',
+          'deletedByPlatform',
+          'externalKeepId',
+          'noteUpdatedAt',
+          'updatedAt'
+        ]) &&
+        data.noteId is string &&
+        data.noteId.size() <= 128 &&
+        data.noteId == noteId &&
+        data.userId is string &&
+        data.userId.size() <= 128 &&
+        data.userId == userId &&
+        (data.deletedAtMs is int || data.deletedAtMs is float) &&
+        data.deletedAtMs >= 0 &&
+        data.deletedByPlatform is string &&
+        data.deletedByPlatform.size() <= 32 &&
+        (data.deletedByPlatform == 'web' || data.deletedByPlatform == 'android') &&
+        isOptionalBoundedString(data, 'externalKeepId', 512) &&
+        isOptionalNumber(data, 'noteUpdatedAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'deletedAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'updatedAt')
+      );
+    }
+
+    function isValidKeepTombstone(data, userId) {
+      return (
+        data is map &&
+        data.keys().hasAll(['externalKeepId', 'noteId', 'userId', 'deletedAtMs']) &&
+        data.keys().hasOnly([
+          'externalKeepId',
+          'noteId',
+          'userId',
+          'deletedAt',
+          'deletedAtMs'
+        ]) &&
+        data.externalKeepId is string &&
+        data.externalKeepId.size() >= 1 &&
+        data.externalKeepId.size() <= 512 &&
+        data.noteId is string &&
+        data.noteId.size() >= 1 &&
+        data.noteId.size() <= 128 &&
+        data.userId is string &&
+        data.userId.size() <= 128 &&
+        data.userId == userId &&
+        (data.deletedAtMs is int || data.deletedAtMs is float) &&
+        data.deletedAtMs >= 0 &&
+        isOptionalNullableTimestampOrEpoch(data, 'deletedAt')
+      );
+    }
+
+    function isValidSyncMeta(data, userId) {
+      return (
+        data is map &&
+        data.keys().hasAll(['userId', 'labels']) &&
+        data.keys().hasOnly(['userId', 'labels', 'updatedAtMs', 'updatedAt']) &&
+        data.userId is string &&
+        data.userId.size() <= 128 &&
+        data.userId == userId &&
+        data.labels is list &&
+        data.labels.size() <= 100 &&
+        (data.labels.size() == 0 || data.labels[0] is string) &&
+        isOptionalNumber(data, 'updatedAtMs') &&
+        isOptionalNullableTimestampOrEpoch(data, 'updatedAt')
+      );
+    }
+
+    function isValidSubscription(data, userId) {
+      return (
+        data is map &&
+        data.keys().hasAll(['uid', 'status', 'amountKobo', 'currency']) &&
+        data.keys().hasOnly(['uid', 'status', 'amountKobo', 'currency', 'currentPeriodEndMs']) &&
+        data.uid is string &&
+        data.uid.size() <= 128 &&
+        data.uid == userId &&
+        data.status is string &&
+        data.status.size() <= 64 &&
+        (data.amountKobo is int || data.amountKobo is float) &&
+        data.currency is string &&
+        data.currency.size() <= 16 &&
+        isOptionalNumber(data, 'currentPeriodEndMs')
+      );
+    }
+
+    function isValidAdminAccess(data, userId) {
+      return (
+        data is map &&
+        data.keys().hasAll(['uid', 'unlocked']) &&
+        data.keys().hasOnly(['uid', 'unlocked', 'revokedAtMs']) &&
+        data.uid is string &&
+        data.uid.size() <= 128 &&
+        data.uid == userId &&
+        data.unlocked is bool &&
+        isOptionalNumber(data, 'revokedAtMs')
+      );
+    }
+
+    // =========================================================
+    // COLLECTION MATCH BLOCKS
+    // =========================================================
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) || isAdmin();
+      allow list, write: if false;
+    }
+
+    match /users/{userId}/notes/{noteId} {
+      allow get: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+      allow list: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isValidId(noteId) &&
+        isVerifiedOwner(userId) &&
+        isValidNote(incoming(), userId);
+      allow update: if isValidId(userId) && isValidId(noteId) &&
+        (isVerifiedOwner(userId) || isAdmin()) &&
+        isValidNote(incoming(), userId) && (
+          isAdmin() ||
+          (isNoteImmutableFieldsUnchanged() &&
+           incoming().diff(existing()).affectedKeys().hasOnly([
+             'userId',
+             'uid',
+             'title',
+             'content',
+             'body',
+             'text',
+             'color',
+             'isPinned',
+             'pinned',
+             'isStarred',
+             'starred',
+             'isFavorite',
+             'favorite',
+             'isArchived',
+             'archived',
+             'isInTrash',
+             'inTrash',
+             'isTrashed',
+             'trashed',
+             'isDeleted',
+             'deleted',
+             'permanentlyDeleted',
+             'isPermanentlyDeleted',
+             'deletedForever',
+             'status',
+             'trashDeletedAt',
+             'deletedAt',
+             'labels',
+             'checklist',
+             'checklistItems',
+             'items',
+             'imageUris',
+             'images',
+             'drawingUris',
+             'drawings',
+             'audioUris',
+             'audios',
+             'attachments',
+             'reminderTime',
+             'reminderAt',
+             'sourcePlatform',
+             'importSource',
+             'externalKeepId',
+             'importedAt',
+             'lastSyncedAt',
+             'importedFromEmail',
+             'importedMethod',
+             'syncVersion',
+             'updatedAt'
+           ]))
+        );
+      allow delete: if isValidId(userId) && isValidId(noteId) && (isVerifiedOwner(userId) || isAdmin());
+    }
+
+    match /users/{userId}/noteTombstones/{noteId} {
+      allow get: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+      allow list: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isValidId(noteId) &&
+        isVerifiedOwner(userId) &&
+        isValidNoteTombstone(incoming(), userId, noteId);
+      allow update: if isValidId(userId) && isValidId(noteId) &&
+        isVerifiedOwner(userId) &&
+        isValidNoteTombstone(incoming(), userId, noteId) &&
+        incoming().noteId == existing().noteId &&
+        incoming().userId == existing().userId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'deletedAt',
+          'deletedAtMs',
+          'deletedByPlatform',
+          'externalKeepId',
+          'noteUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(noteId) && (isVerifiedOwner(userId) || isAdmin());
+    }
+
+    match /users/{userId}/keepTombstones/{keepDocId} {
+      allow get: if isValidId(userId) && isValidId(keepDocId) && (isOwner(userId) || isAdmin());
+      allow list: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isValidId(keepDocId) &&
+        isVerifiedOwner(userId) &&
+        isValidKeepTombstone(incoming(), userId);
+      allow update: if isValidId(userId) && isValidId(keepDocId) &&
+        isVerifiedOwner(userId) &&
+        isValidKeepTombstone(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().externalKeepId == existing().externalKeepId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'noteId',
+          'deletedAt',
+          'deletedAtMs'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(keepDocId) && (isVerifiedOwner(userId) || isAdmin());
+    }
+
+    match /users/{userId}/syncMeta/{metaId} {
+      allow get: if isValidId(userId) && isValidId(metaId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId) && isValidId(metaId) &&
+        isVerifiedOwner(userId) &&
+        isValidSyncMeta(incoming(), userId);
+      allow update: if isValidId(userId) && isValidId(metaId) &&
+        isVerifiedOwner(userId) &&
+        isValidSyncMeta(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'labels',
+          'updatedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(metaId) && (isVerifiedOwner(userId) || isAdmin());
+    }
+
+    match /users/{userId}/subscription/{docId} {
+      allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create, update: if isValidId(userId) && isValidId(docId) && isAdmin() && isValidSubscription(incoming(), userId);
+      allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+    }
+
+    match /users/{userId}/adminAccess/{docId} {
+      allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create, update: if isValidId(userId) && isValidId(docId) && isAdmin() && isValidAdminAccess(incoming(), userId);
+      allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+    }
+  }
+}
