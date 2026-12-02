@@ -902,25 +902,12 @@ export default function App() {
     }
   };
 
-  const handleEmptyTrash = async () => {
+  const handleEmptyTrash = () => {
     if (!fbUser) return;
-    const trashedNotes = notes.filter((n) => n.isInTrash);
-    const trashedIds = trashedNotes.map((n) => n.id);
-    if (trashedIds.length === 0) return;
-    if (!window.confirm('Empty Trash? All notes in Trash will be permanently deleted.')) {
-      return;
-    }
-    await emptyTrashInFirestore(fbUser.uid, trashedIds);
-    await api
-      .emptyTrashInCloud(
-        trashedNotes.map((n) => ({
-          noteId: n.id,
-          attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
-        })),
-        'trash_emptied'
-      )
-      .catch(() => {});
-    showToast('Trash emptied & cloud attachments cleaned up');
+    const trashedNotes = notes.filter((n) => n.isInTrash && n.userId === fbUser.uid);
+    if (trashedNotes.length === 0) return;
+    setBulkDeleteModalMode('empty_trash');
+    setBulkDeleteModalOpen(true);
   };
 
   const handleRestoreAllTrash = async () => {
@@ -949,6 +936,95 @@ export default function App() {
     });
   };
 
+  const handleSelectAllVisible = () => {
+    const ids = paginatedNotes.map((n) => n.id);
+    setSelectedIds(new Set(ids));
+  };
+
+  const handleSelectAllAccount = () => {
+    const userNotes = notes.filter((n) => n.userId === fbUser?.uid && !n.isInTrash);
+    setSelectedIds(new Set(userNotes.map((n) => n.id)));
+  };
+
+  const handleExecuteBulkOperation = async (options?: { deleteAllMode?: 'trash' | 'forever' }) => {
+    if (!fbUser) return;
+    setIsBulkProcessing(true);
+    const totalCount =
+      bulkDeleteModalMode === 'delete_all_notes'
+        ? notes.filter((n) => n.userId === fbUser.uid).length
+        : bulkDeleteModalMode === 'empty_trash'
+          ? notes.filter((n) => n.isInTrash && n.userId === fbUser.uid).length
+          : selectedIds.size;
+    setBulkProgress({ current: 0, total: totalCount });
+
+    try {
+      if (bulkDeleteModalMode === 'trash_selected') {
+        const ids = Array.from(selectedIds);
+        await batchTrashNotesInFirestore(fbUser.uid, ids, (p) => setBulkProgress(p));
+        setSelectedIds(new Set());
+        showToast(`Moved ${ids.length} notes to Trash`);
+      } else if (bulkDeleteModalMode === 'restore_selected') {
+        const ids = Array.from(selectedIds);
+        await batchRestoreFromTrashInFirestore(fbUser.uid, ids, (p) => setBulkProgress(p));
+        setSelectedIds(new Set());
+        showToast(`Restored ${ids.length} notes from Trash`);
+      } else if (bulkDeleteModalMode === 'delete_forever_selected') {
+        const ids = Array.from(selectedIds);
+        const targetNotes = notes.filter((n) => selectedIds.has(n.id));
+        const notesMeta = targetNotes.map((n) => ({ id: n.id, externalKeepId: n.externalKeepId }));
+        await batchDeleteNotesForeverInFirestore(fbUser.uid, ids, notesMeta, (p) => setBulkProgress(p));
+        await api
+          .emptyTrashInCloud(
+            targetNotes.map((n) => ({
+              noteId: n.id,
+              attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+            })),
+            'trash_emptied'
+          )
+          .catch(() => {});
+        setSelectedIds(new Set());
+        showToast(`Permanently deleted ${ids.length} notes forever`);
+      } else if (bulkDeleteModalMode === 'empty_trash') {
+        const trashedNotes = notes.filter((n) => n.isInTrash && n.userId === fbUser.uid);
+        const trashedIds = trashedNotes.map((n) => n.id);
+        const notesMeta = trashedNotes.map((n) => ({ id: n.id, externalKeepId: n.externalKeepId }));
+        await emptyTrashInFirestore(fbUser.uid, trashedIds, notesMeta, (p) => setBulkProgress(p));
+        await api
+          .emptyTrashInCloud(
+            trashedNotes.map((n) => ({
+              noteId: n.id,
+              attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+            })),
+            'trash_emptied'
+          )
+          .catch(() => {});
+        showToast('Trash emptied and attachments cleaned up');
+      } else if (bulkDeleteModalMode === 'delete_all_notes') {
+        const mode = options?.deleteAllMode || 'trash';
+        const userNotes = notes.filter((n) => n.userId === fbUser.uid);
+        await deleteAllNotesInFirestore(fbUser.uid, mode, userNotes, (p) => setBulkProgress(p));
+        if (mode === 'forever') {
+          await api
+            .emptyTrashInCloud(
+              userNotes.map((n) => ({
+                noteId: n.id,
+                attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+              })),
+              'trash_emptied'
+            )
+            .catch(() => {});
+        }
+        showToast(mode === 'trash' ? 'All account notes moved to Trash' : 'All account notes deleted forever');
+      }
+      setBulkDeleteModalOpen(false);
+    } catch (err: any) {
+      showToast(err?.message || 'Bulk operation failed');
+    } finally {
+      setIsBulkProcessing(false);
+      setBulkProgress(null);
+    }
+  };
+
   const handleBatchPin = async () => {
     if (!fbUser || selectedIds.size === 0) return;
     const ids = Array.from(selectedIds);
@@ -975,27 +1051,13 @@ export default function App() {
 
   const handleBatchTrash = async () => {
     if (!fbUser || selectedIds.size === 0) return;
-    const ids = Array.from(selectedIds);
     if (activeSection === 'trash') {
-      if (!window.confirm(`Permanently delete ${ids.length} selected notes?`)) return;
-      const targetNotes = notes.filter((n) => selectedIds.has(n.id));
-      await batchDeleteNotesForeverInFirestore(fbUser.uid, ids);
-      await api
-        .emptyTrashInCloud(
-          targetNotes.map((n) => ({
-            noteId: n.id,
-            attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
-          })),
-          'trash_emptied'
-        )
-        .catch(() => {});
+      setBulkDeleteModalMode('delete_forever_selected');
+      setBulkDeleteModalOpen(true);
     } else {
-      await batchUpdateNotesInFirestore(fbUser.uid, ids, {
-        isInTrash: true,
-        isPinned: false,
-      });
+      setBulkDeleteModalMode('trash_selected');
+      setBulkDeleteModalOpen(true);
     }
-    setSelectedIds(new Set());
   };
 
   // Client-side filtered notes (real-time synced with Android Firestore)
@@ -1276,6 +1338,10 @@ export default function App() {
         importedKeepCount={importedKeepCount}
         onOpenAbout={() => setAboutOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenDeleteAllNotes={() => {
+          setBulkDeleteModalMode('delete_all_notes');
+          setBulkDeleteModalOpen(true);
+        }}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1329,6 +1395,24 @@ export default function App() {
           onBatchColor={handleBatchColor}
           onBatchArchive={handleBatchArchive}
           onBatchTrash={handleBatchTrash}
+          isTrashSection={activeSection === 'trash'}
+          onBatchRestore={() => {
+            setBulkDeleteModalMode('restore_selected');
+            setBulkDeleteModalOpen(true);
+          }}
+          onBatchDeleteForever={() => {
+            setBulkDeleteModalMode('delete_forever_selected');
+            setBulkDeleteModalOpen(true);
+          }}
+          visibleCount={paginatedNotes.length}
+          totalSectionCount={filteredNotes.length}
+          totalAccountCount={notes.filter((n) => n.userId === fbUser.uid).length}
+          onSelectAllVisible={handleSelectAllVisible}
+          onSelectAllAccount={handleSelectAllAccount}
+          onOpenDeleteAllNotes={() => {
+            setBulkDeleteModalMode('delete_all_notes');
+            setBulkDeleteModalOpen(true);
+          }}
         />
 
         <main className="flex-1 px-3 sm:px-6 pb-24 pt-2 max-w-7xl w-full mx-auto space-y-6">
@@ -1770,6 +1854,24 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Bulk Deletion & Confirmation Modal */}
+      <BulkDeleteConfirmModal
+        isOpen={bulkDeleteModalOpen}
+        onClose={() => setBulkDeleteModalOpen(false)}
+        mode={bulkDeleteModalMode}
+        targetCount={
+          bulkDeleteModalMode === 'delete_all_notes'
+            ? notes.filter((n) => n.userId === fbUser.uid).length
+            : bulkDeleteModalMode === 'empty_trash'
+              ? notes.filter((n) => n.isInTrash && n.userId === fbUser.uid).length
+              : selectedIds.size
+        }
+        userEmail={userInfo.email}
+        isProcessing={isBulkProcessing}
+        progress={bulkProgress}
+        onConfirm={handleExecuteBulkOperation}
+      />
 
       {/* Subtle Toast Banner */}
       {toastMessage && (
