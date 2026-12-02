@@ -98,6 +98,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenDeleteAllNotes,
   historyRefreshKey = 0,
 }) => {
+  if (!isOpen) return null;
+
   const [keepAuthState, setKeepAuthState] = useState(() => getCachedGoogleKeepAuth(user.uid));
   const [keepAuthBusy, setKeepAuthBusy] = useState(false);
   const [keepNotice, setKeepNotice] = useState<string | null>(null);
@@ -124,8 +126,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setKeepNotice(null);
     refreshKeepState();
   }, [isOpen, refreshKeepState, historyRefreshKey]);
-
-  if (!isOpen) return null;
 
   const handlePrefChange = async (
     patch: Partial<

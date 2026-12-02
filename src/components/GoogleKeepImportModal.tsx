@@ -83,6 +83,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   initialSourceMode = 'google_account',
   initialReimportMode = 'skip_existing',
 }) => {
+  if (!isOpen) return null;
+
   const [activeTab, setActiveTab] = useState<'import' | 'manage' | 'history'>(initialTab);
   const [importSourceMode, setImportSourceMode] = useState<'google_account' | 'takeout'>(
     initialSourceMode
@@ -249,8 +251,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       return changed ? next : prev;
     });
   }, [importedNotes]);
-
-  if (!isOpen) return null;
 
   const handleConnectGoogleKeep = async (options?: {
     forceConsent?: boolean;

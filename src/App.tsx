@@ -1649,108 +1649,121 @@ export default function App() {
       )}
 
       {/* Edit Labels Modal */}
-      <EditLabelsModal
-        isOpen={editLabelsOpen}
-        onClose={() => setEditLabelsOpen(false)}
-        labels={allLabels}
-        onCreateLabel={async (name) => {
-          const next = Array.from(new Set([...allLabels, name]));
-          await handleUpdatePreferences({ customLabels: next });
-        }}
-        onRenameLabel={async (oldName, newName) => {
-          const next = Array.from(
-            new Set(allLabels.map((l) => (l === oldName ? newName : l)))
-          );
-          await handleUpdatePreferences({ customLabels: next });
-          await renameLabelAcrossNotesInFirestore(fbUser.uid, oldName, newName);
-          if (activeSection === 'label' && activeLabel === oldName) {
-            setActiveLabel(newName);
-          }
-        }}
-        onDeleteLabel={async (name) => {
-          const next = allLabels.filter((l) => l !== name);
-          await handleUpdatePreferences({ customLabels: next });
-          await removeLabelFromNotesInFirestore(fbUser.uid, name);
-          if (activeSection === 'label' && activeLabel === name) {
-            setActiveSection('notes');
-            setActiveLabel('');
-          }
-        }}
-      />
+      {editLabelsOpen && (
+        <EditLabelsModal
+          isOpen={editLabelsOpen}
+          onClose={() => setEditLabelsOpen(false)}
+          labels={allLabels}
+          onCreateLabel={async (name) => {
+            const next = Array.from(new Set([...allLabels, name]));
+            await handleUpdatePreferences({ customLabels: next });
+          }}
+          onRenameLabel={async (oldName, newName) => {
+            const next = Array.from(
+              new Set(allLabels.map((l) => (l === oldName ? newName : l)))
+            );
+            await handleUpdatePreferences({ customLabels: next });
+            await renameLabelAcrossNotesInFirestore(fbUser.uid, oldName, newName);
+            if (activeSection === 'label' && activeLabel === oldName) {
+              setActiveLabel(newName);
+            }
+          }}
+          onDeleteLabel={async (name) => {
+            const next = allLabels.filter((l) => l !== name);
+            await handleUpdatePreferences({ customLabels: next });
+            await removeLabelFromNotesInFirestore(fbUser.uid, name);
+            if (activeSection === 'label' && activeLabel === name) {
+              setActiveSection('notes');
+              setActiveLabel('');
+            }
+          }}
+        />
+      )}
 
       {/* Settings Modal */}
-      <SettingsModal
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        user={userInfo}
-        preferences={activePrefs}
-        entitlement={entitlement}
-        notes={notes}
-        storageBytes={storageBytes}
-        isAdmin={isAdminUser}
-        onOpenAdminApk={() => setAdminApkOpen(true)}
-        onOpenAdminPromotions={() => setAdminPromoOpen(true)}
-        onOpenUpgrade={(tab = 'upgrade') => {
-          setPremiumInitialTab(tab);
-          setPremiumModalOpen(true);
-        }}
-        onOpenGoogleKeepImport={(opts) => {
-          setGoogleKeepImportTab(opts?.tab || 'import');
-          setGoogleKeepSourceMode(opts?.sourceMode || 'google_account');
-          setGoogleKeepReimportMode(opts?.reimportMode || 'skip_existing');
-          setGoogleKeepImportOpen(true);
-        }}
-        historyRefreshKey={keepHistoryRefreshKey}
-        onUpdatePreferences={handleUpdatePreferences}
-        onSignOut={handleSignOut}
-      />
+      {settingsOpen && (
+        <SettingsModal
+          isOpen={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          user={userInfo}
+          preferences={activePrefs}
+          entitlement={entitlement}
+          notes={notes}
+          storageBytes={storageBytes}
+          isAdmin={isAdminUser}
+          onOpenAdminApk={() => setAdminApkOpen(true)}
+          onOpenAdminPromotions={() => setAdminPromoOpen(true)}
+          onOpenUpgrade={(tab = 'upgrade') => {
+            setPremiumInitialTab(tab);
+            setPremiumModalOpen(true);
+          }}
+          onOpenGoogleKeepImport={(opts) => {
+            setGoogleKeepImportTab(opts?.tab || 'import');
+            setGoogleKeepSourceMode(opts?.sourceMode || 'google_account');
+            setGoogleKeepReimportMode(opts?.reimportMode || 'skip_existing');
+            setGoogleKeepImportOpen(true);
+          }}
+          historyRefreshKey={keepHistoryRefreshKey}
+          onUpdatePreferences={handleUpdatePreferences}
+          onSignOut={handleSignOut}
+          onOpenDeleteAllNotes={() => {
+            setBulkDeleteModalMode('delete_all_notes');
+            setBulkDeleteModalOpen(true);
+          }}
+        />
+      )}
 
       {/* Import from Google Keep Modal */}
-      <GoogleKeepImportModal
-        isOpen={googleKeepImportOpen}
-        onClose={() => setGoogleKeepImportOpen(false)}
-        user={{
-          uid: userInfo.uid,
-          email: userInfo.email,
-          name: userInfo.name,
-        }}
-        notes={notes}
-        existingLabels={allLabels}
-        initialTab={googleKeepImportTab}
-        initialSourceMode={googleKeepSourceMode}
-        initialReimportMode={googleKeepReimportMode}
-        onHistoryUpdated={() => setKeepHistoryRefreshKey((k) => k + 1)}
-        onAddLabels={async (newLabels) => {
-          const next = Array.from(new Set([...allLabels, ...newLabels]));
-          await handleUpdatePreferences({ customLabels: next });
-        }}
-        onRegisterFallback={(primary, fallback) =>
-          setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
-        }
-        onShowToast={showToast}
-      />
+      {googleKeepImportOpen && (
+        <GoogleKeepImportModal
+          isOpen={googleKeepImportOpen}
+          onClose={() => setGoogleKeepImportOpen(false)}
+          user={{
+            uid: userInfo.uid,
+            email: userInfo.email,
+            name: userInfo.name,
+          }}
+          notes={notes}
+          deletedKeepIds={deletedKeepIds}
+          existingLabels={allLabels}
+          initialTab={googleKeepImportTab}
+          initialSourceMode={googleKeepSourceMode}
+          initialReimportMode={googleKeepReimportMode}
+          onHistoryUpdated={() => setKeepHistoryRefreshKey((k) => k + 1)}
+          onAddLabels={async (newLabels) => {
+            const next = Array.from(new Set([...allLabels, ...newLabels]));
+            await handleUpdatePreferences({ customLabels: next });
+          }}
+          onRegisterFallback={(primary, fallback) =>
+            setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
+          }
+          onShowToast={showToast}
+        />
+      )}
 
       {/* Premium Subscription & Admin PIN Modal */}
-      <PremiumUpgradeModal
-        isOpen={premiumModalOpen}
-        onClose={() => setPremiumModalOpen(false)}
-        entitlement={entitlement}
-        userEmail={userInfo.email}
-        initialTab={premiumInitialTab}
-        paymentBanner={paymentBanner}
-        onClearPaymentBanner={() => setPaymentBanner(null)}
-        onAccessUpdated={(access) => {
-          setBackendAccess(access);
-          if (access.tier === 'admin') {
-            showToast('Administrator access unlocked');
-          } else if (access.hasPremiumAccess) {
-            showToast('Tonygists Keep Premium is active');
-          }
-        }}
-      />
+      {premiumModalOpen && (
+        <PremiumUpgradeModal
+          isOpen={premiumModalOpen}
+          onClose={() => setPremiumModalOpen(false)}
+          entitlement={entitlement}
+          userEmail={userInfo.email}
+          initialTab={premiumInitialTab}
+          paymentBanner={paymentBanner}
+          onClearPaymentBanner={() => setPaymentBanner(null)}
+          onAccessUpdated={(access) => {
+            setBackendAccess(access);
+            if (access.tier === 'admin') {
+              showToast('Administrator access unlocked');
+            } else if (access.hasPremiumAccess) {
+              showToast('Tonygists Keep Premium is active');
+            }
+          }}
+        />
+      )}
 
       {/* Admin Android App Download Management Modal */}
-      {isAdminUser && (
+      {isAdminUser && adminApkOpen && (
         <AdminApkManagerModal
           isOpen={adminApkOpen}
           onClose={() => setAdminApkOpen(false)}
@@ -1766,7 +1779,7 @@ export default function App() {
       )}
 
       {/* Admin Homepage Promotions & Announcement Management Modal */}
-      {isAdminUser && (
+      {isAdminUser && adminPromoOpen && (
         <AdminPromotionModal
           isOpen={adminPromoOpen}
           onClose={() => setAdminPromoOpen(false)}
@@ -1780,7 +1793,7 @@ export default function App() {
       )}
 
       {/* About Modal */}
-      <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />
+      {aboutOpen && <AboutKeepModal isOpen={aboutOpen} onClose={() => setAboutOpen(false)} />}
 
       {/* Graceful Clipboard Permission Fallback Dialog */}
       {manualCopyDialog && (
