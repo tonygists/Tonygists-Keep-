@@ -44,6 +44,10 @@ import {
   type ParsedKeepNote,
 } from '../lib/googleKeepImport';
 import type {
+  BulkNoteOperationProgress,
+  BulkNoteOperationResult,
+} from '../lib/firestoreNotes';
+import type {
   FailedKeepAttachmentRepairRecord,
   ImportHistoryRecord,
   KeepAttachmentProgressItem,
@@ -63,6 +67,7 @@ interface GoogleKeepImportModalProps {
   existingLabels: string[];
   onAddLabels: (newLabels: string[]) => Promise<void>;
   onRegisterFallback?: (primary: string, fallback: string) => void;
+  onImportedNotesDeleted?: (deletedIds: string[]) => void;
   onShowToast: (msg: string) => void;
   onHistoryUpdated?: () => void;
   initialTab?: 'import' | 'manage' | 'history';
@@ -84,6 +89,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   existingLabels,
   onAddLabels,
   onRegisterFallback,
+  onImportedNotesDeleted,
   onShowToast,
   onHistoryUpdated,
   initialTab = 'import',
@@ -150,20 +156,30 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [selectedImportedIds, setSelectedImportedIds] = useState<Set<string>>(new Set());
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteMode>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deleteProgress, setDeleteProgress] = useState<BulkNoteOperationProgress | null>(null);
+  const [deleteResult, setDeleteResult] = useState<BulkNoteOperationResult | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [locallyDeletedIds, setLocallyDeletedIds] = useState<Set<string>>(new Set());
   const [deleteBanner, setDeleteBanner] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importAbortRef = useRef<AbortController | null>(null);
   const attachmentAbortRef = useRef<AbortController | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const deleteAbortRef = useRef<AbortController | null>(null);
   const lastHistoryRecordIdRef = useRef<string | null>(null);
 
   const importedNotes = useMemo(
     () =>
       notes
-        .filter((n) => n.userId === user.uid && n.importSource === 'google_keep')
+        .filter(
+          (n) =>
+            n.userId === user.uid &&
+            n.importSource === 'google_keep' &&
+            !locallyDeletedIds.has(n.id)
+        )
         .sort((a, b) => (b.importedAt || b.updatedAt) - (a.importedAt || a.updatedAt)),
-    [notes, user.uid]
+    [notes, user.uid, locallyDeletedIds]
   );
 
   const existingKeepIds = useMemo(() => {
@@ -230,6 +246,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setImportSourceMode(initialSourceMode);
     setReimportMode(initialReimportMode);
     setDeleteBanner(null);
+    setDeleteProgress(null);
+    setDeleteResult(null);
+    setDeleteError(null);
+    setLocallyDeletedIds(new Set());
     setScopeError(null);
     setCheckpointDismissed(false);
     setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
@@ -813,31 +833,140 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     }
   };
 
-  const handleExecuteConfirmedDelete = async () => {
+  const openConfirmDeleteModal = (mode: NonNullable<ConfirmDeleteMode>) => {
+    setDeleteProgress(null);
+    setDeleteResult(null);
+    setDeleteError(null);
+    setConfirmDelete(mode);
+  };
+
+  const closeConfirmDeleteModal = () => {
+    if (deleting) return;
+    setConfirmDelete(null);
+    setDeleteProgress(null);
+    setDeleteResult(null);
+    setDeleteError(null);
+  };
+
+  const executeConfirmedDelete = async (
+    targetsOverride?: Note[],
+    previousSucceededIds: string[] = []
+  ) => {
     if (!confirmDelete || deleting) return;
+    const targets = targetsOverride || confirmDelete.targets;
+    if (targets.length === 0) {
+      closeConfirmDeleteModal();
+      return;
+    }
+
+    const controller = new AbortController();
+    deleteAbortRef.current = controller;
     setDeleting(true);
     setDeleteBanner(null);
-    try {
-      const deletedCount = await deleteImportedKeepNotes(user.uid, confirmDelete.targets);
-      setSelectedImportedIds((prev) => {
+    setDeleteError(null);
+    setDeleteResult(null);
+    setDeleteProgress({
+      current: previousSucceededIds.length,
+      succeeded: previousSucceededIds.length,
+      failed: 0,
+      total: previousSucceededIds.length + targets.length,
+      phase: 'running',
+    });
+
+    const appliedLocalIds = new Set<string>();
+    const markDeletedLocally = (idsToMark: string[]) => {
+      const freshIds = idsToMark.filter((id) => !appliedLocalIds.has(id));
+      if (freshIds.length === 0) return;
+      for (const id of freshIds) appliedLocalIds.add(id);
+
+      setLocallyDeletedIds((prev) => {
         const next = new Set(prev);
-        for (const t of confirmDelete.targets) next.delete(t.id);
+        for (const id of freshIds) next.add(id);
         return next;
       });
-      setConfirmDelete(null);
-      const msg = `Deleted ${deletedCount} imported Google Keep ${
-        deletedCount === 1 ? 'note' : 'notes'
-      } from Tonygists Keep. Original Google Keep notes were not affected.`;
-      setDeleteBanner(msg);
-      onShowToast(
-        `Deleted ${deletedCount} imported ${deletedCount === 1 ? 'note' : 'notes'}`
+      setSelectedImportedIds((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const id of freshIds) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+      onImportedNotesDeleted?.(freshIds);
+    };
+
+    try {
+      const stepRes = await deleteImportedKeepNotes(user.uid, targets, {
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (p.lastSucceededIds && p.lastSucceededIds.length > 0) {
+            markDeletedLocally(p.lastSucceededIds);
+          }
+          setDeleteProgress({
+            ...p,
+            current: previousSucceededIds.length + p.current,
+            succeeded: previousSucceededIds.length + p.succeeded,
+            total: previousSucceededIds.length + p.total,
+          });
+        },
+      });
+
+      if (stepRes.succeededIds.length > 0) {
+        markDeletedLocally(stepRes.succeededIds);
+      }
+
+      setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
+
+      const combinedSucceeded = Array.from(
+        new Set([...previousSucceededIds, ...stepRes.succeededIds])
       );
+      const combinedResult: BulkNoteOperationResult = {
+        total: previousSucceededIds.length + stepRes.total,
+        succeededIds: combinedSucceeded,
+        failedItems: stepRes.failedItems,
+        cancelled: stepRes.cancelled,
+        elapsedMs: stepRes.elapsedMs,
+      };
+      setDeleteResult(combinedResult);
+
+      if (combinedResult.failedItems.length === 0 && !combinedResult.cancelled) {
+        const deletedCount = combinedResult.succeededIds.length;
+        setConfirmDelete(null);
+        setDeleteProgress(null);
+        setDeleteResult(null);
+        const msg = `Deleted ${deletedCount} imported Google Keep ${
+          deletedCount === 1 ? 'note' : 'notes'
+        } from Tonygists Keep. Original Google Keep notes were not affected.`;
+        setDeleteBanner(msg);
+        onShowToast(
+          `Deleted ${deletedCount} imported ${deletedCount === 1 ? 'note' : 'notes'}`
+        );
+      } else if (combinedResult.failedItems.length > 0) {
+        onShowToast(
+          `Deleted ${combinedResult.succeededIds.length}, ${combinedResult.failedItems.length} failed`
+        );
+      } else if (combinedResult.cancelled) {
+        onShowToast(`Stopped after deleting ${combinedResult.succeededIds.length} imported notes`);
+      }
     } catch (err: any) {
-      setDeleteBanner(err?.message || 'Failed to delete imported notes.');
-      setConfirmDelete(null);
+      const msg = err?.message || 'Failed to delete imported notes.';
+      setDeleteError(msg);
+      onShowToast(msg);
     } finally {
+      deleteAbortRef.current = null;
       setDeleting(false);
     }
+  };
+
+  const handleExecuteConfirmedDelete = async () => {
+    await executeConfirmedDelete();
+  };
+
+  const handleRetryFailedImportedDelete = async () => {
+    if (!confirmDelete || !deleteResult || deleteResult.failedItems.length === 0 || deleting) return;
+    const failedIdSet = new Set(deleteResult.failedItems.map((f) => f.noteId));
+    const retryTargets = confirmDelete.targets.filter((n) => failedIdSet.has(n.id));
+    await executeConfirmedDelete(retryTargets, deleteResult.succeededIds);
   };
 
   const savedCheckpoint = useMemo(() => loadKeepImportCheckpoint(user.uid), [user.uid, isOpen]);
@@ -2298,7 +2427,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             selectedImportedIds.has(n.id)
                           );
                           if (targets.length > 0) {
-                            setConfirmDelete({ kind: 'selected', targets });
+                            openConfirmDeleteModal({ kind: 'selected', targets });
                           }
                         }}
                         className="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
@@ -2311,7 +2440,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         type="button"
                         disabled={importedNotes.length === 0 || deleting}
                         onClick={() =>
-                          setConfirmDelete({ kind: 'all', targets: importedNotes })
+                          openConfirmDeleteModal({ kind: 'all', targets: importedNotes })
                         }
                         className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
                       >
@@ -2484,59 +2613,200 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         </div>
 
         {/* Explicit Confirmation Dialog for Deleting Imported Notes */}
-        {confirmDelete && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">
-            <div
-              role="alertdialog"
-              aria-modal="true"
-              className="w-full max-w-md rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4"
-            >
-              <div className="flex items-start gap-3">
-                <div className="w-9 h-9 rounded-full bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
-                  <Trash2 className="w-4 h-4" />
-                </div>
-                <div className="space-y-1">
-                  <h3 className="font-display font-bold text-sm sm:text-base">
-                    {confirmDelete.kind === 'all'
-                      ? `Delete all ${confirmDelete.targets.length} imported Google Keep notes?`
-                      : `Delete ${confirmDelete.targets.length} selected imported ${
-                          confirmDelete.targets.length === 1 ? 'note' : 'notes'
-                        }?`}
-                  </h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    This permanently removes the selected imported notes from your Tonygists Keep account. Your original notes in Google Keep and your native Tonygists Keep notes will not be deleted.
-                  </p>
-                </div>
-              </div>
+        {confirmDelete && (() => {
+          const totalCount = deleteResult
+            ? deleteResult.total
+            : deleteProgress
+              ? deleteProgress.total
+              : confirmDelete.targets.length;
+          const succeededCount = deleteResult
+            ? deleteResult.succeededIds.length
+            : deleteProgress
+              ? deleteProgress.succeeded
+              : 0;
+          const failedCount = deleteResult
+            ? deleteResult.failedItems.length
+            : deleteProgress
+              ? deleteProgress.failed
+              : 0;
+          const currentCount = deleteResult
+            ? deleteResult.succeededIds.length + deleteResult.failedItems.length
+            : deleteProgress
+              ? deleteProgress.current
+              : 0;
+          const hasFinished = Boolean(deleteResult) && !deleting;
+          const isFullSuccess =
+            hasFinished &&
+            !deleteError &&
+            !deleteResult?.cancelled &&
+            failedCount === 0 &&
+            succeededCount >= totalCount;
+          const pct =
+            totalCount <= 0
+              ? 0
+              : isFullSuccess
+                ? 100
+                : Math.min(99, Math.floor((currentCount / totalCount) * 100));
 
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={deleting}
-                  onClick={() => setConfirmDelete(null)}
-                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={deleting}
-                  onClick={handleExecuteConfirmedDelete}
-                  className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  {deleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>
-                    {deleting
-                      ? 'Deleting...'
-                      : confirmDelete.kind === 'all'
-                        ? 'Delete All Imported'
-                        : 'Delete Selected'}
-                  </span>
-                </button>
+          return (
+            <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">
+              <div
+                role="alertdialog"
+                aria-modal="true"
+                className="w-full max-w-md rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-full bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+                    <Trash2 className="w-4 h-4" />
+                  </div>
+                  <div className="space-y-1 min-w-0">
+                    <h3 className="font-display font-bold text-sm sm:text-base">
+                      {confirmDelete.kind === 'all'
+                        ? `Delete all ${confirmDelete.targets.length} imported Google Keep notes?`
+                        : `Delete ${confirmDelete.targets.length} selected imported ${
+                            confirmDelete.targets.length === 1 ? 'note' : 'notes'
+                          }?`}
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      This permanently removes the selected imported notes from your Tonygists Keep account. Your original notes in Google Keep and your native Tonygists Keep notes will not be deleted.
+                    </p>
+                  </div>
+                </div>
+
+                {(deleting || hasFinished) && (
+                  <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex items-center justify-between text-xs font-semibold">
+                      <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
+                        {deleting ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-red-600" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                        )}
+                        {deleting
+                          ? currentCount === 0
+                            ? 'Starting deletion...'
+                            : 'Deleting imported notes...'
+                          : deleteResult?.cancelled
+                            ? 'Stopped'
+                            : 'Completed with errors'}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                        {currentCount} / {totalCount} ({pct}%)
+                      </span>
+                    </div>
+
+                    <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          failedCount > 0 ? 'bg-amber-500' : 'bg-red-600'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+
+                    {(succeededCount > 0 || failedCount > 0) && (
+                      <div className="flex items-center justify-between text-[11px] font-medium tabular-nums">
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          Deleted: {succeededCount}
+                        </span>
+                        {failedCount > 0 && (
+                          <span className="text-red-600 dark:text-red-400">
+                            Failed: {failedCount}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!deleting && (deleteError || (deleteResult && (deleteResult.failedItems.length > 0 || deleteResult.cancelled))) && (
+                  <div className="space-y-2">
+                    <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 p-3 text-xs text-amber-900 dark:text-amber-200">
+                      <p className="font-semibold">
+                        {deleteError
+                          ? deleteError
+                          : deleteResult?.cancelled
+                            ? `Stopped after deleting ${succeededCount} imported ${succeededCount === 1 ? 'note' : 'notes'}.`
+                            : `${succeededCount} deleted, ${failedCount} failed.`}
+                      </p>
+                      {failedCount > 0 && (
+                        <p className="mt-0.5 text-[11px] opacity-90">
+                          Completed deletions are already saved. Click Retry Failed to finish the remaining notes.
+                        </p>
+                      )}
+                    </div>
+
+                    {deleteResult && deleteResult.failedItems.length > 0 && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#171920] max-h-32 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-800">
+                        {deleteResult.failedItems.slice(0, 30).map((item) => (
+                          <div key={item.noteId} className="px-3 py-2 text-[11px] flex flex-col gap-0.5">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                              {item.title?.trim() || `Note (${item.noteId.slice(0, 12)})`}
+                            </span>
+                            <span className="text-red-600 dark:text-red-400">{item.error}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  {deleting ? (
+                    <button
+                      type="button"
+                      onClick={() => deleteAbortRef.current?.abort()}
+                      className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Stop Remaining
+                    </button>
+                  ) : hasFinished || deleteError ? (
+                    <>
+                      {failedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleRetryFailedImportedDelete}
+                          className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Retry Failed ({failedCount})</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={closeConfirmDeleteModal}
+                        className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold"
+                      >
+                        Close
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={closeConfirmDeleteModal}
+                        className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExecuteConfirmedDelete}
+                        className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <span>
+                          {confirmDelete.kind === 'all'
+                            ? 'Delete All Imported'
+                            : 'Delete Selected'}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );

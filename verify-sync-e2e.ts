@@ -32,11 +32,15 @@ import {
 import {
   clearFailedKeepAttachments,
   computeDeterministicKeepAttachmentId,
+  deleteImportedKeepNotes,
   formatKeepAttachmentErrorMessage,
   importParsedKeepNotes,
   loadFailedKeepAttachments,
+  loadKeepImportCheckpoint,
   retryFailedKeepAttachments,
+  saveKeepImportCheckpoint,
   setKeepRepairStorageAdapter,
+  upsertFailedKeepAttachment,
   type ParsedKeepNote,
 } from './src/lib/googleKeepImport';
 import { mergeUniqueMediaUrls } from './src/lib/firestoreNotes';
@@ -1050,7 +1054,141 @@ async function runAllTests() {
 
   assert.equal(formatBulkFirestoreError(new Error('offline')).code, 'unavailable');
 
-  console.log('PASS: All universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, and bulk Trash/Restore recovery tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 14: Imported Google Keep 124-Note Bulk Delete + Isolation + Repair/Checkpoint Cleanup
+  // ---------------------------------------------------------------------------
+  const UID_KEEP_DEL = 'google_uid_keep_delete_124';
+  clearOfflineMutationQueue(UID_KEEP_DEL);
+  clearFailedKeepAttachments(UID_KEEP_DEL);
+
+  const keepCloudStore = new Map<string, Note>();
+  const keepNotesList: Note[] = [];
+  for (let i = 0; i < 124; i++) {
+    const id = `gkeep_note_${i}`;
+    const extId = i === 123 ? `keep_very_long_${'x'.repeat(600)}` : `notes/keep_${i}`;
+    const note = makeNote({
+      id,
+      userId: UID_KEEP_DEL,
+      title: `Imported Keep #${i + 1}`,
+      content: `Keep body ${i}`,
+      importSource: 'google_keep',
+      externalKeepId: extId,
+      importedAt: 1700050000000 + i,
+      imageUris: i % 5 === 0 ? [`https://cdn.example.com/keep_${i}.jpg`] : [],
+    });
+    keepCloudStore.set(id, note);
+    keepNotesList.push(note);
+  }
+
+  // Native Tonygists Keep note must NEVER be deleted even if accidentally passed in
+  const nativeProtectedNote = makeNote({
+    id: 'native_protected_note',
+    userId: UID_KEEP_DEL,
+    title: 'Native Note',
+    importSource: undefined,
+  });
+  keepCloudStore.set(nativeProtectedNote.id, nativeProtectedNote);
+
+  upsertFailedKeepAttachment(UID_KEEP_DEL, {
+    id: 'repair_for_deleted_0',
+    uid: UID_KEEP_DEL,
+    noteId: 'gkeep_note_0',
+    externalKeepId: 'notes/keep_0',
+    noteTitle: 'Imported Keep #1',
+    kind: 'image',
+    filename: 'keep_0.jpg',
+    mimeType: 'image/jpeg',
+    attempts: 3,
+    lastError: 'timeout',
+    updatedAt: Date.now(),
+  });
+  saveKeepImportCheckpoint(UID_KEEP_DEL, {
+    uid: UID_KEEP_DEL,
+    method: 'google_takeout',
+    reimportMode: 'skip_existing',
+    totalDiscovered: 124,
+    completedExternalIds: ['notes/keep_0', 'notes/keep_1', 'notes/untouched_keep'],
+    failedExternalIds: [],
+    updatedAt: Date.now(),
+  });
+
+  const keepDelSnapshots: BulkNoteOperationProgress[] = [];
+  const cloudCleanupBatches: number[] = [];
+  let failLastKeepBatchOnce = true;
+  const keepDeleteCalls = new Map<string, number>();
+
+  const keepDelPartial = await deleteImportedKeepNotes(
+    UID_KEEP_DEL,
+    [...keepNotesList, nativeProtectedNote],
+    {
+      chunkSize: 25,
+      timeoutMs: 2000,
+      onProgress: (p) => keepDelSnapshots.push({ ...p }),
+      cleanupCloudMedia: async (batch) => {
+        cloudCleanupBatches.push(batch.length);
+      },
+      adapters: {
+        getTargetsForNote: () => ['default'],
+        getAllOrderedTargets: () => ['default'],
+        commitChunkBatch: async (_u, batchIds) => {
+          if (failLastKeepBatchOnce && batchIds.includes('gkeep_note_120')) {
+            throw Object.assign(new Error('Network offline'), { code: 'unavailable' });
+          }
+          for (const id of batchIds) {
+            keepDeleteCalls.set(id, (keepDeleteCalls.get(id) || 0) + 1);
+            keepCloudStore.delete(id);
+          }
+        },
+        updateSingleNote: async (_u, noteId) => {
+          if (failLastKeepBatchOnce && Number(noteId.replace('gkeep_note_', '')) >= 100) {
+            throw Object.assign(new Error('Network offline'), { code: 'unavailable' });
+          }
+          keepDeleteCalls.set(noteId, (keepDeleteCalls.get(noteId) || 0) + 1);
+          keepCloudStore.delete(noteId);
+        },
+      },
+    }
+  );
+
+  assert.equal(keepDelPartial.total, 124, 'Must filter out native note and target only 124 imported Keep notes');
+  assert.equal(keepDelPartial.succeededIds.length, 100, 'First 4 chunks of 25 must succeed cleanly');
+  assert.equal(keepDelPartial.failedItems.length, 24, 'Remaining 24 notes recorded for retry');
+  assert.ok(keepCloudStore.has(nativeProtectedNote.id), 'Native note must remain completely untouched');
+  assert.equal(loadFailedKeepAttachments(UID_KEEP_DEL).length, 0, 'Orphaned attachment repair record for deleted note must clear');
+  const updatedCp = loadKeepImportCheckpoint(UID_KEEP_DEL);
+  assert.deepEqual(updatedCp?.completedExternalIds, ['notes/untouched_keep']);
+  assert.ok(cloudCleanupBatches.length > 0, 'Cloud R2 cleanup must run in batches for deleted notes with attachments');
+  assert.ok(keepDelSnapshots.some((s) => s.current > 0 && s.current < 124), 'Must stream live progress');
+
+  // Retry only failed 24 Keep notes
+  failLastKeepBatchOnce = false;
+  const failedKeepTargets = keepNotesList.filter((n) =>
+    keepDelPartial.failedItems.some((f) => f.noteId === n.id)
+  );
+  const keepDelRetry = await deleteImportedKeepNotes(UID_KEEP_DEL, failedKeepTargets, {
+    chunkSize: 25,
+    adapters: {
+      getTargetsForNote: () => ['default'],
+      getAllOrderedTargets: () => ['default'],
+      commitChunkBatch: async (_u, batchIds) => {
+        for (const id of batchIds) {
+          keepDeleteCalls.set(id, (keepDeleteCalls.get(id) || 0) + 1);
+          keepCloudStore.delete(id);
+        }
+      },
+    },
+  });
+
+  assert.equal(keepDelRetry.succeededIds.length, 24);
+  assert.equal(keepDelRetry.failedItems.length, 0);
+  assert.equal(keepCloudStore.size, 1, 'Only native note should remain after deleting all 124 imported notes');
+  assert.equal(keepDeleteCalls.get('gkeep_note_0'), 1, 'Previously deleted Keep notes must not be re-processed on retry');
+  assert.ok(
+    (getLocalNoteTombstones(UID_KEEP_DEL)['gkeep_note_123']?.externalKeepId?.length || 0) <= 512,
+    'Overlong externalKeepId must be safely bounded to <=512 chars for Firestore security rules'
+  );
+
+  console.log('PASS: All universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, bulk Trash/Restore, and 124-note imported Keep delete recovery tests passed!');
 }
 
 runAllTests().catch((err) => {

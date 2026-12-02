@@ -1151,15 +1151,24 @@ export default function App() {
         const deletedSet = new Set(stepResult.succeededIds);
         const deletedNotes = targetNotes.filter((n) => deletedSet.has(n.id));
         if (deletedNotes.length > 0) {
-          await api
-            .emptyTrashInCloud(
-              deletedNotes.map((n) => ({
-                noteId: n.id,
-                attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
-              })),
-              'trash_emptied'
-            )
-            .catch(() => {});
+          const cleanupBatches = async () => {
+            for (let i = 0; i < deletedNotes.length; i += 40) {
+              const slice = deletedNotes.slice(i, i + 40);
+              await api
+                .emptyTrashInCloud(
+                  slice.map((n) => ({
+                    noteId: n.id,
+                    attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+                  })),
+                  'trash_emptied'
+                )
+                .catch(() => {});
+            }
+          };
+          await Promise.race([
+            cleanupBatches(),
+            new Promise<void>((resolve) => setTimeout(resolve, 3_500)),
+          ]);
         }
       } else {
         // delete_all_notes
@@ -1190,15 +1199,24 @@ export default function App() {
           const deletedSet = new Set(stepResult.succeededIds);
           const deletedNotes = targetNotes.filter((n) => deletedSet.has(n.id));
           if (deletedNotes.length > 0) {
-            await api
-              .emptyTrashInCloud(
-                deletedNotes.map((n) => ({
-                  noteId: n.id,
-                  attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
-                })),
-                'trash_emptied'
-              )
-              .catch(() => {});
+            const cleanupBatches = async () => {
+              for (let i = 0; i < deletedNotes.length; i += 40) {
+                const slice = deletedNotes.slice(i, i + 40);
+                await api
+                  .emptyTrashInCloud(
+                    slice.map((n) => ({
+                      noteId: n.id,
+                      attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+                    })),
+                    'trash_emptied'
+                  )
+                  .catch(() => {});
+              }
+            };
+            await Promise.race([
+              cleanupBatches(),
+              new Promise<void>((resolve) => setTimeout(resolve, 3_500)),
+            ]);
           }
         }
       }
@@ -1961,6 +1979,9 @@ export default function App() {
           }}
           onRegisterFallback={(primary, fallback) =>
             setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback }))
+          }
+          onImportedNotesDeleted={(deletedIds) =>
+            applyLocalBulkMutation(deletedIds, 'delete_forever')
           }
           onShowToast={showToast}
         />

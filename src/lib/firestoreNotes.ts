@@ -1962,8 +1962,16 @@ async function runResilientBulkNoteOperation(params: {
 
   const succeededSet = new Set<string>();
   const failedMap = new Map<string, BulkNoteFailure>();
+  const deprioritizedDbs = new Set<BulkOperationDbKey>();
   let cancelled = false;
   let refreshedAuthOnce = false;
+
+  const orderWithHealth = (keys: BulkOperationDbKey[]): BulkOperationDbKey[] => {
+    if (deprioritizedDbs.size === 0) return keys;
+    const healthy = keys.filter((k) => !deprioritizedDbs.has(k));
+    const degraded = keys.filter((k) => deprioritizedDbs.has(k));
+    return [...healthy, ...degraded];
+  };
 
   const emitProgress = (
     phase: BulkNoteOperationProgress['phase'],
@@ -1988,10 +1996,11 @@ async function runResilientBulkNoteOperation(params: {
 
     const tracked = getTargetsForNoteFn(noteId);
     const allOrdered = getAllOrderedTargetsFn();
-    const orderedTargets: BulkOperationDbKey[] = [];
+    const rawOrderedTargets: BulkOperationDbKey[] = [];
     for (const k of [...tracked, ...allOrdered]) {
-      if (!orderedTargets.includes(k)) orderedTargets.push(k);
+      if (!rawOrderedTargets.includes(k)) rawOrderedTargets.push(k);
     }
+    const orderedTargets = orderWithHealth(rawOrderedTargets);
 
     let lastErr: unknown = null;
 
@@ -2010,6 +2019,7 @@ async function runResilientBulkNoteOperation(params: {
       }
 
       let shouldRetryAttempt = false;
+      const failedTransportInAttempt: BulkOperationDbKey[] = [];
 
       for (const dbKey of orderedTargets) {
         if (signal?.aborted) {
@@ -2019,6 +2029,10 @@ async function runResilientBulkNoteOperation(params: {
 
         try {
           await updateSingleFn(uid, noteId, dbKey);
+
+          for (const badKey of failedTransportInAttempt) {
+            if (badKey !== dbKey) deprioritizedDbs.add(badKey);
+          }
 
           // Best-effort secondary mirror if tracked on other DBs
           const otherTargets = tracked.filter((k) => k !== dbKey);
@@ -2037,6 +2051,10 @@ async function runResilientBulkNoteOperation(params: {
           if (info.code === 'not-found') {
             // Try fallback DB target immediately
             continue;
+          }
+
+          if (info.code === 'deadline-exceeded' || info.code === 'unavailable') {
+            failedTransportInAttempt.push(dbKey);
           }
 
           if (
@@ -2087,11 +2105,12 @@ async function runResilientBulkNoteOperation(params: {
 
     const chunk = uniqueIds.slice(offset, offset + chunkSize);
 
-    // Group chunk notes by their primary tracked DB to prevent mixed-DB batch failures
+    // Group chunk notes by their primary tracked DB (deprioritizing any DB that failed transport earlier)
     const groupsByPrimaryDb = new Map<BulkOperationDbKey, string[]>();
+    const defaultOrdered = orderWithHealth(getAllOrderedTargetsFn());
     for (const id of chunk) {
-      const targets = getTargetsForNoteFn(id);
-      const primaryKey = targets[0] || getAllOrderedTargetsFn()[0] || 'android';
+      const targets = orderWithHealth(getTargetsForNoteFn(id));
+      const primaryKey = targets[0] || defaultOrdered[0] || 'android';
       const arr = groupsByPrimaryDb.get(primaryKey) || [];
       arr.push(id);
       groupsByPrimaryDb.set(primaryKey, arr);
@@ -2339,11 +2358,65 @@ export async function batchDeleteNotesForeverInFirestore(
   const extMap = new Map<string, string>();
   if (notesMeta) {
     for (const m of notesMeta) {
-      if (m.externalKeepId) extMap.set(m.id, m.externalKeepId);
+      const clean = m.externalKeepId ? String(m.externalKeepId).trim().slice(0, 512) : '';
+      if (clean) extMap.set(m.id, clean);
+    }
+  }
+
+  const normalizedOpts: BulkNoteOperationOptions =
+    typeof optionsOrCallback === 'function'
+      ? { onProgress: optionsOrCallback }
+      : { ...(optionsOrCallback || {}) };
+  if (normalizedOpts.notesById) {
+    const map = resolveNotesLookup(normalizedOpts.notesById);
+    for (const [id, note] of map.entries()) {
+      if (!extMap.has(id) && note.externalKeepId) {
+        const clean = String(note.externalKeepId).trim().slice(0, 512);
+        if (clean) extMap.set(id, clean);
+      }
     }
   }
 
   const now = Date.now();
+  const recordedLocally = new Set<string>();
+  const recordPermanentDeletionLocally = (idsToMark: string[]) => {
+    for (const id of idsToMark) {
+      if (recordedLocally.has(id)) continue;
+      recordedLocally.add(id);
+      const ext = extMap.get(id);
+      recordLocalNoteTombstone(uid, {
+        noteId: id,
+        userId: uid,
+        deletedAt: now,
+        deletedByPlatform: 'web',
+        externalKeepId: ext,
+      });
+      if (ext) {
+        recordLocalKeepTombstone(uid, {
+          externalKeepId: ext,
+          noteId: id,
+          userId: uid,
+          deletedAt: now,
+        });
+      }
+      noteDbTracker.delete(id);
+      cancelQueuedMutationsForNote(uid, id);
+      removeNoteFromLocalCache(uid, id);
+    }
+  };
+
+  const callerOnProgress = normalizedOpts.onProgress;
+  const effectiveOpts: BulkNoteOperationOptions = {
+    chunkSize: 25,
+    ...normalizedOpts,
+    onProgress: (progress) => {
+      if (progress.lastSucceededIds && progress.lastSucceededIds.length > 0) {
+        recordPermanentDeletionLocally(progress.lastSucceededIds);
+      }
+      callerOnProgress?.(progress);
+    },
+  };
+
   const addForeverOpsToBatch = (
     batch: ReturnType<typeof writeBatch>,
     targetDb: Firestore,
@@ -2381,55 +2454,69 @@ export async function batchDeleteNotesForeverInFirestore(
     }
   };
 
+  const commitForeverBatchToDb = async (
+    targetDb: Firestore,
+    u: string,
+    chunkIds: string[],
+    timeoutMs: number,
+    label: string
+  ) => {
+    const batch = writeBatch(targetDb);
+    for (const id of chunkIds) {
+      addForeverOpsToBatch(batch, targetDb, u, id);
+    }
+    await withFirestoreTimeout(batch.commit(), timeoutMs, label);
+  };
+
   const result = await runResilientBulkNoteOperation({
     uid,
     noteIds,
-    optionsOrCallback,
+    optionsOrCallback: effectiveOpts,
     defaultCommitChunk: async (u, chunkIds, dbKey, timeoutMs) => {
       const targetDb = getDbByKey(dbKey);
-      const batch = writeBatch(targetDb);
-      for (const id of chunkIds) {
-        addForeverOpsToBatch(batch, targetDb, u, id);
-      }
-      await withFirestoreTimeout(
-        batch.commit(),
+      await commitForeverBatchToDb(
+        targetDb,
+        u,
+        chunkIds,
         timeoutMs,
         `Delete Forever batch (${chunkIds.length} notes)`
       );
+      preferredDbKey = dbKey;
+
+      // Mirror delete + tombstones to the sibling DB in background so no orphan copy survives
+      const otherKey: BulkOperationDbKey = dbKey === 'android' ? 'default' : 'android';
+      commitForeverBatchToDb(
+        getDbByKey(otherKey),
+        u,
+        chunkIds,
+        timeoutMs,
+        `Mirror Delete Forever batch (${chunkIds.length} notes)`
+      ).catch(() => {});
     },
     defaultUpdateSingle: async (u, noteId, dbKey, timeoutMs) => {
       const targetDb = getDbByKey(dbKey);
-      const batch = writeBatch(targetDb);
-      addForeverOpsToBatch(batch, targetDb, u, noteId);
-      await withFirestoreTimeout(
-        batch.commit(),
+      await commitForeverBatchToDb(
+        targetDb,
+        u,
+        [noteId],
         timeoutMs,
         `Delete note ${noteId} forever`
       );
+      preferredDbKey = dbKey;
+
+      const otherKey: BulkOperationDbKey = dbKey === 'android' ? 'default' : 'android';
+      commitForeverBatchToDb(
+        getDbByKey(otherKey),
+        u,
+        [noteId],
+        timeoutMs,
+        `Mirror delete note ${noteId} forever`
+      ).catch(() => {});
     },
   });
 
-  // Record tombstones only for notes permanently deleted (or attempted locally)
-  for (const id of result.succeededIds) {
-    const ext = extMap.get(id);
-    recordLocalNoteTombstone(uid, {
-      noteId: id,
-      userId: uid,
-      deletedAt: now,
-      deletedByPlatform: 'web',
-      externalKeepId: ext,
-    });
-    if (ext) {
-      recordLocalKeepTombstone(uid, {
-        externalKeepId: ext,
-        noteId: id,
-        userId: uid,
-        deletedAt: now,
-      });
-    }
-    noteDbTracker.delete(id);
-    cancelQueuedMutationsForNote(uid, id);
-    removeNoteFromLocalCache(uid, id);
+  if (result.succeededIds.length > 0) {
+    recordPermanentDeletionLocally(result.succeededIds);
   }
 
   return result;

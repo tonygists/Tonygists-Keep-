@@ -33,6 +33,9 @@ import {
   mergeUniqueMediaUrls,
   updateNoteInFirestore,
   type BatchUpsertNoteItem,
+  type BulkNoteOperationOptions,
+  type BulkNoteOperationProgress,
+  type BulkNoteOperationResult,
   type NoteAttachmentAddition,
 } from './firestoreNotes';
 import { safeRandomId } from './id';
@@ -1649,9 +1652,10 @@ export function clearFailedKeepAttachments(uid: string): void {
 }
 
 export function loadKeepImportCheckpoint(uid: string): KeepImportCheckpoint | null {
-  if (!uid || typeof localStorage === 'undefined') return null;
+  const storage = getKeepRepairStorage();
+  if (!uid || !storage) return null;
   try {
-    const raw = localStorage.getItem(`${KEEP_CHECKPOINT_PREFIX}${uid}`);
+    const raw = storage.getItem(`${KEEP_CHECKPOINT_PREFIX}${uid}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.uid !== uid || !Array.isArray(parsed.completedExternalIds)) {
@@ -1667,13 +1671,14 @@ export function saveKeepImportCheckpoint(
   uid: string,
   checkpoint: KeepImportCheckpoint | null
 ): void {
-  if (!uid || typeof localStorage === 'undefined') return;
+  const storage = getKeepRepairStorage();
+  if (!uid || !storage) return;
   try {
     const key = `${KEEP_CHECKPOINT_PREFIX}${uid}`;
     if (!checkpoint) {
-      localStorage.removeItem(key);
+      storage.removeItem(key);
     } else {
-      localStorage.setItem(key, JSON.stringify(checkpoint));
+      storage.setItem(key, JSON.stringify(checkpoint));
     }
   } catch {
     // Non-blocking
@@ -3622,36 +3627,128 @@ export async function retryFailedKeepAttachments(options: {
   };
 }
 
+export interface DeleteImportedKeepNotesOptions {
+  onProgress?: (progress: BulkNoteOperationProgress) => void;
+  signal?: AbortSignal;
+  chunkSize?: number;
+  timeoutMs?: number;
+  adapters?: BulkNoteOperationOptions['adapters'];
+  cleanupCloudMedia?: (
+    notes: Array<{ noteId: string; attachmentUrls?: string[] }>
+  ) => Promise<void>;
+}
+
 /**
  * Deletes imported Google Keep notes ONLY from Tonygists Keep (never from Google Keep).
+ * Processes Firestore batch deletions + tombstones with chunking, timeouts, and progress updates,
+ * then cleans up orphaned repair records, checkpoints, and R2 media asynchronously in batches.
  */
 export async function deleteImportedKeepNotes(
   uid: string,
-  notesToDelete: Note[]
-): Promise<number> {
+  notesToDelete: Note[],
+  options?: DeleteImportedKeepNotesOptions
+): Promise<BulkNoteOperationResult> {
   const verifiedImported = notesToDelete.filter(
     (n) => n.userId === uid && n.importSource === 'google_keep'
   );
-  if (verifiedImported.length === 0) return 0;
+  if (verifiedImported.length === 0) {
+    return {
+      total: 0,
+      succeededIds: [],
+      failedItems: [],
+      cancelled: false,
+      elapsedMs: 0,
+    };
+  }
+
+  const notesById = new Map<string, Note>();
+  const notesMeta: Array<{ id: string; externalKeepId?: string }> = [];
+  const ids: string[] = [];
 
   for (const n of verifiedImported) {
-    const mediaUrls = [...n.imageUris, ...n.drawingUris, ...n.audioUris];
-    if (mediaUrls.length > 0) {
-      await api.deleteNoteFromCloud(n.id, mediaUrls, 'note_deleted').catch(() => {});
+    if (!notesById.has(n.id)) {
+      notesById.set(n.id, n);
+      ids.push(n.id);
+      notesMeta.push({
+        id: n.id,
+        externalKeepId: n.externalKeepId,
+      });
     }
   }
 
-  const notesMeta = verifiedImported.map((n) => ({
-    id: n.id,
-    externalKeepId: n.externalKeepId,
-  }));
-  const ids = verifiedImported.map((n) => n.id);
-  const chunkSize = 120;
-  for (let i = 0; i < ids.length; i += chunkSize) {
-    const chunkIds = ids.slice(i, i + chunkSize);
-    const chunkMeta = notesMeta.slice(i, i + chunkSize);
-    await batchDeleteNotesForeverInFirestore(uid, chunkIds, chunkMeta);
+  const result = await batchDeleteNotesForeverInFirestore(uid, ids, notesMeta, {
+    notesById,
+    chunkSize: options?.chunkSize ?? 25,
+    concurrency: 5,
+    timeoutMs: options?.timeoutMs ?? 8_000,
+    signal: options?.signal,
+    onProgress: options?.onProgress,
+    adapters: options?.adapters,
+  });
+
+  if (result.succeededIds.length > 0) {
+    const succeededSet = new Set(result.succeededIds);
+
+    // Clean up failed attachment repair records and local payloads for deleted notes
+    const existingRepairs = loadFailedKeepAttachments(uid);
+    const repairsToDelete = existingRepairs.filter((r) => succeededSet.has(r.noteId));
+    for (const rec of repairsToDelete) {
+      removeFailedKeepAttachment(uid, rec.id);
+      removeKeepRepairPayload(rec.id).catch(() => {});
+    }
+
+    // Prune deleted externalKeepIds from any saved import checkpoint
+    const checkpoint = loadKeepImportCheckpoint(uid);
+    if (checkpoint && checkpoint.completedExternalIds.length > 0) {
+      const deletedExtSet = new Set<string>();
+      for (const id of result.succeededIds) {
+        const ext = notesById.get(id)?.externalKeepId;
+        if (ext) deletedExtSet.add(ext);
+      }
+      if (deletedExtSet.size > 0) {
+        const filteredCompleted = checkpoint.completedExternalIds.filter(
+          (ext) => !deletedExtSet.has(ext)
+        );
+        if (filteredCompleted.length !== checkpoint.completedExternalIds.length) {
+          saveKeepImportCheckpoint(uid, {
+            ...checkpoint,
+            completedExternalIds: filteredCompleted,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+    }
+
+    // Clean up R2/cloud attachments ONLY for notes that actually finished deleting in Firestore
+    const cloudPayloads = result.succeededIds
+      .map((id) => notesById.get(id))
+      .filter((n): n is Note => Boolean(n))
+      .map((n) => ({
+        noteId: n.id,
+        attachmentUrls: [...n.imageUris, ...n.drawingUris, ...n.audioUris],
+      }))
+      .filter((item) => item.attachmentUrls.length > 0);
+
+    if (cloudPayloads.length > 0) {
+      const runCleanup = async () => {
+        const CLOUD_BATCH = 40;
+        for (let i = 0; i < cloudPayloads.length; i += CLOUD_BATCH) {
+          const slice = cloudPayloads.slice(i, i + CLOUD_BATCH);
+          if (options?.cleanupCloudMedia) {
+            await options.cleanupCloudMedia(slice).catch(() => {});
+          } else {
+            await api.emptyTrashInCloud(slice, 'trash_emptied').catch(() => {});
+          }
+        }
+      };
+
+      // Do not allow slow cloud storage R2 cleanup to stall UI completion indefinitely
+      await Promise.race([
+        runCleanup(),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_500)),
+      ]);
+    }
   }
 
-  return ids.length;
+  return result;
 }
