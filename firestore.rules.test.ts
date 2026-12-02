@@ -15,11 +15,15 @@ type Operation = 'get' | 'list' | 'create' | 'update' | 'delete';
 const ALLOWED_NOTE_KEYS = new Set([
   'userId',
   'uid',
+  'id',
+  'noteId',
   'title',
   'content',
   'body',
   'text',
   'color',
+  'colorHex',
+  'type',
   'isPinned',
   'pinned',
   'isStarred',
@@ -32,6 +36,7 @@ const ALLOWED_NOTE_KEYS = new Set([
   'inTrash',
   'isTrashed',
   'trashed',
+  'trashedAt',
   'isDeleted',
   'deleted',
   'permanentlyDeleted',
@@ -46,6 +51,8 @@ const ALLOWED_NOTE_KEYS = new Set([
   'items',
   'imageUris',
   'images',
+  'mediaUrls',
+  'attachmentUrls',
   'drawingUris',
   'drawings',
   'audioUris',
@@ -61,6 +68,10 @@ const ALLOWED_NOTE_KEYS = new Set([
   'importedFromEmail',
   'importedMethod',
   'syncVersion',
+  'version',
+  'syncStatus',
+  'createdAtMs',
+  'updatedAtMs',
   'createdAt',
   'updatedAt',
 ]);
@@ -80,15 +91,15 @@ function isTimestampOrEpoch(val: unknown): boolean {
 }
 
 function isOptStr(data: Record<string, unknown>, field: string, maxLen: number): boolean {
-  return !(field in data) || (typeof data[field] === 'string' && (data[field] as string).length <= maxLen);
+  return !(field in data) || data[field] === null || (typeof data[field] === 'string' && (data[field] as string).length <= maxLen);
 }
 
 function isOptBool(data: Record<string, unknown>, field: string): boolean {
-  return !(field in data) || typeof data[field] === 'boolean';
+  return !(field in data) || data[field] === null || typeof data[field] === 'boolean';
 }
 
 function isOptNum(data: Record<string, unknown>, field: string): boolean {
-  return !(field in data) || (typeof data[field] === 'number' && Number.isFinite(data[field] as number));
+  return !(field in data) || data[field] === null || (typeof data[field] === 'number' && Number.isFinite(data[field] as number));
 }
 
 function isOptTsOrNull(data: Record<string, unknown>, field: string): boolean {
@@ -96,7 +107,7 @@ function isOptTsOrNull(data: Record<string, unknown>, field: string): boolean {
 }
 
 function isOptStrArr(data: Record<string, unknown>, field: string, maxLen: number): boolean {
-  if (!(field in data)) return true;
+  if (!(field in data) || data[field] === null) return true;
   const val = data[field];
   return (
     Array.isArray(val) &&
@@ -106,7 +117,7 @@ function isOptStrArr(data: Record<string, unknown>, field: string, maxLen: numbe
 }
 
 function isOptList(data: Record<string, unknown>, field: string, maxLen: number): boolean {
-  return !(field in data) || (Array.isArray(data[field]) && (data[field] as unknown[]).length <= maxLen);
+  return !(field in data) || data[field] === null || (Array.isArray(data[field]) && (data[field] as unknown[]).length <= maxLen);
 }
 
 function isAdminAuth(auth: AuthContext | null, adminsSet: Set<string>): boolean {
@@ -114,26 +125,29 @@ function isAdminAuth(auth: AuthContext | null, adminsSet: Set<string>): boolean 
   return auth.email === 'tonygists@gmail.com' || adminsSet.has(auth.uid);
 }
 
-function isValidNote(data: Record<string, unknown>, userId: string): boolean {
-  const keys = Object.keys(data);
-  if (!keys.every((k) => ALLOWED_NOTE_KEYS.has(k))) return false;
+function isValidNoteFieldTypes(data: Record<string, unknown>, userId: string): boolean {
   const hasUidMatch =
     (typeof data.userId === 'string' && data.userId === userId) ||
     (typeof data.uid === 'string' && data.uid === userId);
   if (!hasUidMatch) return false;
-  if ('userId' in data && (typeof data.userId !== 'string' || data.userId.length > 128 || data.userId !== userId)) {
+  if ('userId' in data && data.userId !== null && data.userId !== '' && (typeof data.userId !== 'string' || data.userId.length > 128 || data.userId !== userId)) {
     return false;
   }
-  if ('uid' in data && (typeof data.uid !== 'string' || data.uid.length > 128 || data.uid !== userId)) {
+  if ('uid' in data && data.uid !== null && data.uid !== '' && (typeof data.uid !== 'string' || data.uid.length > 128 || data.uid !== userId)) {
     return false;
   }
   return (
+    isOptStr(data, 'id', 128) &&
+    isOptStr(data, 'noteId', 128) &&
     isOptStr(data, 'title', 5000) &&
     isOptStr(data, 'content', 200000) &&
     isOptStr(data, 'body', 200000) &&
     isOptStr(data, 'text', 200000) &&
     isOptStr(data, 'color', 32) &&
+    isOptStr(data, 'colorHex', 32) &&
+    isOptStr(data, 'type', 32) &&
     isOptStr(data, 'status', 32) &&
+    isOptStr(data, 'syncStatus', 32) &&
     isOptStr(data, 'sourcePlatform', 32) &&
     isOptStr(data, 'importSource', 64) &&
     isOptStr(data, 'externalKeepId', 512) &&
@@ -162,6 +176,8 @@ function isValidNote(data: Record<string, unknown>, userId: string): boolean {
     isOptList(data, 'items', 500) &&
     isOptStrArr(data, 'imageUris', 50) &&
     isOptStrArr(data, 'images', 50) &&
+    isOptStrArr(data, 'mediaUrls', 50) &&
+    isOptStrArr(data, 'attachmentUrls', 50) &&
     isOptStrArr(data, 'drawingUris', 50) &&
     isOptStrArr(data, 'drawings', 50) &&
     isOptStrArr(data, 'audioUris', 50) &&
@@ -170,13 +186,27 @@ function isValidNote(data: Record<string, unknown>, userId: string): boolean {
     isOptTsOrNull(data, 'reminderTime') &&
     isOptTsOrNull(data, 'reminderAt') &&
     isOptTsOrNull(data, 'trashDeletedAt') &&
+    isOptTsOrNull(data, 'trashedAt') &&
     isOptTsOrNull(data, 'deletedAt') &&
-    isOptNum(data, 'importedAt') &&
-    isOptNum(data, 'lastSyncedAt') &&
+    isOptTsOrNull(data, 'importedAt') &&
+    isOptTsOrNull(data, 'lastSyncedAt') &&
     isOptNum(data, 'syncVersion') &&
+    isOptNum(data, 'version') &&
+    isOptNum(data, 'createdAtMs') &&
+    isOptNum(data, 'updatedAtMs') &&
     isOptTsOrNull(data, 'createdAt') &&
     isOptTsOrNull(data, 'updatedAt')
   );
+}
+
+function isValidNote(data: Record<string, unknown>, userId: string): boolean {
+  const keys = Object.keys(data);
+  if (!keys.every((k) => ALLOWED_NOTE_KEYS.has(k))) return false;
+  return isValidNoteFieldTypes(data, userId);
+}
+
+function isValidNoteUpdate(data: Record<string, unknown>, userId: string): boolean {
+  return isValidNoteFieldTypes(data, userId);
 }
 
 function affectedKeys(existing: Record<string, unknown>, incoming: Record<string, unknown>): string[] {
@@ -217,12 +247,12 @@ function evaluateRule(params: {
     }
     if (op === 'update' && incoming && existing) {
       const merged = { ...existing, ...incoming };
-      if (!((isVerifiedOwner(userId) || isAdmin) && isValidNote(merged, userId))) return false;
+      if (!((isVerifiedOwner(userId) || isAdmin) && isValidNoteUpdate(merged, userId))) return false;
       if (isAdmin) return true;
       const immutableOk =
-        (!('userId' in existing) || merged.userId === existing.userId) &&
-        (!('uid' in existing) || merged.uid === existing.uid) &&
-        (!('createdAt' in existing) || JSON.stringify(merged.createdAt) === JSON.stringify(existing.createdAt));
+        (!('userId' in existing) || existing.userId === null || existing.userId === '' || merged.userId === existing.userId) &&
+        (!('uid' in existing) || existing.uid === null || existing.uid === '' || merged.uid === existing.uid) &&
+        (!('createdAt' in existing) || existing.createdAt === null || JSON.stringify(merged.createdAt) === JSON.stringify(existing.createdAt));
       const changed = affectedKeys(existing, merged);
       return immutableOk && changed.every((k) => MUTABLE_NOTE_KEYS.has(k));
     }
@@ -425,6 +455,198 @@ export function runSecurityRulesTestSuite(): void {
           deletedByPlatform: 'web',
         },
       })
+  );
+
+  // Google Keep Import Attachment Update Tests
+  assertAllowed(
+    'Legit verified owner updates own Keep note with imageUris & lastSyncedAt',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/gkeep_abc123',
+      op: 'update',
+      auth: userA,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'gospel world youtube channel 2 step verification 2',
+        content: 'Backup codes',
+        imageUris: [],
+        importSource: 'google_keep',
+        externalKeepId: 'takeout:abc123',
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+      incoming: {
+        userId: 'userA_google_uid',
+        imageUris: ['https://cdn.example.com/17be1032a00.bd8e3652ff967ab2.jpg'],
+        lastSyncedAt: 1700000100000,
+        sourcePlatform: 'web',
+        updatedAt: 1700000100000,
+      },
+    })
+  );
+  assertAllowed(
+    'Legit verified owner updates legacy Android-created note containing nullable fields with image/audio attachments',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/gkeep_android_legacy',
+      op: 'update',
+      auth: userA,
+      existing: {
+        id: 'gkeep_android_legacy',
+        uid: 'userA_google_uid',
+        title: null,
+        content: 'CCNA exam receipt',
+        labels: null,
+        imageUris: null,
+        version: 2,
+        syncStatus: 'synced',
+        createdAtMs: 1700000000000,
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        userId: 'userA_google_uid',
+        imageUris: ['https://cdn.example.com/17e23ae7b72.jpg'],
+        audioUris: ['https://cdn.example.com/voice.mp3'],
+        lastSyncedAt: 1700000200000,
+        sourcePlatform: 'web',
+        updatedAt: 1700000200000,
+      },
+    })
+  );
+  assertDenied(
+    'Cross-user attachment update on another user Keep note must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/gkeep_abc123',
+      op: 'update',
+      auth: userB,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'User A Private Note',
+        imageUris: [],
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        userId: 'userA_google_uid',
+        imageUris: ['https://evil.example.com/hijack.jpg'],
+        updatedAt: 1700000300000,
+      },
+    })
+  );
+  assertDenied(
+    'Attachment array over max size (51 items) must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/gkeep_abc123',
+      op: 'update',
+      auth: userA,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'Too many attachments',
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        userId: 'userA_google_uid',
+        imageUris: Array.from({ length: 51 }, (_, i) => `https://cdn.example.com/${i}.jpg`),
+        updatedAt: 1700000300000,
+      },
+    })
+  );
+
+  // Bulk Move to Trash & Restore Security Tests
+  assertAllowed(
+    'Verified owner moves legacy Android note with extra historical fields to Trash',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/legacy_android_trash_1',
+      op: 'update',
+      auth: userA,
+      existing: {
+        uid: 'userA_google_uid',
+        userId: '',
+        title: 'Android Legacy Note',
+        content: 'Important',
+        labels: ['Personal'],
+        color: '#F28B82',
+        imageUris: ['https://cdn.example.com/pic.jpg'],
+        legacySortOrder: 42,
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        isInTrash: true,
+        inTrash: true,
+        isTrashed: true,
+        trashed: true,
+        isPinned: false,
+        pinned: false,
+        trashDeletedAt: 1700000500000,
+        sourcePlatform: 'web',
+        updatedAt: 1700000500000,
+      },
+    })
+  );
+  assertAllowed(
+    'Verified owner restores trashed note back to active workspace',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/legacy_android_trash_1',
+      op: 'update',
+      auth: userA,
+      existing: {
+        uid: 'userA_google_uid',
+        title: 'Android Legacy Note',
+        isInTrash: true,
+        inTrash: true,
+        isTrashed: true,
+        trashed: true,
+        trashDeletedAt: 1700000500000,
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        isInTrash: false,
+        inTrash: false,
+        isTrashed: false,
+        trashed: false,
+        isDeleted: false,
+        deleted: false,
+        trashDeletedAt: null,
+        sourcePlatform: 'web',
+        updatedAt: 1700000600000,
+      },
+    })
+  );
+  assertDenied(
+    'Cross-user Move to Trash on another user note must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/note_protected',
+      op: 'update',
+      auth: userB,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'User A Private Note',
+        isInTrash: false,
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        isInTrash: true,
+        inTrash: true,
+        trashDeletedAt: 1700000500000,
+        updatedAt: 1700000500000,
+      },
+    })
+  );
+  assertDenied(
+    'Ghost field injection during Move to Trash update must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/note_protected',
+      op: 'update',
+      auth: userA,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'Note',
+        isInTrash: false,
+        createdAt: 1700000000000,
+      },
+      incoming: {
+        isInTrash: true,
+        isAdmin: true,
+        updatedAt: 1700000500000,
+      },
+    })
   );
 }
 

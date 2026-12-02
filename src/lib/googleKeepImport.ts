@@ -11,7 +11,12 @@ import {
   signInWithPopup,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { ChecklistItem, Note } from '../types';
+import type {
+  ChecklistItem,
+  FailedKeepAttachmentRepairRecord,
+  KeepAttachmentProgressItem,
+  Note,
+} from '../types';
 import {
   api,
   blobToBase64,
@@ -21,14 +26,23 @@ import {
 import { normalizeHexColor } from './colors';
 import { firebaseAuth } from './firebase';
 import {
+  appendNoteAttachmentsInFirestore,
   batchDeleteNotesForeverInFirestore,
   batchUpsertNotesInFirestore,
   createNoteInFirestore,
+  mergeUniqueMediaUrls,
   updateNoteInFirestore,
   type BatchUpsertNoteItem,
+  type NoteAttachmentAddition,
 } from './firestoreNotes';
 import { safeRandomId } from './id';
 import { cacheMediaDataUrl } from './mediaCache';
+import {
+  getKeepRepairPayload,
+  removeKeepRepairPayload,
+  saveKeepRepairPayload,
+  type KeepRepairPayloadRecord,
+} from './offlineAttachments';
 
 export const GOOGLE_KEEP_READONLY_SCOPE = 'https://www.googleapis.com/auth/keep.readonly';
 export const GOOGLE_KEEP_FULL_SCOPE = 'https://www.googleapis.com/auth/keep';
@@ -209,6 +223,7 @@ export interface KeepBackgroundAttachmentsStatus {
   progressPct: number;
   currentFilename: string;
   interrupted: boolean;
+  items?: KeepAttachmentProgressItem[];
 }
 
 export interface KeepBackgroundAttachmentsResult {
@@ -218,6 +233,8 @@ export interface KeepBackgroundAttachmentsResult {
   interrupted: boolean;
   failedAttachmentExternalIds: string[];
   errors: string[];
+  items: KeepAttachmentProgressItem[];
+  failedRecords: FailedKeepAttachmentRepairRecord[];
 }
 
 export interface KeepImportTimeoutConfig {
@@ -276,6 +293,7 @@ export interface KeepImportProgress {
   stageStatus: KeepImportStageLabel;
   currentStage: string;
   currentTitle: string;
+  attachmentItems?: KeepAttachmentProgressItem[];
 }
 
 export interface KeepImportResult {
@@ -303,9 +321,22 @@ export interface KeepImportResult {
   discoveredLabels: string[];
   errors: string[];
   importLogs: KeepImportLogEntry[];
+  attachmentItems: KeepAttachmentProgressItem[];
+  failedAttachmentRecords: FailedKeepAttachmentRepairRecord[];
   durationMs: number;
   /** Resolves when detached background attachment uploads settle */
   attachmentsPromise?: Promise<KeepBackgroundAttachmentsResult>;
+}
+
+export interface KeepRepairResult {
+  total: number;
+  recovered: number;
+  failed: number;
+  remaining: number;
+  interrupted: boolean;
+  items: KeepAttachmentProgressItem[];
+  remainingRecords: FailedKeepAttachmentRepairRecord[];
+  errors: string[];
 }
 
 export interface KeepImportCheckpoint {
@@ -331,14 +362,30 @@ export interface KeepImportAdapters {
     patch: Partial<Note>,
     timeoutMs: number
   ) => Promise<void>;
+  appendNoteAttachments?: (
+    uid: string,
+    noteId: string,
+    addition: NoteAttachmentAddition,
+    options?: {
+      ensureNoteData?: Partial<Note>;
+      timeoutMs?: number;
+    }
+  ) => Promise<{ imageUris: string[]; drawingUris: string[]; audioUris: string[] }>;
   uploadAttachment?: (params: {
     uid: string;
     noteId: string;
+    attachmentId: string;
+    index: number;
     displayTitle: string;
     attachment: ParsedKeepAttachment;
     signal?: AbortSignal;
     onRegisterFallback?: (primary: string, fallback: string) => void;
-  }) => Promise<{ kind: 'image' | 'audio'; url: string }>;
+    cachedPayload?: KeepRepairPayloadRecord | null;
+  }) => Promise<{
+    kind: 'image' | 'audio';
+    url: string;
+    cachedPayload?: KeepRepairPayloadRecord;
+  }>;
 }
 
 async function probeGoogleKeepApiAccess(accessToken: string): Promise<{
@@ -1516,6 +1563,90 @@ export async function parseGoogleKeepTakeoutFiles(
 }
 
 const KEEP_CHECKPOINT_PREFIX = 'tgk_keep_ckpt_';
+const KEEP_FAILED_ATTACHMENTS_PREFIX = 'tgk_keep_failed_att_';
+
+export interface KeepRepairStorageAdapter {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+let customKeepRepairStorage: KeepRepairStorageAdapter | null = null;
+
+export function setKeepRepairStorageAdapter(adapter: KeepRepairStorageAdapter | null): void {
+  customKeepRepairStorage = adapter;
+}
+
+function getKeepRepairStorage(): KeepRepairStorageAdapter | null {
+  if (customKeepRepairStorage) return customKeepRepairStorage;
+  if (typeof localStorage !== 'undefined') return localStorage;
+  return null;
+}
+
+export function loadFailedKeepAttachments(uid: string): FailedKeepAttachmentRepairRecord[] {
+  const storage = getKeepRepairStorage();
+  if (!uid || !storage) return [];
+  try {
+    const raw = storage.getItem(`${KEEP_FAILED_ATTACHMENTS_PREFIX}${uid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is FailedKeepAttachmentRepairRecord =>
+        Boolean(item && typeof item === 'object' && item.id && item.uid === uid && item.noteId)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveFailedKeepAttachments(
+  uid: string,
+  records: FailedKeepAttachmentRepairRecord[]
+): void {
+  const storage = getKeepRepairStorage();
+  if (!uid || !storage) return;
+  try {
+    const key = `${KEEP_FAILED_ATTACHMENTS_PREFIX}${uid}`;
+    if (!records || records.length === 0) {
+      storage.removeItem(key);
+    } else {
+      storage.setItem(key, JSON.stringify(records));
+    }
+  } catch {
+    // Non-blocking
+  }
+}
+
+export function upsertFailedKeepAttachment(
+  uid: string,
+  record: FailedKeepAttachmentRepairRecord
+): FailedKeepAttachmentRepairRecord[] {
+  const existing = loadFailedKeepAttachments(uid);
+  const idx = existing.findIndex((r) => r.id === record.id);
+  const next =
+    idx >= 0
+      ? existing.map((r, i) => (i === idx ? record : r))
+      : [...existing, record];
+  saveFailedKeepAttachments(uid, next);
+  return next;
+}
+
+export function removeFailedKeepAttachment(
+  uid: string,
+  attachmentId: string
+): FailedKeepAttachmentRepairRecord[] {
+  const existing = loadFailedKeepAttachments(uid);
+  const next = existing.filter((r) => r.id !== attachmentId);
+  if (next.length !== existing.length) {
+    saveFailedKeepAttachments(uid, next);
+  }
+  return next;
+}
+
+export function clearFailedKeepAttachments(uid: string): void {
+  saveFailedKeepAttachments(uid, []);
+}
 
 export function loadKeepImportCheckpoint(uid: string): KeepImportCheckpoint | null {
   if (!uid || typeof localStorage === 'undefined') return null;
@@ -1566,6 +1697,81 @@ async function computeStableKeepNoteDocId(uid: string, externalKeepId: string): 
     }
     return `gkeep_${(hash >>> 0).toString(16)}_${externalKeepId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20)}`;
   }
+}
+
+export async function computeDeterministicKeepAttachmentId(
+  uid: string,
+  noteId: string,
+  kind: 'image' | 'audio',
+  filename: string,
+  index: number
+): Promise<string> {
+  const input = `gkeep_att:${uid}:${noteId}:${kind}:${String(filename || '').trim().toLowerCase()}:${index}`;
+  try {
+    const encoded = new TextEncoder().encode(input);
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `gkeep_att_${hex.slice(0, 32)}`;
+  } catch {
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `gkeep_att_${(hash >>> 0).toString(16)}_${index}`;
+  }
+}
+
+export function formatKeepAttachmentErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown attachment error');
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: string;
+        operationType?: string;
+        path?: string;
+      };
+      const baseErr = String(parsed?.error || '').trim();
+      const op = parsed?.operationType ? ` (${parsed.operationType}` : '';
+      const path = parsed?.path ? `${op ? ' on ' : ' ('}${parsed.path})` : op ? ')' : '';
+      if (/missing or insufficient permissions|permission-denied/i.test(baseErr)) {
+        return `Cloud permission denied while saving attachment${op}${path}. Click "Retry Failed Attachments" after refreshing your sign-in session.`;
+      }
+      if (baseErr) {
+        return `${baseErr}${op}${path}`;
+      }
+    } catch {
+      // Fall through to plain-text formatting
+    }
+  }
+  if (/missing or insufficient permissions|permission-denied/i.test(trimmed)) {
+    return 'Cloud permission denied while saving attachment. Click "Retry Failed Attachments" to retry cleanly.';
+  }
+  if (/timeout|timed out|deadline-exceeded/i.test(trimmed)) {
+    return 'Attachment upload or cloud save timed out. Click "Retry Failed Attachments" to resume.';
+  }
+  if (/network|failed to fetch|offline/i.test(trimmed)) {
+    return 'Network interruption while saving attachment. Check your connection and retry.';
+  }
+  return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+}
+
+function isPermissionOrAuthError(err: any): boolean {
+  const code = String(err?.code || '');
+  const status = Number(err?.status || 0);
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    code === 'unauthenticated' ||
+    status === 401 ||
+    status === 403 ||
+    msg.includes('permission-denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('unauthenticated')
+  );
 }
 
 async function withPromiseTimeout<T>(
@@ -1869,12 +2075,82 @@ async function runSelfRecoveringQueue<T>(opts: SelfRecoveringQueueOptions<T>): P
 async function defaultUploadKeepAttachment(params: {
   uid: string;
   noteId: string;
+  attachmentId: string;
+  index: number;
   displayTitle: string;
   attachment: ParsedKeepAttachment;
   signal?: AbortSignal;
   onRegisterFallback?: (primary: string, fallback: string) => void;
-}): Promise<{ kind: 'image' | 'audio'; url: string }> {
-  const { noteId, attachment, signal, onRegisterFallback } = params;
+  cachedPayload?: KeepRepairPayloadRecord | null;
+}): Promise<{
+  kind: 'image' | 'audio';
+  url: string;
+  cachedPayload?: KeepRepairPayloadRecord;
+}> {
+  const {
+    uid,
+    noteId,
+    attachmentId,
+    attachment,
+    signal,
+    onRegisterFallback,
+    cachedPayload: preloadedPayload,
+  } = params;
+
+  const uploadPreparedPayload = async (
+    payloadRecord: KeepRepairPayloadRecord
+  ): Promise<{
+    kind: 'image' | 'audio';
+    url: string;
+    cachedPayload?: KeepRepairPayloadRecord;
+  }> => {
+    // Save prepared payload in IndexedDB transiently so manual repair works even after modal/page reload
+    await saveKeepRepairPayload(payloadRecord).catch(() => {});
+
+    const res = await withPromiseTimeout(
+      api.uploadMedia({
+        attachmentId,
+        noteId,
+        kind: payloadRecord.kind,
+        filename: payloadRecord.filename,
+        mimeType: payloadRecord.mimeType,
+        base64Data: payloadRecord.base64Data,
+        thumbnailBase64: payloadRecord.thumbnailBase64 || undefined,
+        width: payloadRecord.width ?? undefined,
+        height: payloadRecord.height ?? undefined,
+        sourcePlatform: 'web',
+      }),
+      25_000,
+      `Uploading "${payloadRecord.filename}"`,
+      signal
+    );
+
+    if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
+      onRegisterFallback?.(res.url, res.fallbackUrl);
+    }
+    if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
+      onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
+    }
+    await cacheMediaDataUrl(res.url, payloadRecord.base64Data).catch(() => {});
+    if (payloadRecord.thumbnailBase64) {
+      await cacheMediaDataUrl(res.url, payloadRecord.thumbnailBase64, true).catch(() => {});
+    }
+    return {
+      kind: payloadRecord.kind,
+      url: res.url,
+      cachedPayload: payloadRecord,
+    };
+  };
+
+  if (preloadedPayload?.base64Data) {
+    return uploadPreparedPayload(preloadedPayload);
+  }
+
+  const storedPayload = await getKeepRepairPayload(attachmentId).catch(() => null);
+  if (storedPayload?.base64Data) {
+    return uploadPreparedPayload(storedPayload);
+  }
+
   const rawBlob = await withPromiseTimeout(
     attachment.loadBlob(),
     15_000,
@@ -1895,35 +2171,20 @@ async function defaultUploadKeepAttachment(params: {
       `Compressing "${attachment.filename}"`,
       signal
     );
-    const attachmentId = safeRandomId();
-    const res = await withPromiseTimeout(
-      api.uploadMedia({
-        attachmentId,
-        noteId,
-        kind: 'image',
-        filename: attachment.filename,
-        mimeType: compressed.mimeType,
-        base64Data: compressed.base64,
-        thumbnailBase64: compressed.thumbnailBase64 || undefined,
-        width: compressed.width,
-        height: compressed.height,
-        sourcePlatform: 'web',
-      }),
-      22_000,
-      `Uploading "${attachment.filename}"`,
-      signal
-    );
-    if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
-      onRegisterFallback?.(res.url, res.fallbackUrl);
-    }
-    if (res.publicUrl && res.fallbackUrl && res.publicUrl !== res.fallbackUrl) {
-      onRegisterFallback?.(res.publicUrl, res.fallbackUrl);
-    }
-    await cacheMediaDataUrl(res.url, compressed.base64).catch(() => {});
-    if (compressed.thumbnailBase64) {
-      await cacheMediaDataUrl(res.url, compressed.thumbnailBase64, true).catch(() => {});
-    }
-    return { kind: 'image', url: res.url };
+    const payloadRecord: KeepRepairPayloadRecord = {
+      id: attachmentId,
+      uid,
+      noteId,
+      kind: 'image',
+      filename: attachment.filename,
+      mimeType: compressed.mimeType,
+      base64Data: compressed.base64,
+      thumbnailBase64: compressed.thumbnailBase64 || undefined,
+      width: compressed.width,
+      height: compressed.height,
+      createdAt: Date.now(),
+    };
+    return uploadPreparedPayload(payloadRecord);
   }
 
   if (rawBlob.size > 20 * 1024 * 1024) {
@@ -1935,30 +2196,21 @@ async function defaultUploadKeepAttachment(params: {
     `Encoding "${attachment.filename}"`,
     signal
   );
-  const attachmentId = safeRandomId();
   const mimeType = inferAudioMimeType(
     attachment.filename,
     attachment.mimeType || rawBlob.type
   );
-  const res = await withPromiseTimeout(
-    api.uploadMedia({
-      attachmentId,
-      noteId,
-      kind: 'audio',
-      filename: attachment.filename,
-      mimeType,
-      base64Data,
-      sourcePlatform: 'web',
-    }),
-    22_000,
-    `Uploading "${attachment.filename}"`,
-    signal
-  );
-  if (res.url && res.fallbackUrl && res.url !== res.fallbackUrl) {
-    onRegisterFallback?.(res.url, res.fallbackUrl);
-  }
-  await cacheMediaDataUrl(res.url, base64Data).catch(() => {});
-  return { kind: 'audio', url: res.url };
+  const payloadRecord: KeepRepairPayloadRecord = {
+    id: attachmentId,
+    uid,
+    noteId,
+    kind: 'audio',
+    filename: attachment.filename,
+    mimeType,
+    base64Data,
+    createdAt: Date.now(),
+  };
+  return uploadPreparedPayload(payloadRecord);
 }
 
 export async function importParsedKeepNotes(options: {
@@ -2024,25 +2276,58 @@ export async function importParsedKeepNotes(options: {
 
   const batchTaskTimeoutMs = timeouts?.batchTaskTimeoutMs ?? 9_000;
   const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 8_500;
-  const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 25_000;
+  const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 65_000;
   const watchdogIntervalMs = timeouts?.watchdogIntervalMs ?? 2_000;
   const stallThresholdMs = timeouts?.stallThresholdMs ?? 15_000;
-  const retryBaseDelayMs = timeouts?.retryBaseDelayMs ?? 250;
+  const retryBaseDelayMs = timeouts?.retryBaseDelayMs ?? 350;
 
   const persistBatch = adapters?.persistBatch || batchUpsertNotesInFirestore;
   const persistSingleCreate = adapters?.persistSingleCreate || createNoteInFirestore;
   const persistSingleUpdate = adapters?.persistSingleUpdate || updateNoteInFirestore;
+  const appendNoteAttachmentsFn =
+    adapters?.appendNoteAttachments ||
+    (async (
+      targetUid: string,
+      noteId: string,
+      addition: NoteAttachmentAddition,
+      opts?: { ensureNoteData?: Partial<Note>; timeoutMs?: number }
+    ) => {
+      if (adapters?.persistSingleUpdate) {
+        const existing = existingImportedByNoteId.get(noteId);
+        const mergedImages = mergeUniqueMediaUrls(existing?.imageUris, addition.imageUris, 50);
+        const mergedDrawings = mergeUniqueMediaUrls(existing?.drawingUris, addition.drawingUris, 50);
+        const mergedAudios = mergeUniqueMediaUrls(existing?.audioUris, addition.audioUris, 50);
+        const patch: Partial<Note> = {
+          lastSyncedAt: Date.now(),
+        };
+        if (addition.imageUris?.length) patch.imageUris = mergedImages;
+        if (addition.drawingUris?.length) patch.drawingUris = mergedDrawings;
+        if (addition.audioUris?.length) patch.audioUris = mergedAudios;
+        await persistSingleUpdate(targetUid, noteId, patch, opts?.timeoutMs ?? noteTaskTimeoutMs);
+        if (existing) {
+          existing.imageUris = mergedImages;
+          existing.drawingUris = mergedDrawings;
+          existing.audioUris = mergedAudios;
+        }
+        return {
+          imageUris: mergedImages,
+          drawingUris: mergedDrawings,
+          audioUris: mergedAudios,
+        };
+      }
+      return appendNoteAttachmentsInFirestore(targetUid, noteId, addition, opts);
+    });
   const uploadAttachmentFn = adapters?.uploadAttachment || defaultUploadKeepAttachment;
 
   // Preload ONLY imported Google Keep notes belonging to uid (manual user notes are never touched)
   const existingImportedByExternalId = new Map<string, Note>();
+  const existingImportedByNoteId = new Map<string, Note>();
   for (const note of existingNotes) {
-    if (
-      note.userId === uid &&
-      note.importSource === 'google_keep' &&
-      note.externalKeepId
-    ) {
-      existingImportedByExternalId.set(note.externalKeepId, note);
+    if (note.userId === uid) {
+      existingImportedByNoteId.set(note.id, note);
+      if (note.importSource === 'google_keep' && note.externalKeepId) {
+        existingImportedByExternalId.set(note.externalKeepId, note);
+      }
     }
   }
 
@@ -2051,6 +2336,7 @@ export async function importParsedKeepNotes(options: {
     existingMatch: Note | null;
     targetNoteId: string;
     displayTitle: string;
+    willQueueAttachments: boolean;
   }
 
   const importLogs: KeepImportLogEntry[] = [];
@@ -2153,13 +2439,18 @@ export async function importParsedKeepNotes(options: {
       ? existingMatch.id
       : await computeStableKeepNoteDocId(uid, item.externalKeepId);
 
+    const willQueueAttachments = item.attachments.length > 0;
+
     eligibleEntries.push({
       item,
       existingMatch,
       targetNoteId,
       displayTitle,
+      willQueueAttachments,
     });
-    plannedAttachmentsTotal += item.attachments.length;
+    if (willQueueAttachments) {
+      plannedAttachmentsTotal += item.attachments.length;
+    }
   }
 
   const totalEligible = eligibleEntries.length;
@@ -2185,13 +2476,20 @@ export async function importParsedKeepNotes(options: {
     parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
 
   interface AttachmentTask {
+    attachmentId: string;
+    index: number;
     noteId: string;
     externalKeepId: string;
     displayTitle: string;
+    ensureNoteData: Partial<Note>;
     attachment: ParsedKeepAttachment;
   }
 
   const attachmentTasks: AttachmentTask[] = [];
+  const attachmentItemMap = new Map<string, KeepAttachmentProgressItem>();
+  const getAttachmentItemsSnapshot = (): KeepAttachmentProgressItem[] =>
+    Array.from(attachmentItemMap.values());
+
   const retryQueue: EligibleEntry[] = [];
   const retryEnqueuedIds = new Set<string>();
   let lastEmitAt = 0;
@@ -2284,6 +2582,7 @@ export async function importParsedKeepNotes(options: {
       stageStatus,
       currentStage,
       currentTitle,
+      attachmentItems: getAttachmentItemsSnapshot(),
     });
   };
 
@@ -2297,13 +2596,13 @@ export async function importParsedKeepNotes(options: {
     true
   );
 
-  const recordNoteSuccess = (entry: EligibleEntry, now: number) => {
+  const recordNoteSuccess = async (entry: EligibleEntry, now: number) => {
     const extId = entry.item.externalKeepId;
     if (settledExternalIds.has(extId)) return;
     settledExternalIds.add(extId);
     retryEnqueuedIds.delete(extId);
 
-    const { item, existingMatch, targetNoteId, displayTitle } = entry;
+    const { item, existingMatch, targetNoteId, displayTitle, willQueueAttachments } = entry;
     for (const lbl of item.labels) {
       discoveredLabelsSet.add(lbl);
     }
@@ -2311,8 +2610,7 @@ export async function importParsedKeepNotes(options: {
 
     const existingImageUris = existingMatch ? [...existingMatch.imageUris] : [];
     const existingAudioUris = existingMatch ? [...existingMatch.audioUris] : [];
-
-    existingImportedByExternalId.set(extId, {
+    const noteSnapshot: Note = {
       id: targetNoteId,
       userId: uid,
       title: item.title,
@@ -2336,7 +2634,10 @@ export async function importParsedKeepNotes(options: {
       lastSyncedAt: now,
       importedFromEmail: userEmail,
       importedMethod: item.method,
-    });
+    };
+
+    existingImportedByExternalId.set(extId, noteSnapshot);
+    existingImportedByNoteId.set(targetNoteId, noteSnapshot);
 
     if (existingMatch) {
       updatedCount++;
@@ -2345,17 +2646,39 @@ export async function importParsedKeepNotes(options: {
     }
 
     // Queue attachments separately so they NEVER block note completion
-    if (!existingMatch && item.attachments.length > 0) {
-      for (const att of item.attachments) {
+    if (willQueueAttachments && item.attachments.length > 0) {
+      for (let idx = 0; idx < item.attachments.length; idx++) {
+        const att = item.attachments[idx];
+        const attachmentId = await computeDeterministicKeepAttachmentId(
+          uid,
+          targetNoteId,
+          att.kind,
+          att.filename,
+          idx
+        );
         attachmentTasks.push({
+          attachmentId,
+          index: idx,
           noteId: targetNoteId,
           externalKeepId: extId,
           displayTitle,
+          ensureNoteData: noteSnapshot,
           attachment: att,
         });
+        attachmentItemMap.set(attachmentId, {
+          id: attachmentId,
+          noteId: targetNoteId,
+          externalKeepId: extId,
+          noteTitle: displayTitle,
+          filename: att.filename,
+          kind: att.kind,
+          mimeType: att.mimeType,
+          status: 'pending',
+          attempts: 0,
+          maxAttempts: 3,
+          updatedAt: Date.now(),
+        });
       }
-    } else if (existingMatch && item.attachments.length > 0) {
-      attachmentsTotal = Math.max(0, attachmentsTotal - item.attachments.length);
     }
   };
 
@@ -2365,8 +2688,11 @@ export async function importParsedKeepNotes(options: {
     settledExternalIds.add(extId);
     failedCount++;
     failedExternalIdsSet.add(extId);
-    attachmentsTotal = Math.max(0, attachmentsTotal - entry.item.attachments.length);
-    const msg = `"${entry.displayTitle}": ${reason}`;
+    if (entry.willQueueAttachments) {
+      attachmentsTotal = Math.max(0, attachmentsTotal - entry.item.attachments.length);
+    }
+    const cleanReason = formatKeepAttachmentErrorMessage(reason);
+    const msg = `"${entry.displayTitle}": ${cleanReason}`;
     errors.push(msg);
     pushLog('error', 'Retrying note', msg, extId);
   };
@@ -2481,7 +2807,7 @@ export async function importParsedKeepNotes(options: {
         if (signal?.aborted || workerSignal.aborted) return;
 
         for (const entry of chunk) {
-          recordNoteSuccess(entry, now);
+          await recordNoteSuccess(entry, now);
         }
         persistCheckpointNow();
 
@@ -2584,7 +2910,7 @@ export async function importParsedKeepNotes(options: {
             );
 
             if (signal?.aborted || workerSignal.aborted) return;
-            recordNoteSuccess(entry, entryNow);
+            await recordNoteSuccess(entry, entryNow);
             persistCheckpointNow();
             emitProgress(
               'retrying_notes',
@@ -2698,17 +3024,27 @@ export async function importParsedKeepNotes(options: {
   // Phase 2: Detached Background Attachment Runner (NEVER blocks 100% notes completion!)
   let attachmentsPromise: Promise<KeepBackgroundAttachmentsResult> | undefined;
   const hasBackgroundAttachments = !interrupted && attachmentTasks.length > 0;
+  const failedAttachmentRecords: FailedKeepAttachmentRepairRecord[] = [];
 
   if (hasBackgroundAttachments) {
     attachmentsTotal = attachmentTasks.length;
     const mediaSignal = attachmentSignal;
-    const uploadedByNoteId = new Map<
-      string,
-      { imageUris: string[]; audioUris: string[] }
-    >();
     const failedAttachmentExternalIdsSet = new Set<string>();
     const attachmentErrors: string[] = [];
     const notePatchChain = new Map<string, Promise<void>>();
+
+    const updateAttachmentItem = (
+      attachmentId: string,
+      patch: Partial<KeepAttachmentProgressItem>
+    ) => {
+      const existing = attachmentItemMap.get(attachmentId);
+      if (!existing) return;
+      attachmentItemMap.set(attachmentId, {
+        ...existing,
+        ...patch,
+        updatedAt: Date.now(),
+      });
+    };
 
     const emitBgAttachmentStatus = (running: boolean, currentFilename: string) => {
       const handled = Math.min(attachmentsTotal, attachmentsCompleted + attachmentsFailed);
@@ -2728,27 +3064,30 @@ export async function importParsedKeepNotes(options: {
         progressPct: pct,
         currentFilename,
         interrupted: Boolean(mediaSignal?.aborted),
+        items: getAttachmentItemsSnapshot(),
       });
     };
 
-    const enqueueNoteMediaPatch = (noteId: string, kind: 'image' | 'audio', url: string) => {
+    const enqueueNoteMediaPatch = (
+      noteId: string,
+      kind: 'image' | 'audio',
+      url: string,
+      ensureNoteData: Partial<Note>
+    ) => {
       const prev = notePatchChain.get(noteId) || Promise.resolve();
       const next = prev.then(async () => {
-        let state = uploadedByNoteId.get(noteId);
-        if (!state) {
-          state = { imageUris: [], audioUris: [] };
-          uploadedByNoteId.set(noteId, state);
+        const addition: NoteAttachmentAddition =
+          kind === 'image' ? { imageUris: [url] } : { audioUris: [url] };
+        const merged = await appendNoteAttachmentsFn(uid, noteId, addition, {
+          ensureNoteData,
+          timeoutMs: noteTaskTimeoutMs,
+        });
+        const cachedNote = existingImportedByNoteId.get(noteId);
+        if (cachedNote) {
+          cachedNote.imageUris = merged.imageUris;
+          cachedNote.drawingUris = merged.drawingUris;
+          cachedNote.audioUris = merged.audioUris;
         }
-        const targetArr = kind === 'image' ? state.imageUris : state.audioUris;
-        if (!targetArr.includes(url)) targetArr.push(url);
-        const patch: Partial<Note> =
-          kind === 'image'
-            ? { imageUris: [...state.imageUris], lastSyncedAt: Date.now() }
-            : { audioUris: [...state.audioUris], lastSyncedAt: Date.now() };
-        await retryWithBackoff(
-          () => persistSingleUpdate(uid, noteId, patch, noteTaskTimeoutMs),
-          { maxAttempts: 2, baseDelayMs: retryBaseDelayMs, signal: mediaSignal }
-        );
       });
       notePatchChain.set(noteId, next.catch(() => {}));
       return next;
@@ -2757,6 +3096,11 @@ export async function importParsedKeepNotes(options: {
     emitBgAttachmentStatus(true, attachmentTasks[0]?.attachment.filename || 'Uploading attachments...');
 
     attachmentsPromise = (async (): Promise<KeepBackgroundAttachmentsResult> => {
+      const maxAttAttempts = 3;
+      const existingRepairMap = new Map(
+        loadFailedKeepAttachments(uid).map((rec) => [rec.id, rec])
+      );
+
       await runSelfRecoveringQueue<AttachmentTask>({
         items: attachmentTasks,
         concurrency: mediaConcurrency,
@@ -2767,30 +3111,138 @@ export async function importParsedKeepNotes(options: {
         getLabel: (task) => task.attachment.filename,
         runTask: async (task, workerSignal) => {
           if (mediaSignal?.aborted || workerSignal.aborted) return;
-          const uploaded = await uploadAttachmentFn({
-            uid,
-            noteId: task.noteId,
-            displayTitle: task.displayTitle,
-            attachment: task.attachment,
-            signal: workerSignal,
-            onRegisterFallback,
-          });
-          await enqueueNoteMediaPatch(task.noteId, uploaded.kind, uploaded.url);
-          attachmentsCompleted++;
-          emitBgAttachmentStatus(true, task.attachment.filename);
+
+          const existingRepair = existingRepairMap.get(task.attachmentId);
+          let uploadedUrl: string | undefined = existingRepair?.uploadedUrl;
+          let cachedPayload: KeepRepairPayloadRecord | null = null;
+          let lastAttemptErr: unknown = null;
+
+          for (let attempt = 1; attempt <= maxAttAttempts; attempt++) {
+            if (mediaSignal?.aborted || workerSignal.aborted) return;
+
+            updateAttachmentItem(task.attachmentId, {
+              status: attempt === 1 ? 'uploading' : 'retrying',
+              attempts: attempt,
+              uploadedUrl,
+              error: undefined,
+            });
+            emitBgAttachmentStatus(true, task.attachment.filename);
+
+            try {
+              if (!uploadedUrl) {
+                const up = await uploadAttachmentFn({
+                  uid,
+                  noteId: task.noteId,
+                  attachmentId: task.attachmentId,
+                  index: task.index,
+                  displayTitle: task.displayTitle,
+                  attachment: task.attachment,
+                  signal: workerSignal,
+                  onRegisterFallback,
+                  cachedPayload,
+                });
+                uploadedUrl = up.url;
+                if (up.cachedPayload) {
+                  cachedPayload = up.cachedPayload;
+                }
+                updateAttachmentItem(task.attachmentId, { uploadedUrl });
+              }
+
+              await enqueueNoteMediaPatch(
+                task.noteId,
+                task.attachment.kind,
+                uploadedUrl,
+                task.ensureNoteData
+              );
+
+              // Fully attached and persisted
+              updateAttachmentItem(task.attachmentId, {
+                status: 'uploaded',
+                attempts: attempt,
+                uploadedUrl,
+                error: undefined,
+              });
+              removeFailedKeepAttachment(uid, task.attachmentId);
+              await removeKeepRepairPayload(task.attachmentId).catch(() => {});
+              attachmentsCompleted++;
+              pushLog(
+                'success',
+                'Importing attachments',
+                `Attached "${task.attachment.filename}" to "${task.displayTitle}".`,
+                task.externalKeepId
+              );
+              emitBgAttachmentStatus(true, task.attachment.filename);
+              return;
+            } catch (err: any) {
+              if (mediaSignal?.aborted || workerSignal.aborted || isAbortLikeError(err)) {
+                throw err;
+              }
+              lastAttemptErr = err;
+              if (isPermissionOrAuthError(err)) {
+                await firebaseAuth?.currentUser?.getIdToken(true).catch(() => {});
+              }
+              if (attempt < maxAttAttempts) {
+                const jitter = Math.floor(Math.random() * 120);
+                const delay = Math.min(3_500, retryBaseDelayMs * Math.pow(2, attempt - 1)) + jitter;
+                await new Promise((r) => setTimeout(r, delay));
+              }
+            }
+          }
+
+          // Exhausted all 3 automatic attempts — persist repair record & cached payload
+          if (cachedPayload && !uploadedUrl) {
+            await saveKeepRepairPayload(cachedPayload).catch(() => {});
+          }
+          const formattedErr = formatKeepAttachmentErrorMessage(lastAttemptErr);
+          const wrappedErr: any = new Error(formattedErr);
+          wrappedErr.uploadedUrl = uploadedUrl;
+          wrappedErr.attempts = maxAttAttempts;
+          wrappedErr.hasCachedPayload = Boolean(cachedPayload);
+          throw wrappedErr;
         },
         onTaskStalled: (task, reason) => {
           if (mediaSignal?.aborted) return;
+          const cleanReason = formatKeepAttachmentErrorMessage(reason);
+          const itemSnapshot = attachmentItemMap.get(task.attachmentId);
+          const attempts = Math.max(1, itemSnapshot?.attempts || maxAttAttempts);
+          const uploadedUrl = itemSnapshot?.uploadedUrl;
+
           attachmentsFailed++;
           failedAttachmentExternalIdsSet.add(task.externalKeepId);
-          attachmentErrors.push(
-            `Attachment "${task.attachment.filename}" on "${task.displayTitle}": ${reason}`
-          );
+          updateAttachmentItem(task.attachmentId, {
+            status: 'failed',
+            attempts,
+            error: cleanReason,
+          });
+
+          const repairRecord: FailedKeepAttachmentRepairRecord = {
+            id: task.attachmentId,
+            uid,
+            noteId: task.noteId,
+            externalKeepId: task.externalKeepId,
+            noteTitle: task.displayTitle,
+            filename: task.attachment.filename,
+            kind: task.attachment.kind,
+            mimeType: task.attachment.mimeType,
+            apiAttachmentName: task.attachment.apiAttachmentName,
+            uploadedUrl,
+            hasCachedPayload: Boolean(uploadedUrl || itemSnapshot),
+            attempts,
+            lastError: cleanReason,
+            updatedAt: Date.now(),
+          };
+          failedAttachmentRecords.push(repairRecord);
+          upsertFailedKeepAttachment(uid, repairRecord);
+
+          const fullMsg = `Attachment "${task.attachment.filename}" on "${task.displayTitle}": ${cleanReason}`;
+          attachmentErrors.push(fullMsg);
+          pushLog('error', 'Importing attachments', fullMsg, task.externalKeepId);
           emitBgAttachmentStatus(true, task.attachment.filename);
         },
       });
 
       await Promise.allSettled(Array.from(notePatchChain.values()));
+      const finalItems = getAttachmentItemsSnapshot();
       const bgResult: KeepBackgroundAttachmentsResult = {
         total: attachmentsTotal,
         completed: attachmentsCompleted,
@@ -2798,6 +3250,8 @@ export async function importParsedKeepNotes(options: {
         interrupted: Boolean(mediaSignal?.aborted),
         failedAttachmentExternalIds: Array.from(failedAttachmentExternalIdsSet),
         errors: attachmentErrors,
+        items: finalItems,
+        failedRecords: failedAttachmentRecords,
       };
       emitBgAttachmentStatus(false, '');
       onAttachmentsComplete?.(bgResult);
@@ -2829,8 +3283,342 @@ export async function importParsedKeepNotes(options: {
     discoveredLabels: Array.from(discoveredLabelsSet),
     errors,
     importLogs,
+    attachmentItems: getAttachmentItemsSnapshot(),
+    failedAttachmentRecords,
     durationMs: Date.now() - startedAt,
     attachmentsPromise,
+  };
+}
+
+/**
+ * One-click manual repair utility: retries ONLY failed Keep attachments on existing notes
+ * without creating duplicate notes or duplicate media files.
+ */
+export async function retryFailedKeepAttachments(options: {
+  uid: string;
+  existingNotes: Note[];
+  parsedNotes?: ParsedKeepNote[] | null;
+  onlyIds?: Set<string>;
+  concurrency?: number;
+  timeouts?: KeepImportTimeoutConfig;
+  signal?: AbortSignal;
+  onProgress?: (status: KeepBackgroundAttachmentsStatus) => void;
+  onRegisterFallback?: (primary: string, fallback: string) => void;
+  adapters?: KeepImportAdapters;
+}): Promise<KeepRepairResult> {
+  const {
+    uid,
+    existingNotes,
+    parsedNotes,
+    onlyIds,
+    concurrency = 3,
+    timeouts,
+    signal,
+    onProgress,
+    onRegisterFallback,
+    adapters,
+  } = options;
+
+  const allFailed = loadFailedKeepAttachments(uid);
+  const targets = onlyIds ? allFailed.filter((r) => onlyIds.has(r.id)) : allFailed;
+
+  if (targets.length === 0) {
+    return {
+      total: 0,
+      recovered: 0,
+      failed: 0,
+      remaining: 0,
+      interrupted: false,
+      items: [],
+      remainingRecords: allFailed,
+      errors: [],
+    };
+  }
+
+  const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 8_500;
+  const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 65_000;
+  const watchdogIntervalMs = timeouts?.watchdogIntervalMs ?? 2_000;
+  const stallThresholdMs = timeouts?.stallThresholdMs ?? 15_000;
+  const retryBaseDelayMs = timeouts?.retryBaseDelayMs ?? 350;
+
+  const existingById = new Map<string, Note>();
+  for (const n of existingNotes) {
+    if (n.userId === uid) existingById.set(n.id, n);
+  }
+  const parsedByExtId = new Map<string, ParsedKeepNote>();
+  if (parsedNotes) {
+    for (const p of parsedNotes) parsedByExtId.set(p.externalKeepId, p);
+  }
+
+  const persistSingleUpdate = adapters?.persistSingleUpdate || updateNoteInFirestore;
+  const appendNoteAttachmentsFn =
+    adapters?.appendNoteAttachments ||
+    (async (
+      targetUid: string,
+      noteId: string,
+      addition: NoteAttachmentAddition,
+      opts?: { ensureNoteData?: Partial<Note>; timeoutMs?: number }
+    ) => {
+      if (adapters?.persistSingleUpdate) {
+        const existing = existingById.get(noteId);
+        const mergedImages = mergeUniqueMediaUrls(existing?.imageUris, addition.imageUris, 50);
+        const mergedDrawings = mergeUniqueMediaUrls(existing?.drawingUris, addition.drawingUris, 50);
+        const mergedAudios = mergeUniqueMediaUrls(existing?.audioUris, addition.audioUris, 50);
+        const patch: Partial<Note> = { lastSyncedAt: Date.now() };
+        if (addition.imageUris?.length) patch.imageUris = mergedImages;
+        if (addition.drawingUris?.length) patch.drawingUris = mergedDrawings;
+        if (addition.audioUris?.length) patch.audioUris = mergedAudios;
+        await persistSingleUpdate(targetUid, noteId, patch, opts?.timeoutMs ?? noteTaskTimeoutMs);
+        if (existing) {
+          existing.imageUris = mergedImages;
+          existing.drawingUris = mergedDrawings;
+          existing.audioUris = mergedAudios;
+        }
+        return {
+          imageUris: mergedImages,
+          drawingUris: mergedDrawings,
+          audioUris: mergedAudios,
+        };
+      }
+      return appendNoteAttachmentsInFirestore(targetUid, noteId, addition, opts);
+    });
+  const uploadAttachmentFn = adapters?.uploadAttachment || defaultUploadKeepAttachment;
+
+  const itemMap = new Map<string, KeepAttachmentProgressItem>();
+  for (const rec of targets) {
+    itemMap.set(rec.id, {
+      id: rec.id,
+      noteId: rec.noteId,
+      externalKeepId: rec.externalKeepId,
+      noteTitle: rec.noteTitle,
+      filename: rec.filename,
+      kind: rec.kind,
+      mimeType: rec.mimeType,
+      status: 'pending',
+      attempts: rec.attempts || 0,
+      maxAttempts: 3,
+      uploadedUrl: rec.uploadedUrl,
+      updatedAt: Date.now(),
+    });
+  }
+
+  let recovered = 0;
+  let failed = 0;
+  const errors: string[] = [];
+  const notePatchChain = new Map<string, Promise<void>>();
+
+  const updateItem = (id: string, patch: Partial<KeepAttachmentProgressItem>) => {
+    const prev = itemMap.get(id);
+    if (!prev) return;
+    itemMap.set(id, { ...prev, ...patch, updatedAt: Date.now() });
+  };
+
+  const emitStatus = (running: boolean, currentFilename: string) => {
+    const total = targets.length;
+    const handled = Math.min(total, recovered + failed);
+    const remaining = Math.max(0, total - handled);
+    onProgress?.({
+      running,
+      total,
+      completed: recovered,
+      failed,
+      remaining,
+      progressPct: total === 0 ? 100 : Math.round((handled / total) * 100),
+      currentFilename,
+      interrupted: Boolean(signal?.aborted),
+      items: Array.from(itemMap.values()),
+    });
+  };
+
+  const enqueueNoteMediaPatch = (
+    noteId: string,
+    kind: 'image' | 'audio',
+    url: string,
+    ensureNoteData?: Partial<Note>
+  ) => {
+    const prev = notePatchChain.get(noteId) || Promise.resolve();
+    const next = prev.then(async () => {
+      const addition: NoteAttachmentAddition =
+        kind === 'image' ? { imageUris: [url] } : { audioUris: [url] };
+      const merged = await appendNoteAttachmentsFn(uid, noteId, addition, {
+        ensureNoteData,
+        timeoutMs: noteTaskTimeoutMs,
+      });
+      const cached = existingById.get(noteId);
+      if (cached) {
+        cached.imageUris = merged.imageUris;
+        cached.drawingUris = merged.drawingUris;
+        cached.audioUris = merged.audioUris;
+      }
+    });
+    notePatchChain.set(noteId, next.catch(() => {}));
+    return next;
+  };
+
+  emitStatus(true, targets[0]?.filename || 'Retrying failed attachments...');
+
+  const maxAttAttempts = 3;
+  await runSelfRecoveringQueue<FailedKeepAttachmentRepairRecord>({
+    items: targets,
+    concurrency: Math.max(1, Math.min(4, concurrency)),
+    taskTimeoutMs: attachmentTaskTimeoutMs,
+    watchdogIntervalMs,
+    stallThresholdMs: Math.max(stallThresholdMs, attachmentTaskTimeoutMs + 2_000),
+    signal,
+    getLabel: (rec) => rec.filename,
+    runTask: async (rec, workerSignal) => {
+      if (signal?.aborted || workerSignal.aborted) return;
+
+      const existingNote = existingById.get(rec.noteId);
+      const parsedMatch = parsedByExtId.get(rec.externalKeepId);
+      const matchingAttIndex = parsedMatch
+        ? parsedMatch.attachments.findIndex(
+            (a) => a.filename === rec.filename && a.kind === rec.kind
+          )
+        : -1;
+      const matchingParsedAtt =
+        parsedMatch && matchingAttIndex >= 0
+          ? parsedMatch.attachments[matchingAttIndex]
+          : undefined;
+
+      const ensureNoteData: Partial<Note> | undefined =
+        existingNote ||
+        (parsedMatch
+          ? {
+              id: rec.noteId,
+              userId: uid,
+              title: parsedMatch.title,
+              content: parsedMatch.content,
+              color: parsedMatch.color,
+              isPinned: parsedMatch.isInTrash ? false : parsedMatch.isPinned,
+              isArchived: parsedMatch.isInTrash ? false : parsedMatch.isArchived,
+              isInTrash: parsedMatch.isInTrash,
+              labels: parsedMatch.labels,
+              checklist: parsedMatch.checklist,
+              imageUris: [],
+              drawingUris: [],
+              audioUris: [],
+              createdAt: parsedMatch.createdAt,
+              updatedAt: parsedMatch.updatedAt,
+              importSource: 'google_keep',
+              externalKeepId: parsedMatch.externalKeepId,
+              importedMethod: parsedMatch.method,
+            }
+          : undefined);
+
+      let uploadedUrl = rec.uploadedUrl;
+      let lastErr: unknown = null;
+
+      for (let attempt = 1; attempt <= maxAttAttempts; attempt++) {
+        if (signal?.aborted || workerSignal.aborted) return;
+        updateItem(rec.id, {
+          status: attempt === 1 ? 'uploading' : 'retrying',
+          attempts: attempt,
+          uploadedUrl,
+          error: undefined,
+        });
+        emitStatus(true, rec.filename);
+
+        try {
+          if (!uploadedUrl) {
+            const cachedPayload = await getKeepRepairPayload(rec.id).catch(() => null);
+            if (!cachedPayload && !matchingParsedAtt) {
+              throw new Error(
+                `Cached file data for "${rec.filename}" is no longer available. Re-select your Takeout export or reconnect Google Keep to retry.`
+              );
+            }
+            const parsedAtt: ParsedKeepAttachment = matchingParsedAtt || {
+              kind: rec.kind,
+              filename: rec.filename,
+              mimeType: rec.mimeType,
+              apiAttachmentName: rec.apiAttachmentName,
+              loadBlob: async () => {
+                throw new Error('Cached payload missing');
+              },
+            };
+            const up = await uploadAttachmentFn({
+              uid,
+              noteId: rec.noteId,
+              attachmentId: rec.id,
+              index: matchingAttIndex >= 0 ? matchingAttIndex : 0,
+              displayTitle: rec.noteTitle,
+              attachment: parsedAtt,
+              signal: workerSignal,
+              onRegisterFallback,
+              cachedPayload,
+            });
+            uploadedUrl = up.url;
+            updateItem(rec.id, { uploadedUrl });
+          }
+
+          await enqueueNoteMediaPatch(rec.noteId, rec.kind, uploadedUrl, ensureNoteData);
+
+          updateItem(rec.id, {
+            status: 'uploaded',
+            attempts: attempt,
+            uploadedUrl,
+            error: undefined,
+          });
+          removeFailedKeepAttachment(uid, rec.id);
+          await removeKeepRepairPayload(rec.id).catch(() => {});
+          recovered++;
+          emitStatus(true, rec.filename);
+          return;
+        } catch (err: any) {
+          if (signal?.aborted || workerSignal.aborted || isAbortLikeError(err)) {
+            throw err;
+          }
+          lastErr = err;
+          if (isPermissionOrAuthError(err)) {
+            await firebaseAuth?.currentUser?.getIdToken(true).catch(() => {});
+          }
+          if (attempt < maxAttAttempts) {
+            const jitter = Math.floor(Math.random() * 120);
+            const delay = Math.min(3_500, retryBaseDelayMs * Math.pow(2, attempt - 1)) + jitter;
+            await new Promise((r) => setTimeout(r, delay));
+          }
+        }
+      }
+
+      throw new Error(formatKeepAttachmentErrorMessage(lastErr));
+    },
+    onTaskStalled: (rec, reason) => {
+      if (signal?.aborted) return;
+      const cleanReason = formatKeepAttachmentErrorMessage(reason);
+      const snapshot = itemMap.get(rec.id);
+      const uploadedUrl = snapshot?.uploadedUrl ?? rec.uploadedUrl;
+      failed++;
+      updateItem(rec.id, {
+        status: 'failed',
+        attempts: snapshot?.attempts || maxAttAttempts,
+        uploadedUrl,
+        error: cleanReason,
+      });
+      upsertFailedKeepAttachment(uid, {
+        ...rec,
+        uploadedUrl,
+        attempts: (rec.attempts || 0) + maxAttAttempts,
+        lastError: cleanReason,
+        updatedAt: Date.now(),
+      });
+      errors.push(`Attachment "${rec.filename}" on "${rec.noteTitle}": ${cleanReason}`);
+      emitStatus(true, rec.filename);
+    },
+  });
+
+  await Promise.allSettled(Array.from(notePatchChain.values()));
+  emitStatus(false, '');
+
+  const remainingRecords = loadFailedKeepAttachments(uid);
+  return {
+    total: targets.length,
+    recovered,
+    failed,
+    remaining: remainingRecords.length,
+    interrupted: Boolean(signal?.aborted),
+    items: Array.from(itemMap.values()),
+    remainingRecords,
+    errors,
   };
 }
 

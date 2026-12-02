@@ -1900,7 +1900,8 @@ export function createApiRouter() {
       .prepare(
         `SELECT id, source, method, account_email, filename, reimport_mode,
                 total_found, imported_count, updated_count, skipped_duplicates,
-                failed_count, status, created_at
+                failed_count, attachments_total, attachments_completed, attachments_failed,
+                status, created_at
          FROM google_keep_import_history
          WHERE user_id = ?
          ORDER BY created_at DESC
@@ -1921,6 +1922,9 @@ export function createApiRouter() {
         updatedCount: Number(r.updated_count) || 0,
         skippedDuplicates: Number(r.skipped_duplicates) || 0,
         failedCount: Number(r.failed_count) || 0,
+        attachmentsTotal: Number(r.attachments_total) || 0,
+        attachmentsCompleted: Number(r.attachments_completed) || 0,
+        attachmentsFailed: Number(r.attachments_failed) || 0,
         status: ['completed', 'interrupted', 'partial', 'failed'].includes(r.status)
           ? r.status
           : 'completed',
@@ -1944,6 +1948,9 @@ export function createApiRouter() {
     const updatedCount = Math.max(0, Math.round(Number(body.updatedCount) || 0));
     const skippedDuplicates = Math.max(0, Math.round(Number(body.skippedDuplicates) || 0));
     const failedCount = Math.max(0, Math.round(Number(body.failedCount) || 0));
+    const attachmentsTotal = Math.max(0, Math.round(Number(body.attachmentsTotal) || 0));
+    const attachmentsCompleted = Math.max(0, Math.round(Number(body.attachmentsCompleted) || 0));
+    const attachmentsFailed = Math.max(0, Math.round(Number(body.attachmentsFailed) || 0));
     const status = ['completed', 'interrupted', 'partial', 'failed'].includes(body.status)
       ? body.status
       : 'completed';
@@ -1951,8 +1958,8 @@ export function createApiRouter() {
 
     db.prepare(
       `INSERT INTO google_keep_import_history
-        (id, user_id, source, method, account_email, filename, reimport_mode, total_found, imported_count, updated_count, skipped_duplicates, failed_count, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (id, user_id, source, method, account_email, filename, reimport_mode, total_found, imported_count, updated_count, skipped_duplicates, failed_count, attachments_total, attachments_completed, attachments_failed, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       user.uid,
@@ -1966,6 +1973,9 @@ export function createApiRouter() {
       updatedCount,
       skippedDuplicates,
       failedCount,
+      attachmentsTotal,
+      attachmentsCompleted,
+      attachmentsFailed,
       status,
       createdAt
     );
@@ -1983,8 +1993,83 @@ export function createApiRouter() {
         updatedCount,
         skippedDuplicates,
         failedCount,
+        attachmentsTotal,
+        attachmentsCompleted,
+        attachmentsFailed,
         status,
         createdAt,
+      },
+    });
+  });
+
+  router.patch('/import/keep/history/:id', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'History record id is required' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT * FROM google_keep_import_history WHERE id = ? AND user_id = ?')
+      .get(id, user.uid) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Import history record not found' });
+      return;
+    }
+
+    const body = req.body || {};
+    const failedCount =
+      body.failedCount !== undefined
+        ? Math.max(0, Math.round(Number(body.failedCount) || 0))
+        : Number(existing.failed_count) || 0;
+    const attachmentsTotal =
+      body.attachmentsTotal !== undefined
+        ? Math.max(0, Math.round(Number(body.attachmentsTotal) || 0))
+        : Number(existing.attachments_total) || 0;
+    const attachmentsCompleted =
+      body.attachmentsCompleted !== undefined
+        ? Math.max(0, Math.round(Number(body.attachmentsCompleted) || 0))
+        : Number(existing.attachments_completed) || 0;
+    const attachmentsFailed =
+      body.attachmentsFailed !== undefined
+        ? Math.max(0, Math.round(Number(body.attachmentsFailed) || 0))
+        : Number(existing.attachments_failed) || 0;
+    const status = ['completed', 'interrupted', 'partial', 'failed'].includes(body.status)
+      ? body.status
+      : existing.status;
+
+    db.prepare(
+      `UPDATE google_keep_import_history
+       SET failed_count = ?, attachments_total = ?, attachments_completed = ?, attachments_failed = ?, status = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(
+      failedCount,
+      attachmentsTotal,
+      attachmentsCompleted,
+      attachmentsFailed,
+      status,
+      id,
+      user.uid
+    );
+
+    res.json({
+      record: {
+        id: String(existing.id),
+        source: String(existing.source || 'google_takeout'),
+        method: existing.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout',
+        accountEmail: String(existing.account_email || ''),
+        filename: String(existing.filename || ''),
+        reimportMode: existing.reimport_mode === 'update_imported' ? 'update_imported' : 'skip_existing',
+        totalFound: Number(existing.total_found) || 0,
+        importedCount: Number(existing.imported_count) || 0,
+        updatedCount: Number(existing.updated_count) || 0,
+        skippedDuplicates: Number(existing.skipped_duplicates) || 0,
+        failedCount,
+        attachmentsTotal,
+        attachmentsCompleted,
+        attachmentsFailed,
+        status,
+        createdAt: Number(existing.created_at) || Date.now(),
       },
     });
   });

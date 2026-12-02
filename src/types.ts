@@ -294,6 +294,46 @@ export interface SyncLogRecord {
   startedAt: number;
 }
 
+export type KeepAttachmentStatus =
+  | 'pending'
+  | 'uploading'
+  | 'retrying'
+  | 'uploaded'
+  | 'failed';
+
+export interface KeepAttachmentProgressItem {
+  id: string;
+  noteId: string;
+  externalKeepId: string;
+  noteTitle: string;
+  filename: string;
+  kind: 'image' | 'audio';
+  mimeType: string;
+  status: KeepAttachmentStatus;
+  attempts: number;
+  maxAttempts: number;
+  uploadedUrl?: string;
+  error?: string;
+  updatedAt: number;
+}
+
+export interface FailedKeepAttachmentRepairRecord {
+  id: string;
+  uid: string;
+  noteId: string;
+  externalKeepId: string;
+  noteTitle: string;
+  filename: string;
+  kind: 'image' | 'audio';
+  mimeType: string;
+  apiAttachmentName?: string;
+  uploadedUrl?: string;
+  hasCachedPayload?: boolean;
+  attempts: number;
+  lastError: string;
+  updatedAt: number;
+}
+
 export interface ImportHistoryRecord {
   id: string;
   source: string;
@@ -306,6 +346,9 @@ export interface ImportHistoryRecord {
   updatedCount: number;
   skippedDuplicates: number;
   failedCount: number;
+  attachmentsTotal?: number;
+  attachmentsCompleted?: number;
+  attachmentsFailed?: number;
   status: 'completed' | 'interrupted' | 'partial' | 'failed';
   createdAt: number;
 }

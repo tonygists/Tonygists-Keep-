@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import {
+  batchDeleteNotesForeverInFirestore,
+  batchRestoreFromTrashInFirestore,
+  batchTrashNotesInFirestore,
   computeSafeKeepTombstoneDocId,
+  formatBulkFirestoreError,
   mergeSyncedNotesSnapshot,
   parseDocToNote,
+  type BulkNoteOperationProgress,
 } from './src/lib/firestoreNotes';
 import {
   applyOfflineQueueToNotes,
@@ -24,7 +29,17 @@ import {
   setOfflineSyncStorageAdapter,
   type StorageAdapter,
 } from './src/lib/offlineSyncQueue';
-import { importParsedKeepNotes, type ParsedKeepNote } from './src/lib/googleKeepImport';
+import {
+  clearFailedKeepAttachments,
+  computeDeterministicKeepAttachmentId,
+  formatKeepAttachmentErrorMessage,
+  importParsedKeepNotes,
+  loadFailedKeepAttachments,
+  retryFailedKeepAttachments,
+  setKeepRepairStorageAdapter,
+  type ParsedKeepNote,
+} from './src/lib/googleKeepImport';
+import { mergeUniqueMediaUrls } from './src/lib/firestoreNotes';
 import type { Note, NoteTombstone } from './src/types';
 
 class MemoryStorage implements StorageAdapter {
@@ -71,6 +86,7 @@ function makeNote(overrides: Partial<Note> & { id: string; userId: string }): No
 async function runAllTests() {
   const storage = new MemoryStorage();
   setOfflineSyncStorageAdapter(storage);
+  setKeepRepairStorageAdapter(storage);
 
   const UID_A = 'google_uid_account_A_12345';
   const UID_B = 'google_uid_account_B_67890';
@@ -346,7 +362,695 @@ async function runAllTests() {
   assert.ok(!createdIds.includes('keep_ext_9'), 'Tombstoned Keep note must be skipped');
   assert.equal(lastProgress, 100, 'Queue must complete to 100% without stalling');
 
-  console.log('PASS: All universal multi-account bidirectional sync, tombstone suppression, conflict resolution, and 150-note Keep import tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 7: Google Keep Attachments: Text-Only + Single Image + Multi-Attachment (Images + Audio)
+  // ---------------------------------------------------------------------------
+  const UID_ATT = 'google_uid_att_test_001';
+  clearFailedKeepAttachments(UID_ATT);
+  const storeNotes = new Map<string, Note>();
+  const uploadedByAttId = new Map<string, number>();
+
+  const attNotesBatch: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'keep_text_only',
+      title: 'Text Only Note',
+      content: 'Pure text body',
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      labels: ['Reading'],
+      checklist: [],
+      attachments: [],
+      createdAt: 1700010000000,
+      updatedAt: 1700010000000,
+      method: 'google_takeout',
+    },
+    {
+      externalKeepId: 'keep_single_img',
+      title: 'CCNA Exam Receipt',
+      content: 'Akhere sent ono 190,000',
+      color: '#FFF475',
+      isPinned: true,
+      isArchived: false,
+      isInTrash: false,
+      labels: ['Receipts'],
+      checklist: [],
+      attachments: [
+        {
+          kind: 'image',
+          filename: '17e23ae7b72.a721ba2bc9dd8754.jpg',
+          mimeType: 'image/jpeg',
+          loadBlob: async () => new Blob(['img-bytes-1'], { type: 'image/jpeg' }),
+        },
+      ],
+      createdAt: 1700010001000,
+      updatedAt: 1700010001000,
+      method: 'google_takeout',
+    },
+    {
+      externalKeepId: 'keep_multi_media',
+      title: 'Gospel World 2FA Backup',
+      content: 'Backup codes & audio memo',
+      color: '#AECBFA',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      labels: ['Security'],
+      checklist: [{ id: 'ci1', text: 'Verify 2FA', isChecked: true }],
+      attachments: [
+        {
+          kind: 'image',
+          filename: '17be1032a00.bd8e3652ff967ab2.jpg',
+          mimeType: 'image/jpeg',
+          loadBlob: async () => new Blob(['img-bytes-2'], { type: 'image/jpeg' }),
+        },
+        {
+          kind: 'image',
+          filename: '17be10329f1.98d10b98a2a7908f.jpg',
+          mimeType: 'image/jpeg',
+          loadBlob: async () => new Blob(['img-bytes-3'], { type: 'image/jpeg' }),
+        },
+        {
+          kind: 'audio',
+          filename: 'voice-memo.m4a',
+          mimeType: 'audio/mp4',
+          loadBlob: async () => new Blob(['audio-bytes-1'], { type: 'audio/mp4' }),
+        },
+      ],
+      createdAt: 1700010002000,
+      updatedAt: 1700010002000,
+      method: 'google_takeout',
+    },
+  ];
+
+  const attRes1 = await importParsedKeepNotes({
+    uid: UID_ATT,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: attNotesBatch,
+    existingNotes: [],
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (_u, items) => {
+        for (const it of items) {
+          storeNotes.set(
+            it.id,
+            makeNote({
+              id: it.id,
+              userId: UID_ATT,
+              ...(it.data as Partial<Note>),
+            })
+          );
+        }
+      },
+      persistSingleCreate: async (_u, initial) => {
+        const id = initial.id || 'n';
+        storeNotes.set(id, makeNote({ id, userId: UID_ATT, ...(initial as Partial<Note>) }));
+        return id;
+      },
+      persistSingleUpdate: async () => {},
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        const cur = storeNotes.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        cur.drawingUris = mergeUniqueMediaUrls(cur.drawingUris, addition.drawingUris);
+        cur.audioUris = mergeUniqueMediaUrls(cur.audioUris, addition.audioUris);
+        return {
+          imageUris: cur.imageUris,
+          drawingUris: cur.drawingUris,
+          audioUris: cur.audioUris,
+        };
+      },
+      uploadAttachment: async ({ attachmentId, attachment }) => {
+        uploadedByAttId.set(attachmentId, (uploadedByAttId.get(attachmentId) || 0) + 1);
+        return {
+          kind: attachment.kind,
+          url: `https://cdn.example.com/${attachmentId}/${attachment.filename}`,
+        };
+      },
+    },
+  });
+
+  const bg1 = await attRes1.attachmentsPromise!;
+  assert.equal(attRes1.importedCount, 3);
+  assert.equal(bg1.total, 4);
+  assert.equal(bg1.completed, 4);
+  assert.equal(bg1.failed, 0);
+  assert.equal(loadFailedKeepAttachments(UID_ATT).length, 0);
+
+  const importedNotesSnapshot = Array.from(storeNotes.values());
+  const textNote = importedNotesSnapshot.find((n) => n.externalKeepId === 'keep_text_only')!;
+  const singleImgNote = importedNotesSnapshot.find((n) => n.externalKeepId === 'keep_single_img')!;
+  const multiNote = importedNotesSnapshot.find((n) => n.externalKeepId === 'keep_multi_media')!;
+
+  assert.equal(textNote.imageUris.length, 0);
+  assert.equal(singleImgNote.imageUris.length, 1);
+  assert.equal(multiNote.imageUris.length, 2, 'Multi-image attachments must both merge cleanly without overwriting');
+  assert.equal(multiNote.audioUris.length, 1, 'Audio attachment must be preserved alongside images');
+  assert.equal(multiNote.content, 'Backup codes & audio memo', 'Existing note content must remain intact');
+  assert.deepEqual(multiNote.labels, ['Security']);
+  assert.equal(multiNote.checklist.length, 1);
+
+  // ---------------------------------------------------------------------------
+  // TEST 8: Duplicate-Free Re-Import + Existing Note Update Preserves Attachments
+  // ---------------------------------------------------------------------------
+  const duplicateReimport = await importParsedKeepNotes({
+    uid: UID_ATT,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: attNotesBatch,
+    existingNotes: importedNotesSnapshot,
+    reimportMode: 'skip_existing',
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async () => {
+        throw new Error('Should not create duplicate notes when skip_existing');
+      },
+    },
+  });
+  assert.equal(duplicateReimport.importedCount, 0);
+  assert.equal(duplicateReimport.alreadyImportedCount, 3);
+  assert.equal(duplicateReimport.attachmentsTotal, 0);
+
+  // Update existing note that already has a pre-existing image & add 1 missing attachment without losing pre-existing URL
+  const existingPreImage = 'https://cdn.example.com/preexisting-keep-image.jpg';
+  singleImgNote.imageUris = [existingPreImage, ...singleImgNote.imageUris];
+  // Simulate second image added in Keep update
+  const updatedBatch: ParsedKeepNote[] = [
+    {
+      ...attNotesBatch[1],
+      title: 'CCNA Exam Receipt (Updated)',
+      attachments: [
+        ...attNotesBatch[1].attachments,
+        {
+          kind: 'image',
+          filename: 'new-second-receipt.jpg',
+          mimeType: 'image/jpeg',
+          loadBlob: async () => new Blob(['img-2'], { type: 'image/jpeg' }),
+        },
+      ],
+    },
+  ];
+  const updRes = await importParsedKeepNotes({
+    uid: UID_ATT,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: updatedBatch,
+    existingNotes: [singleImgNote],
+    reimportMode: 'update_imported',
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (_u, items) => {
+        for (const it of items) {
+          const cur = storeNotes.get(it.id)!;
+          storeNotes.set(it.id, { ...cur, ...it.data });
+        }
+      },
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        const cur = storeNotes.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return {
+          imageUris: cur.imageUris,
+          drawingUris: cur.drawingUris,
+          audioUris: cur.audioUris,
+        };
+      },
+      uploadAttachment: async ({ attachmentId, attachment }) => ({
+        kind: attachment.kind,
+        url: `https://cdn.example.com/${attachmentId}/${attachment.filename}`,
+      }),
+    },
+  });
+  await updRes.attachmentsPromise;
+  const latestSingleImgNote = storeNotes.get(singleImgNote.id)!;
+  assert.equal(updRes.updatedCount, 1);
+  assert.equal(latestSingleImgNote.title, 'CCNA Exam Receipt (Updated)');
+  assert.ok(
+    latestSingleImgNote.imageUris.includes(existingPreImage),
+    'Updating existing note must NEVER erase pre-existing attachments'
+  );
+  assert.equal(latestSingleImgNote.imageUris.length, 3, 'Existing + new URLs must deduplicate and merge cleanly');
+
+  // ---------------------------------------------------------------------------
+  // TEST 9: Automatic 3-Attempt Retry (Upload Succeeds Once, Firestore Transiently Fails Twice)
+  // ---------------------------------------------------------------------------
+  const UID_RETRY = 'google_uid_retry_002';
+  clearFailedKeepAttachments(UID_RETRY);
+  const retryNotes = new Map<string, Note>();
+  let uploadCalls = 0;
+  let firestoreAttemptCalls = 0;
+
+  const autoRetryBatch: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'keep_auto_retry_1',
+      title: 'Transient Firestore Recovery',
+      content: 'Should upload once and retry Firestore 3 times',
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      labels: [],
+      checklist: [],
+      attachments: [
+        {
+          kind: 'image',
+          filename: 'transient.jpg',
+          mimeType: 'image/jpeg',
+          loadBlob: async () => new Blob(['retry-bytes'], { type: 'image/jpeg' }),
+        },
+      ],
+      createdAt: 1700020000000,
+      updatedAt: 1700020000000,
+      method: 'google_takeout',
+    },
+  ];
+
+  const autoRetryRes = await importParsedKeepNotes({
+    uid: UID_RETRY,
+    userEmail: 'retry@gmail.com',
+    parsedNotes: autoRetryBatch,
+    existingNotes: [],
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (_u, items) => {
+        for (const it of items) {
+          retryNotes.set(it.id, makeNote({ id: it.id, userId: UID_RETRY, ...(it.data as Partial<Note>) }));
+        }
+      },
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        firestoreAttemptCalls++;
+        if (firestoreAttemptCalls <= 2) {
+          throw new Error(
+            JSON.stringify({
+              error: 'Missing or insufficient permissions.',
+              operationType: 'update',
+              path: `users/${UID_RETRY}/notes/${noteId}`,
+              authInfo: { userId: UID_RETRY },
+            })
+          );
+        }
+        const cur = retryNotes.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return { imageUris: cur.imageUris, drawingUris: [], audioUris: [] };
+      },
+      uploadAttachment: async ({ attachmentId }) => {
+        uploadCalls++;
+        return { kind: 'image', url: `https://cdn.example.com/${attachmentId}/transient.jpg` };
+      },
+    },
+  });
+  const bgAutoRetry = await autoRetryRes.attachmentsPromise!;
+  assert.equal(bgAutoRetry.completed, 1);
+  assert.equal(bgAutoRetry.failed, 0);
+  assert.equal(uploadCalls, 1, 'Media upload must NOT be duplicated when only Firestore write retries');
+  assert.equal(firestoreAttemptCalls, 3, 'Firestore write must automatically retry up to 3 attempts');
+  assert.equal(loadFailedKeepAttachments(UID_RETRY).length, 0);
+
+  // ---------------------------------------------------------------------------
+  // TEST 10: Exhausted 3 Attempts -> Clear Formatted Error + Persisted Repair Record
+  //          -> Manual "Retry Failed Attachments" Recovers Without Duplicates
+  // ---------------------------------------------------------------------------
+  const UID_REPAIR = 'google_uid_repair_003';
+  clearFailedKeepAttachments(UID_REPAIR);
+  const repairNotesMap = new Map<string, Note>();
+  let repairUploadCalls = 0;
+  let allowRepairSuccess = false;
+  let totalFirestoreAttempts = 0;
+
+  const failBatch: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'keep_fail_then_repair',
+      title: 'gospel world youtube channel 2 step verification 2',
+      content: 'Important verification note',
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      labels: [],
+      checklist: [],
+      attachments: [
+        {
+          kind: 'image',
+          filename: '17be1032a00.bd8e3652ff967ab2.jpg',
+          mimeType: 'image/jpeg',
+          loadBlob: async () => new Blob(['repair-img-bytes'], { type: 'image/jpeg' }),
+        },
+      ],
+      createdAt: 1700030000000,
+      updatedAt: 1700030000000,
+      method: 'google_takeout',
+    },
+  ];
+
+  const failRes = await importParsedKeepNotes({
+    uid: UID_REPAIR,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: failBatch,
+    existingNotes: [],
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (_u, items) => {
+        for (const it of items) {
+          repairNotesMap.set(it.id, makeNote({ id: it.id, userId: UID_REPAIR, ...(it.data as Partial<Note>) }));
+        }
+      },
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        totalFirestoreAttempts++;
+        if (!allowRepairSuccess) {
+          throw new Error(
+            JSON.stringify({
+              error: 'Missing or insufficient permissions.',
+              operationType: 'update',
+              path: `users/${UID_REPAIR}/notes/${noteId}`,
+              authInfo: { userId: UID_REPAIR },
+            })
+          );
+        }
+        const cur = repairNotesMap.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return { imageUris: cur.imageUris, drawingUris: [], audioUris: [] };
+      },
+      uploadAttachment: async ({ attachmentId }) => {
+        repairUploadCalls++;
+        return { kind: 'image', url: `https://cdn.example.com/${attachmentId}/verify.jpg` };
+      },
+    },
+  });
+  const bgFail = await failRes.attachmentsPromise!;
+  assert.equal(bgFail.completed, 0);
+  assert.equal(bgFail.failed, 1);
+  assert.equal(totalFirestoreAttempts, 3, 'Must try 3 attempts before marking attachment failed');
+  assert.equal(repairUploadCalls, 1, 'Upload succeeds once and cached URL is preserved across retries');
+  assert.equal(bgFail.items[0]?.status, 'failed');
+
+  const persistedFailed = loadFailedKeepAttachments(UID_REPAIR);
+  assert.equal(persistedFailed.length, 1);
+  assert.equal(persistedFailed[0].filename, '17be1032a00.bd8e3652ff967ab2.jpg');
+  assert.ok(persistedFailed[0].uploadedUrl, 'Uploaded URL must be preserved on repair record');
+  assert.match(persistedFailed[0].lastError, /Cloud permission denied/i);
+  assert.ok(!persistedFailed[0].lastError.includes('authInfo'), 'Raw authInfo JSON must NOT leak to UI message');
+
+  // Now rules are fixed / transient issue cleared -> click "Retry Failed Attachments"
+  allowRepairSuccess = true;
+  const repairResult = await retryFailedKeepAttachments({
+    uid: UID_REPAIR,
+    existingNotes: Array.from(repairNotesMap.values()),
+    parsedNotes: failBatch,
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        const cur = repairNotesMap.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return { imageUris: cur.imageUris, drawingUris: [], audioUris: [] };
+      },
+      uploadAttachment: async ({ attachmentId }) => {
+        repairUploadCalls++;
+        return { kind: 'image', url: `https://cdn.example.com/${attachmentId}/verify.jpg` };
+      },
+    },
+  });
+
+  assert.equal(repairResult.recovered, 1);
+  assert.equal(repairResult.failed, 0);
+  assert.equal(repairResult.remaining, 0);
+  assert.equal(loadFailedKeepAttachments(UID_REPAIR).length, 0, 'Persisted repair record must clear after recovery');
+  assert.equal(repairNotesMap.size, 1, 'Manual repair must NEVER create duplicate notes');
+  const repairedNote = Array.from(repairNotesMap.values())[0];
+  assert.equal(repairedNote.imageUris.length, 1);
+  assert.equal(repairUploadCalls, 1, 'Manual repair must reuse persisted uploadedUrl and NOT re-upload duplicate file');
+
+  // Deterministic attachmentId stability check & readable error formatting check
+  const det1 = await computeDeterministicKeepAttachmentId(UID_REPAIR, 'n1', 'image', 'Photo.JPG', 0);
+  const det2 = await computeDeterministicKeepAttachmentId(UID_REPAIR, 'n1', 'image', 'photo.jpg', 0);
+  assert.equal(det1, det2);
+  assert.match(
+    formatKeepAttachmentErrorMessage(new Error('Request timed out')),
+    /timed out/i
+  );
+
+  // ---------------------------------------------------------------------------
+  // TEST 11: Bulk Move to Trash — 1, 10, 56, 100 notes with attachments/labels/colors
+  //          Verifies incremental progress, soft-delete preservation, and zero tombstones
+  // ---------------------------------------------------------------------------
+  const UID_BULK = 'google_uid_bulk_trash_123';
+  clearOfflineMutationQueue(UID_BULK);
+
+  const createRichBulkDataset = (count: number) => {
+    const dbMap = new Map<string, Note>();
+    for (let i = 0; i < count; i++) {
+      const id = `bulk_note_${i}`;
+      dbMap.set(
+        id,
+        makeNote({
+          id,
+          userId: UID_BULK,
+          title: `Note #${i + 1}`,
+          content: `Important content for note ${i + 1}`,
+          color: i % 2 === 0 ? '#F28B82' : '#AECBFA',
+          labels: i % 3 === 0 ? ['Work', 'Priority'] : ['Personal'],
+          imageUris: i % 2 === 0 ? [`https://cdn.example.com/img_${i}.jpg`] : [],
+          audioUris: i % 5 === 0 ? [`https://cdn.example.com/aud_${i}.mp3`] : [],
+          isPinned: i % 4 === 0,
+          createdAt: 1700000000000 + i * 1000,
+          updatedAt: 1700000000000 + i * 1000,
+        })
+      );
+    }
+    return dbMap;
+  };
+
+  for (const count of [1, 10, 56, 100]) {
+    const store = createRichBulkDataset(count);
+    const ids = Array.from(store.keys());
+    const snapshots: BulkNoteOperationProgress[] = [];
+
+    const trashRes = await batchTrashNotesInFirestore(UID_BULK, ids, {
+      notesById: store,
+      chunkSize: 10,
+      onProgress: (p) => snapshots.push({ ...p }),
+      adapters: {
+        getTargetsForNote: () => ['default'],
+        getAllOrderedTargets: () => ['default'],
+        commitChunkBatch: async (_u, batchIds) => {
+          assert.ok(batchIds.length <= 10, 'Batch chunk must respect safe batch sizing');
+          const now = Date.now();
+          for (const id of batchIds) {
+            const cur = store.get(id)!;
+            store.set(id, { ...cur, isInTrash: true, isPinned: false, trashDeletedAt: now });
+          }
+        },
+        updateSingleNote: async (_u, noteId) => {
+          const cur = store.get(noteId)!;
+          const now = Date.now();
+          store.set(noteId, { ...cur, isInTrash: true, isPinned: false, trashDeletedAt: now });
+        },
+      },
+    });
+
+    assert.equal(trashRes.succeededIds.length, count, `All ${count} notes must move to Trash`);
+    assert.equal(trashRes.failedItems.length, 0);
+    assert.equal(trashRes.cancelled, false);
+    assert.ok(snapshots[0].current === 0, 'Initial progress starts at 0');
+    assert.equal(snapshots[snapshots.length - 1].current, count, 'Final progress reaches exact total');
+    assert.equal(snapshots[snapshots.length - 1].phase, 'completed');
+    if (count === 56) {
+      assert.ok(snapshots.length >= 7, '56 notes should emit progressive chunk updates (0 -> 10 -> ... -> 56)');
+      const midProgress = snapshots.find((s) => s.current > 0 && s.current < 56);
+      assert.ok(midProgress, 'Must report intermediate progress before hitting 56/56');
+    }
+
+    // Verify soft-delete preserved ALL metadata, content, attachments, labels, colors, and wrote NO tombstones
+    for (const [id, n] of store.entries()) {
+      assert.equal(n.isInTrash, true, `${id} must be in Trash`);
+      assert.equal(n.isPinned, false, `${id} must be unpinned in Trash`);
+      assert.ok(n.trashDeletedAt != null, `${id} must record trashDeletedAt`);
+      assert.match(n.content, /^Important content for note/);
+      assert.ok(n.color === '#F28B82' || n.color === '#AECBFA');
+      assert.ok(n.labels.length > 0);
+    }
+    assert.equal(
+      Object.keys(getLocalNoteTombstones(UID_BULK)).length,
+      0,
+      'Moving to Trash must NEVER create permanent deletion tombstones'
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEST 12: Mixed-DB fallback + Partial Network Failure + Recovery Retry without Duplicates
+  // ---------------------------------------------------------------------------
+  const recoverStore = createRichBulkDataset(56);
+  const recoverIds = Array.from(recoverStore.keys());
+  let failNetworkAfter20 = true;
+  const trashAttempts = new Map<string, number>();
+
+  const partialRes = await batchTrashNotesInFirestore(UID_BULK, recoverIds, {
+    notesById: recoverStore,
+    chunkSize: 10,
+    concurrency: 5,
+    maxRetries: 1,
+    retryBaseDelayMs: 5,
+    adapters: {
+      getTargetsForNote: (id) => (id === 'bulk_note_5' ? ['android'] : ['default']),
+      getAllOrderedTargets: () => ['default', 'android'],
+      commitChunkBatch: async (_u, batchIds, dbKey) => {
+        if (failNetworkAfter20 && batchIds.some((id) => Number(id.replace('bulk_note_', '')) >= 20)) {
+          throw Object.assign(new Error('Network offline'), { code: 'unavailable' });
+        }
+        // Simulate note #5 missing on android DB to verify single-note fallback across DBs
+        if (dbKey === 'android' && batchIds.includes('bulk_note_5')) {
+          throw Object.assign(new Error('No document to update'), { code: 'not-found' });
+        }
+        for (const id of batchIds) {
+          trashAttempts.set(id, (trashAttempts.get(id) || 0) + 1);
+          const cur = recoverStore.get(id)!;
+          recoverStore.set(id, { ...cur, isInTrash: true, trashDeletedAt: Date.now() });
+        }
+      },
+      updateSingleNote: async (_u, noteId, dbKey) => {
+        const idx = Number(noteId.replace('bulk_note_', ''));
+        if (failNetworkAfter20 && idx >= 20) {
+          throw Object.assign(new Error('Request timed out'), { code: 'deadline-exceeded', isTimeout: true });
+        }
+        if (dbKey === 'android' && noteId === 'bulk_note_5') {
+          throw Object.assign(new Error('No document to update'), { code: 'not-found' });
+        }
+        trashAttempts.set(noteId, (trashAttempts.get(noteId) || 0) + 1);
+        const cur = recoverStore.get(noteId)!;
+        recoverStore.set(noteId, { ...cur, isInTrash: true, trashDeletedAt: Date.now() });
+      },
+    },
+  });
+
+  assert.equal(partialRes.succeededIds.length, 20, 'First 20 notes succeed cleanly before network drop');
+  assert.equal(partialRes.failedItems.length, 36, 'Remaining 36 notes recorded as failed');
+  assert.equal(recoverStore.get('bulk_note_5')?.isInTrash, true, 'Note #5 recovered via DB fallback');
+  assert.match(partialRes.failedItems[0].error, /timed out|unavailable/i);
+
+  // Reconnect and retry ONLY the 36 failed notes
+  failNetworkAfter20 = false;
+  const retryIds = partialRes.failedItems.map((f) => f.noteId);
+  const retryRes = await batchTrashNotesInFirestore(UID_BULK, retryIds, {
+    notesById: recoverStore,
+    chunkSize: 10,
+    adapters: {
+      getTargetsForNote: () => ['default'],
+      getAllOrderedTargets: () => ['default'],
+      commitChunkBatch: async (_u, batchIds) => {
+        for (const id of batchIds) {
+          trashAttempts.set(id, (trashAttempts.get(id) || 0) + 1);
+          const cur = recoverStore.get(id)!;
+          recoverStore.set(id, { ...cur, isInTrash: true, trashDeletedAt: Date.now() });
+        }
+      },
+      updateSingleNote: async (_u, noteId) => {
+        trashAttempts.set(noteId, (trashAttempts.get(noteId) || 0) + 1);
+        const cur = recoverStore.get(noteId)!;
+        recoverStore.set(noteId, { ...cur, isInTrash: true, trashDeletedAt: Date.now() });
+      },
+    },
+  });
+
+  assert.equal(retryRes.succeededIds.length, 36);
+  assert.equal(retryRes.failedItems.length, 0);
+  // First 20 notes must NOT have been re-processed during Retry Failed
+  for (let i = 0; i < 20; i++) {
+    assert.equal(trashAttempts.get(`bulk_note_${i}`), 1, `Note ${i} must not be re-processed on retry`);
+  }
+
+  // Restore all 56 notes from Trash and verify original content/attachments/labels/colors remain intact
+  const restoreRes = await batchRestoreFromTrashInFirestore(UID_BULK, recoverIds, {
+    notesById: recoverStore,
+    chunkSize: 10,
+    adapters: {
+      getTargetsForNote: () => ['default'],
+      getAllOrderedTargets: () => ['default'],
+      commitChunkBatch: async (_u, batchIds) => {
+        for (const id of batchIds) {
+          const cur = recoverStore.get(id)!;
+          recoverStore.set(id, { ...cur, isInTrash: false, trashDeletedAt: null });
+        }
+      },
+      updateSingleNote: async (_u, noteId) => {
+        const cur = recoverStore.get(noteId)!;
+        recoverStore.set(noteId, { ...cur, isInTrash: false, trashDeletedAt: null });
+      },
+    },
+  });
+  assert.equal(restoreRes.succeededIds.length, 56);
+  assert.equal(recoverStore.get('bulk_note_0')?.isInTrash, false);
+  assert.deepEqual(recoverStore.get('bulk_note_0')?.imageUris, ['https://cdn.example.com/img_0.jpg']);
+  assert.deepEqual(recoverStore.get('bulk_note_0')?.labels, ['Work', 'Priority']);
+
+  // ---------------------------------------------------------------------------
+  // TEST 13: Permission-Denied Fast Failure + Cancellation + Delete Forever Separation
+  // ---------------------------------------------------------------------------
+  let tokenRefreshCount = 0;
+  const permRes = await batchTrashNotesInFirestore(UID_BULK, ['perm_n1', 'perm_n2'], {
+    chunkSize: 10,
+    maxRetries: 2,
+    retryBaseDelayMs: 5,
+    adapters: {
+      getTargetsForNote: () => ['default'],
+      getAllOrderedTargets: () => ['default'],
+      refreshAuthToken: async () => {
+        tokenRefreshCount++;
+        return 'refreshed_token';
+      },
+      commitChunkBatch: async () => {
+        throw Object.assign(new Error('Missing or insufficient permissions.'), { code: 'permission-denied' });
+      },
+      updateSingleNote: async () => {
+        throw Object.assign(
+          new Error(JSON.stringify({ error: 'Missing or insufficient permissions.', authInfo: { userId: UID_BULK } })),
+          { code: 'permission-denied' }
+        );
+      },
+    },
+  });
+  assert.equal(permRes.succeededIds.length, 0);
+  assert.equal(permRes.failedItems.length, 2);
+  assert.equal(tokenRefreshCount, 1, 'ID token should refresh once cleanly on permission error');
+  assert.equal(permRes.failedItems[0].retryable, false);
+  assert.ok(!permRes.failedItems[0].error.includes('authInfo'), 'Clean error must not leak raw authInfo');
+
+  // AbortController safe cancellation leaves completed notes intact
+  const abortCtrl = new AbortController();
+  const cancelRes = await batchTrashNotesInFirestore(UID_BULK, recoverIds.slice(0, 20), {
+    chunkSize: 10,
+    signal: abortCtrl.signal,
+    adapters: {
+      getTargetsForNote: () => ['default'],
+      getAllOrderedTargets: () => ['default'],
+      commitChunkBatch: async (_u, batchIds) => {
+        for (const id of batchIds) {
+          const cur = recoverStore.get(id)!;
+          recoverStore.set(id, { ...cur, isInTrash: true });
+        }
+        abortCtrl.abort();
+      },
+    },
+  });
+  assert.equal(cancelRes.succeededIds.length, 10);
+  assert.equal(cancelRes.cancelled, true);
+
+  // Permanent Delete Forever writes tombstones ONLY when explicitly called
+  const permDeleteRes = await batchDeleteNotesForeverInFirestore(
+    UID_BULK,
+    ['bulk_note_0'],
+    [{ id: 'bulk_note_0', externalKeepId: 'keep_forever_0' }],
+    {
+      chunkSize: 10,
+      adapters: {
+        getTargetsForNote: () => ['default'],
+        getAllOrderedTargets: () => ['default'],
+        commitChunkBatch: async () => {},
+      },
+    }
+  );
+  assert.equal(permDeleteRes.succeededIds.length, 1);
+  assert.ok(getLocalNoteTombstones(UID_BULK)['bulk_note_0'], 'Delete Forever must record note tombstone');
+  assert.ok(getLocalKeepTombstones(UID_BULK)['keep_forever_0'], 'Delete Forever must record keep tombstone');
+
+  assert.equal(formatBulkFirestoreError(new Error('offline')).code, 'unavailable');
+
+  console.log('PASS: All universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, and bulk Trash/Restore recovery tests passed!');
 }
 
 runAllTests().catch((err) => {

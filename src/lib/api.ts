@@ -243,12 +243,34 @@ export const api = {
     updatedCount: number;
     skippedDuplicates: number;
     failedCount: number;
+    attachmentsTotal?: number;
+    attachmentsCompleted?: number;
+    attachmentsFailed?: number;
     status: 'completed' | 'interrupted' | 'partial' | 'failed';
   }) {
     return apiFetch<{ record: ImportHistoryRecord }>('/api/import/keep/history', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  updateKeepImportHistory(
+    id: string,
+    patch: {
+      failedCount?: number;
+      attachmentsTotal?: number;
+      attachmentsCompleted?: number;
+      attachmentsFailed?: number;
+      status?: 'completed' | 'interrupted' | 'partial' | 'failed';
+    }
+  ) {
+    return apiFetch<{ record: ImportHistoryRecord }>(
+      `/api/import/keep/history/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    );
   },
 
   async uploadMedia(

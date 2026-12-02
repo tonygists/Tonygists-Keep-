@@ -3395,7 +3395,7 @@ export default {
     }
 
     // ---------- GOOGLE KEEP IMPORT HISTORY ----------
-    if (pathname === '/api/import/keep/history') {
+    if (pathname === '/api/import/keep/history' || pathname.startsWith('/api/import/keep/history/')) {
       if (!user) return json({ error: 'Authentication required' }, 401);
       if (!env.DB) {
         return json({ error: 'Cloudflare D1 database binding (DB) is not configured.' }, 503);
@@ -3414,15 +3414,27 @@ export default {
           updated_count INTEGER NOT NULL DEFAULT 0,
           skipped_duplicates INTEGER NOT NULL DEFAULT 0,
           failed_count INTEGER NOT NULL DEFAULT 0,
+          attachments_total INTEGER NOT NULL DEFAULT 0,
+          attachments_completed INTEGER NOT NULL DEFAULT 0,
+          attachments_failed INTEGER NOT NULL DEFAULT 0,
           status TEXT NOT NULL DEFAULT 'completed',
           created_at INTEGER NOT NULL
         )`
       ).run();
-      if (request.method === 'GET') {
+      for (const col of ['attachments_total', 'attachments_completed', 'attachments_failed']) {
+        await env.DB.prepare(
+          `ALTER TABLE google_keep_import_history ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`
+        )
+          .run()
+          .catch(() => {});
+      }
+
+      if (pathname === '/api/import/keep/history' && request.method === 'GET') {
         const res = await env.DB.prepare(
           `SELECT id, source, method, account_email, filename, reimport_mode,
                   total_found, imported_count, updated_count, skipped_duplicates,
-                  failed_count, status, created_at
+                  failed_count, attachments_total, attachments_completed, attachments_failed,
+                  status, created_at
            FROM google_keep_import_history
            WHERE user_id = ?
            ORDER BY created_at DESC
@@ -3442,6 +3454,9 @@ export default {
           updatedCount: Number(r.updated_count) || 0,
           skippedDuplicates: Number(r.skipped_duplicates) || 0,
           failedCount: Number(r.failed_count) || 0,
+          attachmentsTotal: Number(r.attachments_total) || 0,
+          attachmentsCompleted: Number(r.attachments_completed) || 0,
+          attachmentsFailed: Number(r.attachments_failed) || 0,
           status: ['completed', 'interrupted', 'partial', 'failed'].includes(r.status)
             ? r.status
             : 'completed',
@@ -3449,7 +3464,7 @@ export default {
         }));
         return json({ history });
       }
-      if (request.method === 'POST') {
+      if (pathname === '/api/import/keep/history' && request.method === 'POST') {
         const body = (await request.json().catch(() => ({}))) as any;
         const id = crypto.randomUUID();
         const method = body.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
@@ -3465,14 +3480,17 @@ export default {
         const updatedCount = Math.max(0, Math.round(Number(body.updatedCount) || 0));
         const skippedDuplicates = Math.max(0, Math.round(Number(body.skippedDuplicates) || 0));
         const failedCount = Math.max(0, Math.round(Number(body.failedCount) || 0));
+        const attachmentsTotal = Math.max(0, Math.round(Number(body.attachmentsTotal) || 0));
+        const attachmentsCompleted = Math.max(0, Math.round(Number(body.attachmentsCompleted) || 0));
+        const attachmentsFailed = Math.max(0, Math.round(Number(body.attachmentsFailed) || 0));
         const status = ['completed', 'interrupted', 'partial', 'failed'].includes(body.status)
           ? body.status
           : 'completed';
         const createdAt = Date.now();
         await env.DB.prepare(
           `INSERT INTO google_keep_import_history
-            (id, user_id, source, method, account_email, filename, reimport_mode, total_found, imported_count, updated_count, skipped_duplicates, failed_count, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            (id, user_id, source, method, account_email, filename, reimport_mode, total_found, imported_count, updated_count, skipped_duplicates, failed_count, attachments_total, attachments_completed, attachments_failed, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
           .bind(
             id,
@@ -3487,6 +3505,9 @@ export default {
             updatedCount,
             skippedDuplicates,
             failedCount,
+            attachmentsTotal,
+            attachmentsCompleted,
+            attachmentsFailed,
             status,
             createdAt
           )
@@ -3505,12 +3526,74 @@ export default {
               updatedCount,
               skippedDuplicates,
               failedCount,
+              attachmentsTotal,
+              attachmentsCompleted,
+              attachmentsFailed,
               status,
               createdAt,
             },
           },
           201
         );
+      }
+      if (pathname.startsWith('/api/import/keep/history/') && request.method === 'PATCH') {
+        const recordId = decodeURIComponent(pathname.slice('/api/import/keep/history/'.length)).trim();
+        if (!recordId) return json({ error: 'History record id is required' }, 400);
+        const existing = await env.DB.prepare(
+          'SELECT * FROM google_keep_import_history WHERE id = ? AND user_id = ?'
+        )
+          .bind(recordId, user.uid)
+          .first<any>();
+        if (!existing) return json({ error: 'Import history record not found' }, 404);
+        const body = (await request.json().catch(() => ({}))) as any;
+        const failedCount =
+          body.failedCount !== undefined
+            ? Math.max(0, Math.round(Number(body.failedCount) || 0))
+            : Number(existing.failed_count) || 0;
+        const attachmentsTotal =
+          body.attachmentsTotal !== undefined
+            ? Math.max(0, Math.round(Number(body.attachmentsTotal) || 0))
+            : Number(existing.attachments_total) || 0;
+        const attachmentsCompleted =
+          body.attachmentsCompleted !== undefined
+            ? Math.max(0, Math.round(Number(body.attachmentsCompleted) || 0))
+            : Number(existing.attachments_completed) || 0;
+        const attachmentsFailed =
+          body.attachmentsFailed !== undefined
+            ? Math.max(0, Math.round(Number(body.attachmentsFailed) || 0))
+            : Number(existing.attachments_failed) || 0;
+        const status = ['completed', 'interrupted', 'partial', 'failed'].includes(body.status)
+          ? body.status
+          : existing.status;
+
+        await env.DB.prepare(
+          `UPDATE google_keep_import_history
+           SET failed_count = ?, attachments_total = ?, attachments_completed = ?, attachments_failed = ?, status = ?
+           WHERE id = ? AND user_id = ?`
+        )
+          .bind(failedCount, attachmentsTotal, attachmentsCompleted, attachmentsFailed, status, recordId, user.uid)
+          .run();
+
+        return json({
+          record: {
+            id: String(existing.id),
+            source: String(existing.source || 'google_takeout'),
+            method: existing.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout',
+            accountEmail: String(existing.account_email || ''),
+            filename: String(existing.filename || ''),
+            reimportMode: existing.reimport_mode === 'update_imported' ? 'update_imported' : 'skip_existing',
+            totalFound: Number(existing.total_found) || 0,
+            importedCount: Number(existing.imported_count) || 0,
+            updatedCount: Number(existing.updated_count) || 0,
+            skippedDuplicates: Number(existing.skipped_duplicates) || 0,
+            failedCount,
+            attachmentsTotal,
+            attachmentsCompleted,
+            attachmentsFailed,
+            status,
+            createdAt: Number(existing.created_at) || Date.now(),
+          },
+        });
       }
     }
 

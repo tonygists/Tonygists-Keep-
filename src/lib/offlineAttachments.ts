@@ -1,7 +1,23 @@
 import type { PendingUploadRecord } from '../types';
 
 const DB_NAME = 'tonygists_keep_pending_uploads_v1';
+const DB_VERSION = 2;
 const STORE_NAME = 'pending_uploads';
+const KEEP_REPAIR_STORE = 'keep_repair_payloads';
+
+export interface KeepRepairPayloadRecord {
+  id: string;
+  uid: string;
+  noteId: string;
+  kind: 'image' | 'audio';
+  filename: string;
+  mimeType: string;
+  base64Data: string;
+  thumbnailBase64?: string;
+  width?: number | null;
+  height?: number | null;
+  createdAt: number;
+}
 
 function openPendingDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -9,17 +25,67 @@ function openPendingDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
         store.createIndex('by_note', 'noteId', { unique: false });
       }
+      if (!db.objectStoreNames.contains(KEEP_REPAIR_STORE)) {
+        const repairStore = db.createObjectStore(KEEP_REPAIR_STORE, { keyPath: 'id' });
+        repairStore.createIndex('by_uid', 'uid', { unique: false });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open pending uploads IndexedDB'));
   });
+}
+
+export async function saveKeepRepairPayload(record: KeepRepairPayloadRecord): Promise<void> {
+  try {
+    const db = await openPendingDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(KEEP_REPAIR_STORE, 'readwrite');
+      tx.objectStore(KEEP_REPAIR_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Non-fatal in private browsing or Node test env
+  }
+}
+
+export async function getKeepRepairPayload(id: string): Promise<KeepRepairPayloadRecord | null> {
+  try {
+    const db = await openPendingDb();
+    const record = await new Promise<KeepRepairPayloadRecord | null>((resolve, reject) => {
+      const tx = db.transaction(KEEP_REPAIR_STORE, 'readonly');
+      const req = tx.objectStore(KEEP_REPAIR_STORE).get(id);
+      req.onsuccess = () => resolve((req.result as KeepRepairPayloadRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export async function removeKeepRepairPayload(id: string): Promise<void> {
+  try {
+    const db = await openPendingDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(KEEP_REPAIR_STORE, 'readwrite');
+      tx.objectStore(KEEP_REPAIR_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Ignore
+  }
 }
 
 export async function enqueuePendingUpload(record: PendingUploadRecord): Promise<void> {

@@ -51,15 +51,15 @@ service cloud.firestore {
     }
 
     function isOptionalBoundedString(data, field, maxLen) {
-      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
     }
 
     function isOptionalBool(data, field) {
-      return !(field in data) || data[field] is bool;
+      return !(field in data) || data[field] == null || data[field] is bool;
     }
 
     function isOptionalNumber(data, field) {
-      return !(field in data) || data[field] is int || data[field] is float;
+      return !(field in data) || data[field] == null || data[field] is int || data[field] is float;
     }
 
     function isOptionalNullableTimestampOrEpoch(data, field) {
@@ -67,7 +67,7 @@ service cloud.firestore {
     }
 
     function isOptionalStringArray(data, field, maxLen) {
-      return !(field in data) || (
+      return !(field in data) || data[field] == null || (
         data[field] is list &&
         data[field].size() <= maxLen &&
         (data[field].size() == 0 || data[field][0] is string)
@@ -75,7 +75,7 @@ service cloud.firestore {
     }
 
     function isOptionalBoundedList(data, field, maxLen) {
-      return !(field in data) || (data[field] is list && data[field].size() <= maxLen);
+      return !(field in data) || data[field] == null || (data[field] is list && data[field].size() <= maxLen);
     }
 
     // =========================================================
@@ -85,8 +85,8 @@ service cloud.firestore {
       return (
         (('userId' in data && data.userId is string && data.userId == userId) ||
          ('uid' in data && data.uid is string && data.uid == userId)) &&
-        (!('userId' in data) || (data.userId is string && data.userId.size() <= 128 && data.userId == userId)) &&
-        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128 && data.uid == userId))
+        (!('userId' in data) || data.userId == null || data.userId == '' || (data.userId is string && data.userId.size() <= 128 && data.userId == userId)) &&
+        (!('uid' in data) || data.uid == null || data.uid == '' || (data.uid is string && data.uid.size() <= 128 && data.uid == userId))
       );
     }
 
@@ -94,11 +94,15 @@ service cloud.firestore {
       return data.keys().hasOnly([
         'userId',
         'uid',
+        'id',
+        'noteId',
         'title',
         'content',
         'body',
         'text',
         'color',
+        'colorHex',
+        'type',
         'isPinned',
         'pinned',
         'isStarred',
@@ -111,6 +115,7 @@ service cloud.firestore {
         'inTrash',
         'isTrashed',
         'trashed',
+        'trashedAt',
         'isDeleted',
         'deleted',
         'permanentlyDeleted',
@@ -125,6 +130,8 @@ service cloud.firestore {
         'items',
         'imageUris',
         'images',
+        'mediaUrls',
+        'attachmentUrls',
         'drawingUris',
         'drawings',
         'audioUris',
@@ -140,22 +147,28 @@ service cloud.firestore {
         'importedFromEmail',
         'importedMethod',
         'syncVersion',
+        'version',
+        'syncStatus',
+        'createdAtMs',
+        'updatedAtMs',
         'createdAt',
         'updatedAt'
       ]);
     }
 
-    function isValidNote(data, userId) {
+    function isValidNoteFieldTypes(data) {
       return (
-        data is map &&
-        hasValidNoteIdentity(data, userId) &&
-        hasOnlyAllowedNoteKeys(data) &&
+        isOptionalBoundedString(data, 'id', 128) &&
+        isOptionalBoundedString(data, 'noteId', 128) &&
         isOptionalBoundedString(data, 'title', 5000) &&
         isOptionalBoundedString(data, 'content', 200000) &&
         isOptionalBoundedString(data, 'body', 200000) &&
         isOptionalBoundedString(data, 'text', 200000) &&
         isOptionalBoundedString(data, 'color', 32) &&
+        isOptionalBoundedString(data, 'colorHex', 32) &&
+        isOptionalBoundedString(data, 'type', 32) &&
         isOptionalBoundedString(data, 'status', 32) &&
+        isOptionalBoundedString(data, 'syncStatus', 32) &&
         isOptionalBoundedString(data, 'sourcePlatform', 32) &&
         isOptionalBoundedString(data, 'importSource', 64) &&
         isOptionalBoundedString(data, 'externalKeepId', 512) &&
@@ -184,6 +197,8 @@ service cloud.firestore {
         isOptionalBoundedList(data, 'items', 500) &&
         isOptionalStringArray(data, 'imageUris', 50) &&
         isOptionalStringArray(data, 'images', 50) &&
+        isOptionalStringArray(data, 'mediaUrls', 50) &&
+        isOptionalStringArray(data, 'attachmentUrls', 50) &&
         isOptionalStringArray(data, 'drawingUris', 50) &&
         isOptionalStringArray(data, 'drawings', 50) &&
         isOptionalStringArray(data, 'audioUris', 50) &&
@@ -192,20 +207,41 @@ service cloud.firestore {
         isOptionalNullableTimestampOrEpoch(data, 'reminderTime') &&
         isOptionalNullableTimestampOrEpoch(data, 'reminderAt') &&
         isOptionalNullableTimestampOrEpoch(data, 'trashDeletedAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'trashedAt') &&
         isOptionalNullableTimestampOrEpoch(data, 'deletedAt') &&
-        isOptionalNumber(data, 'importedAt') &&
-        isOptionalNumber(data, 'lastSyncedAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'importedAt') &&
+        isOptionalNullableTimestampOrEpoch(data, 'lastSyncedAt') &&
         isOptionalNumber(data, 'syncVersion') &&
+        isOptionalNumber(data, 'version') &&
+        isOptionalNumber(data, 'createdAtMs') &&
+        isOptionalNumber(data, 'updatedAtMs') &&
         isOptionalNullableTimestampOrEpoch(data, 'createdAt') &&
         isOptionalNullableTimestampOrEpoch(data, 'updatedAt')
       );
     }
 
+    function isValidNote(data, userId) {
+      return (
+        data is map &&
+        hasValidNoteIdentity(data, userId) &&
+        hasOnlyAllowedNoteKeys(data) &&
+        isValidNoteFieldTypes(data)
+      );
+    }
+
+    function isValidNoteUpdate(data, userId) {
+      return (
+        data is map &&
+        hasValidNoteIdentity(data, userId) &&
+        isValidNoteFieldTypes(data)
+      );
+    }
+
     function isNoteImmutableFieldsUnchanged() {
       return (
-        (!('userId' in existing()) || ('userId' in incoming() && incoming().userId == existing().userId)) &&
-        (!('uid' in existing()) || ('uid' in incoming() && incoming().uid == existing().uid)) &&
-        (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
+        (!('userId' in existing()) || existing().userId == null || existing().userId == '' || ('userId' in incoming() && incoming().userId == existing().userId)) &&
+        (!('uid' in existing()) || existing().uid == null || existing().uid == '' || ('uid' in incoming() && incoming().uid == existing().uid)) &&
+        (!('createdAt' in existing()) || existing().createdAt == null || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
       );
     }
 
@@ -329,17 +365,20 @@ service cloud.firestore {
         isValidNote(incoming(), userId);
       allow update: if isValidId(userId) && isValidId(noteId) &&
         (isVerifiedOwner(userId) || isAdmin()) &&
-        isValidNote(incoming(), userId) && (
-          isAdmin() ||
+        isValidNoteUpdate(incoming(), userId) && (
           (isNoteImmutableFieldsUnchanged() &&
            incoming().diff(existing()).affectedKeys().hasOnly([
              'userId',
              'uid',
+             'id',
+             'noteId',
              'title',
              'content',
              'body',
              'text',
              'color',
+             'colorHex',
+             'type',
              'isPinned',
              'pinned',
              'isStarred',
@@ -352,6 +391,7 @@ service cloud.firestore {
              'inTrash',
              'isTrashed',
              'trashed',
+             'trashedAt',
              'isDeleted',
              'deleted',
              'permanentlyDeleted',
@@ -366,6 +406,8 @@ service cloud.firestore {
              'items',
              'imageUris',
              'images',
+             'mediaUrls',
+             'attachmentUrls',
              'drawingUris',
              'drawings',
              'audioUris',
@@ -381,8 +423,12 @@ service cloud.firestore {
              'importedFromEmail',
              'importedMethod',
              'syncVersion',
+             'version',
+             'syncStatus',
+             'updatedAtMs',
              'updatedAt'
-           ]))
+           ])) ||
+          isAdmin()
         );
       allow delete: if isValidId(userId) && isValidId(noteId) && (isVerifiedOwner(userId) || isAdmin());
     }

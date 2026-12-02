@@ -7,7 +7,23 @@
       "properties": {
         "userId": {
           "type": "string",
+          "maxLength": 128,
           "description": "Firebase Auth UID of the note owner."
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Android compatibility alias for userId."
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional note document ID stored by mobile clients."
+        },
+        "noteId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional legacy note ID alias."
         },
         "title": {
           "type": "string",
@@ -19,10 +35,30 @@
           "maxLength": 200000,
           "description": "Plain-text note body."
         },
+        "body": {
+          "type": "string",
+          "maxLength": 200000,
+          "description": "Android compatibility alias for content."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 200000,
+          "description": "Legacy alias for content."
+        },
         "color": {
           "type": "string",
           "maxLength": 32,
           "description": "Keep background hex color (e.g. #FFFFFF, #F28B82)."
+        },
+        "colorHex": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Legacy alias for color."
+        },
+        "type": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional note type indicator."
         },
         "isPinned": {
           "type": "boolean",
@@ -31,6 +67,22 @@
         "pinned": {
           "type": "boolean",
           "description": "Android compatibility alias for isPinned."
+        },
+        "isStarred": {
+          "type": "boolean",
+          "description": "Whether the note is starred/favorited."
+        },
+        "starred": {
+          "type": "boolean",
+          "description": "Android compatibility alias for isStarred."
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Android compatibility alias for isStarred."
+        },
+        "favorite": {
+          "type": "boolean",
+          "description": "Legacy compatibility alias for isStarred."
         },
         "isArchived": {
           "type": "boolean",
@@ -48,10 +100,53 @@
           "type": "boolean",
           "description": "Android compatibility alias for isInTrash."
         },
+        "isTrashed": {
+          "type": "boolean",
+          "description": "Legacy alias for isInTrash."
+        },
+        "trashed": {
+          "type": "boolean",
+          "description": "Legacy alias for isInTrash."
+        },
+        "isDeleted": {
+          "type": "boolean",
+          "description": "Legacy soft-delete flag."
+        },
+        "deleted": {
+          "type": "boolean",
+          "description": "Legacy soft-delete flag."
+        },
+        "permanentlyDeleted": {
+          "type": "boolean",
+          "description": "Legacy permanent deletion flag."
+        },
+        "isPermanentlyDeleted": {
+          "type": "boolean",
+          "description": "Permanent deletion flag."
+        },
+        "deletedForever": {
+          "type": "boolean",
+          "description": "Legacy permanent deletion flag."
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Note lifecycle status."
+        },
         "trashDeletedAt": {
           "type": "string",
           "format": "date-time",
           "description": "Firestore Timestamp when note entered Trash."
+        },
+        "trashedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Legacy Android timestamp alias when note entered Trash."
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Deletion timestamp."
         },
         "labels": {
           "type": "array",
@@ -61,44 +156,175 @@
           "type": "array",
           "description": "Checklist items [{id, text, isChecked}] (max 500)."
         },
+        "checklistItems": {
+          "type": "array",
+          "description": "Android alias for checklist (max 500)."
+        },
+        "items": {
+          "type": "array",
+          "description": "Legacy alias for checklist (max 500)."
+        },
         "imageUris": {
           "type": "array",
           "description": "Attached image URLs/URIs (max 50)."
+        },
+        "images": {
+          "type": "array",
+          "description": "Android alias for imageUris (max 50)."
+        },
+        "mediaUrls": {
+          "type": "array",
+          "description": "Legacy alias for attached media URLs (max 50)."
+        },
+        "attachmentUrls": {
+          "type": "array",
+          "description": "Legacy alias for attached URLs (max 50)."
         },
         "drawingUris": {
           "type": "array",
           "description": "Attached drawing URLs/URIs (max 50)."
         },
+        "drawings": {
+          "type": "array",
+          "description": "Android alias for drawingUris (max 50)."
+        },
         "audioUris": {
           "type": "array",
           "description": "Attached audio URLs/URIs (max 50)."
+        },
+        "audios": {
+          "type": "array",
+          "description": "Android alias for audioUris (max 50)."
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Structured attachment metadata objects (max 50)."
         },
         "reminderTime": {
           "type": "number",
           "description": "Optional reminder timestamp in epoch milliseconds."
         },
+        "reminderAt": {
+          "type": "number",
+          "description": "Android alias for reminderTime."
+        },
+        "sourcePlatform": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Last platform that wrote the note (web or android)."
+        },
+        "importSource": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Import source identifier (e.g. google_keep)."
+        },
+        "externalKeepId": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Deterministic Google Keep note identifier for duplicate prevention."
+        },
+        "importedAt": {
+          "type": "number",
+          "description": "Import timestamp in epoch ms."
+        },
+        "lastSyncedAt": {
+          "type": "number",
+          "description": "Last sync timestamp in epoch ms."
+        },
+        "importedFromEmail": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Google account email used for Keep import."
+        },
+        "importedMethod": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Import method (google_keep_api or google_takeout)."
+        },
+        "syncVersion": {
+          "type": "number",
+          "description": "Monotonic sync version number."
+        },
+        "version": {
+          "type": "number",
+          "description": "Android alias for syncVersion."
+        },
+        "syncStatus": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Sync status marker."
+        },
+        "createdAtMs": {
+          "type": "number",
+          "description": "Creation epoch ms."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Update epoch ms."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Creation server timestamp."
+          "description": "Creation timestamp."
         },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Last modification server timestamp."
+          "description": "Last modification timestamp."
         }
       },
       "required": ["userId"]
+    },
+    "NoteTombstone": {
+      "title": "NoteTombstone",
+      "description": "Permanent deletion tombstone preventing resurrection across Web and Android.",
+      "type": "object",
+      "properties": {
+        "noteId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "deletedAtMs": { "type": "number" },
+        "deletedByPlatform": { "type": "string", "enum": ["web", "android"], "maxLength": 32 },
+        "externalKeepId": { "type": "string", "maxLength": 512 },
+        "noteUpdatedAt": { "type": "number" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["noteId", "userId", "deletedAtMs", "deletedByPlatform"]
+    },
+    "KeepTombstone": {
+      "title": "KeepTombstone",
+      "description": "Tombstone preventing permanently deleted imported Google Keep notes from re-importing.",
+      "type": "object",
+      "properties": {
+        "externalKeepId": { "type": "string", "maxLength": 512 },
+        "noteId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "deletedAtMs": { "type": "number" },
+        "deletedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["externalKeepId", "noteId", "userId", "deletedAtMs"]
+    },
+    "SyncMeta": {
+      "title": "SyncMeta",
+      "description": "Synchronized per-user label metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "labels": { "type": "array" },
+        "updatedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "labels"]
     },
     "Subscription": {
       "title": "Subscription",
       "description": "User premium subscription document managed alongside the Android app.",
       "type": "object",
       "properties": {
-        "uid": { "type": "string" },
-        "status": { "type": "string" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 64 },
         "amountKobo": { "type": "number" },
-        "currency": { "type": "string" },
+        "currency": { "type": "string", "maxLength": 16 },
         "currentPeriodEndMs": { "type": "number" }
       },
       "required": ["uid", "status", "amountKobo", "currency"]
@@ -108,7 +334,7 @@
       "description": "Administrator PIN unlock status for a signed-in user.",
       "type": "object",
       "properties": {
-        "uid": { "type": "string" },
+        "uid": { "type": "string", "maxLength": 128 },
         "unlocked": { "type": "boolean" },
         "revokedAtMs": { "type": "number" }
       },
@@ -119,6 +345,18 @@
     "/users/{userId}/notes/{noteId}": {
       "schema": { "$ref": "#/entities/Note" },
       "description": "User-owned notes synchronized between Tonygists Keep Android and Web."
+    },
+    "/users/{userId}/noteTombstones/{noteId}": {
+      "schema": { "$ref": "#/entities/NoteTombstone" },
+      "description": "User-scoped deletion tombstones for cross-device sync."
+    },
+    "/users/{userId}/keepTombstones/{keepDocId}": {
+      "schema": { "$ref": "#/entities/KeepTombstone" },
+      "description": "User-scoped Google Keep import tombstones."
+    },
+    "/users/{userId}/syncMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/SyncMeta" },
+      "description": "Synchronized labels and user metadata."
     },
     "/users/{userId}/subscription/{docId}": {
       "schema": { "$ref": "#/entities/Subscription" },

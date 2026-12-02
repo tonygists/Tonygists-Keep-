@@ -83,6 +83,25 @@ export function runMigrations() {
   } catch {
     // Ignore if already exists
   }
+
+  try {
+    const histCols = db
+      .prepare("PRAGMA table_info('google_keep_import_history')")
+      .all() as Array<{ name: string }>;
+    if (histCols.length > 0) {
+      if (!histCols.some((c) => c.name === 'attachments_total')) {
+        db.exec('ALTER TABLE google_keep_import_history ADD COLUMN attachments_total INTEGER NOT NULL DEFAULT 0;');
+      }
+      if (!histCols.some((c) => c.name === 'attachments_completed')) {
+        db.exec('ALTER TABLE google_keep_import_history ADD COLUMN attachments_completed INTEGER NOT NULL DEFAULT 0;');
+      }
+      if (!histCols.some((c) => c.name === 'attachments_failed')) {
+        db.exec('ALTER TABLE google_keep_import_history ADD COLUMN attachments_failed INTEGER NOT NULL DEFAULT 0;');
+      }
+    }
+  } catch {
+    // Ignore if already exists
+  }
 }
 
 runMigrations();

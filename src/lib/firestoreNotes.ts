@@ -25,11 +25,12 @@ import type {
 } from '../types';
 import { normalizeHexColor } from './colors';
 import { safeRandomId } from './id';
-import { androidDb, db, defaultDb, handleFirestoreError, OperationType } from './firebase';
+import { androidDb, db, defaultDb, getFirebaseIdToken, handleFirestoreError, OperationType } from './firebase';
 import {
   applyOfflineQueueToNotes,
   cancelQueuedMutationsForNote,
   getKnownDbIds,
+  getLocalCachedNotes,
   getLocalKeepTombstones,
   getLocalNoteTombstones,
   getQueuedCreateOrUpdateNoteIds,
@@ -1048,13 +1049,18 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
     payload.archived = Boolean(patch.isArchived);
   }
   if (patch.isInTrash !== undefined) {
-    payload.isInTrash = Boolean(patch.isInTrash);
-    payload.inTrash = Boolean(patch.isInTrash);
-    if (patch.isInTrash) {
+    const trashed = Boolean(patch.isInTrash);
+    payload.isInTrash = trashed;
+    payload.inTrash = trashed;
+    payload.isTrashed = trashed;
+    payload.trashed = trashed;
+    if (trashed) {
       payload.trashDeletedAt = Timestamp.now();
       payload.isPinned = false;
       payload.pinned = false;
     } else {
+      payload.isDeleted = false;
+      payload.deleted = false;
       payload.trashDeletedAt = deleteField();
     }
   }
@@ -1311,11 +1317,36 @@ export async function fetchRemoteNoteAndTombstone(
   return { note: latestNote, tombstone: latestTomb };
 }
 
+export function mergeUniqueMediaUrls(
+  existing: string[] | undefined,
+  additions: string[] | undefined,
+  maxItems = 50
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [existing || [], additions || []]) {
+    for (const raw of list) {
+      const clean = String(raw || '').trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= maxItems) return out;
+    }
+  }
+  return out;
+}
+
+export interface UpdateNoteOptions {
+  skipTombstoneOnNotFound?: boolean;
+  ensureNoteData?: Partial<Note>;
+}
+
 export async function updateNoteInFirestore(
   uid: string,
   noteId: string,
   patch: Partial<Note>,
-  timeoutMs = 8_000
+  timeoutMs = 8_000,
+  options?: UpdateNoteOptions
 ): Promise<void> {
   const pendingCreate = inFlightNoteCreations.get(noteId);
   if (pendingCreate) {
@@ -1330,33 +1361,75 @@ export async function updateNoteInFirestore(
 
   const path = `users/${uid}/notes/${noteId}`;
   const payload = sanitizeNotePayload(uid, patch);
-  const targets = getTargetDbsForNote(noteId);
+  const trackedTargets = getTargetDbsForNote(noteId);
+  const orderedAll = getOrderedDbTargets();
+  const seenKeys = new Set(trackedTargets.map((t) => t.key));
+  const fallbackTargets = orderedAll.filter((t) => !seenKeys.has(t.key));
+
   let lastError: unknown = null;
   let succeeded = false;
   let allNotFound = true;
 
-  for (const target of targets) {
-    try {
-      await withFirestoreTimeout(
-        updateDoc(doc(target.db, 'users', uid, 'notes', noteId), payload),
-        timeoutMs,
-        'Firestore note update'
-      );
-      succeeded = true;
-      allNotFound = false;
-    } catch (err: any) {
-      const code = String(err?.code || '');
-      if (code === 'not-found') {
-        // Document was deleted remotely on another device (Android/another tab) — never resurrect it!
-        continue;
+  const tryTargets = async (list: typeof trackedTargets) => {
+    for (const target of list) {
+      try {
+        await withFirestoreTimeout(
+          updateDoc(doc(target.db, 'users', uid, 'notes', noteId), payload),
+          timeoutMs,
+          'Firestore note update'
+        );
+        succeeded = true;
+        allNotFound = false;
+        const set = noteDbTracker.get(noteId) || new Set<'android' | 'default'>();
+        set.add(target.key);
+        noteDbTracker.set(noteId, set);
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        if (code === 'not-found') {
+          continue;
+        }
+        allNotFound = false;
+        lastError = err;
       }
-      allNotFound = false;
-      lastError = err;
     }
+  };
+
+  await tryTargets(trackedTargets);
+  if (!succeeded && fallbackTargets.length > 0) {
+    await tryTargets(fallbackTargets);
   }
 
   if (!succeeded && allNotFound) {
-    // Confirm document is absent from primary and record local tombstone so UI converges cleanly
+    if (options?.ensureNoteData) {
+      const createPayload = buildCreateNotePayload(uid, {
+        ...options.ensureNoteData,
+        ...patch,
+        id: noteId,
+      });
+      for (const target of orderedAll) {
+        try {
+          await withFirestoreTimeout(
+            setDoc(doc(target.db, 'users', uid, 'notes', noteId), createPayload, { merge: true }),
+            timeoutMs,
+            'Firestore note ensure-create'
+          );
+          preferredDbKey = target.key;
+          noteDbTracker.set(noteId, new Set([target.key]));
+          return;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (lastError) {
+        handleFirestoreError(lastError, OperationType.UPDATE, path);
+      }
+    }
+
+    if (options?.skipTombstoneOnNotFound) {
+      return;
+    }
+
+    // Confirm document is absent from all DBs and record local tombstone so UI converges cleanly
     const now = Date.now();
     noteDbTracker.delete(noteId);
     cancelQueuedMutationsForNote(uid, noteId);
@@ -1373,6 +1446,181 @@ export async function updateNoteInFirestore(
   if (!succeeded && lastError) {
     handleFirestoreError(lastError, OperationType.UPDATE, path);
   }
+}
+
+export interface NoteAttachmentAddition {
+  imageUris?: string[];
+  drawingUris?: string[];
+  audioUris?: string[];
+}
+
+/**
+ * Safely attaches uploaded media URLs to a Firestore note document by:
+ * 1) Reading existing imageUris/drawingUris/audioUris so existing attachments and note content are NEVER overwritten.
+ * 2) Deduplicating URLs so retries never create duplicate attachments.
+ * 3) Ensuring the note document exists first (via ensureNoteData if needed) and falling back cleanly across databases.
+ */
+export async function appendNoteAttachmentsInFirestore(
+  uid: string,
+  noteId: string,
+  addition: NoteAttachmentAddition,
+  options: {
+    ensureNoteData?: Partial<Note>;
+    timeoutMs?: number;
+  } = {}
+): Promise<{ imageUris: string[]; drawingUris: string[]; audioUris: string[] }> {
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const pendingCreate = inFlightNoteCreations.get(noteId);
+  if (pendingCreate) {
+    await pendingCreate.catch(() => {});
+  }
+
+  const localTomb = getLocalNoteTombstones(uid)[noteId];
+  if (localTomb) {
+    return { imageUris: [], drawingUris: [], audioUris: [] };
+  }
+
+  const addImages = (addition.imageUris || []).map(String).map((s) => s.trim()).filter(Boolean);
+  const addDrawings = (addition.drawingUris || []).map(String).map((s) => s.trim()).filter(Boolean);
+  const addAudios = (addition.audioUris || []).map(String).map((s) => s.trim()).filter(Boolean);
+
+  const trackedTargets = getTargetDbsForNote(noteId);
+  const orderedAll = getOrderedDbTargets();
+  const seenKeys = new Set(trackedTargets.map((t) => t.key));
+  const candidateDbs = [...trackedTargets, ...orderedAll.filter((t) => !seenKeys.has(t.key))];
+
+  const path = `users/${uid}/notes/${noteId}`;
+  let lastError: unknown = null;
+  let resultArrays: { imageUris: string[]; drawingUris: string[]; audioUris: string[] } | null = null;
+  let foundAnyDoc = false;
+
+  for (const target of candidateDbs) {
+    try {
+      const ref = doc(target.db, 'users', uid, 'notes', noteId);
+      const snap = await withFirestoreTimeout(
+        getDoc(ref),
+        timeoutMs,
+        'Firestore read note before attachment update'
+      );
+      if (!snap.exists()) {
+        continue;
+      }
+      foundAnyDoc = true;
+      const existingData = snap.data();
+      const existingImages = mergeUniqueMediaUrls(
+        extractStringArray(existingData.imageUris),
+        extractStringArray(existingData.images),
+        50
+      );
+      const existingDrawings = mergeUniqueMediaUrls(
+        extractStringArray(existingData.drawingUris),
+        extractStringArray(existingData.drawings),
+        50
+      );
+      const existingAudios = mergeUniqueMediaUrls(
+        extractStringArray(existingData.audioUris),
+        extractStringArray(existingData.audios),
+        50
+      );
+
+      const mergedImages = mergeUniqueMediaUrls(existingImages, addImages, 50);
+      const mergedDrawings = mergeUniqueMediaUrls(existingDrawings, addDrawings, 50);
+      const mergedAudios = mergeUniqueMediaUrls(existingAudios, addAudios, 50);
+
+      const patchPayload: Record<string, any> = {
+        userId: uid,
+        sourcePlatform: 'web',
+        lastSyncedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      };
+      if (addImages.length > 0) patchPayload.imageUris = mergedImages;
+      if (addDrawings.length > 0) patchPayload.drawingUris = mergedDrawings;
+      if (addAudios.length > 0) patchPayload.audioUris = mergedAudios;
+
+      await withFirestoreTimeout(
+        updateDoc(ref, patchPayload),
+        timeoutMs,
+        'Firestore note attachment update'
+      );
+
+      preferredDbKey = target.key;
+      const set = noteDbTracker.get(noteId) || new Set<'android' | 'default'>();
+      set.add(target.key);
+      noteDbTracker.set(noteId, set);
+
+      resultArrays = {
+        imageUris: mergedImages,
+        drawingUris: mergedDrawings,
+        audioUris: mergedAudios,
+      };
+      break;
+    } catch (err: any) {
+      lastError = err;
+    }
+  }
+
+  if (resultArrays) {
+    // Best-effort sync to any other tracked DB copy
+    const otherTracked = candidateDbs.filter(
+      (t) => t.key !== preferredDbKey && noteDbTracker.get(noteId)?.has(t.key)
+    );
+    for (const other of otherTracked) {
+      const otherPatch: Record<string, any> = {
+        userId: uid,
+        sourcePlatform: 'web',
+        lastSyncedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      };
+      if (addImages.length > 0) otherPatch.imageUris = resultArrays.imageUris;
+      if (addDrawings.length > 0) otherPatch.drawingUris = resultArrays.drawingUris;
+      if (addAudios.length > 0) otherPatch.audioUris = resultArrays.audioUris;
+      updateDoc(doc(other.db, 'users', uid, 'notes', noteId), otherPatch).catch(() => {});
+    }
+    return resultArrays;
+  }
+
+  // Fallback: if document didn't exist on any DB OR primary DB rejected update with permission-denied,
+  // ensure the note exists with merged attachments on a writable DB if ensureNoteData was provided.
+  if (options.ensureNoteData || !foundAnyDoc) {
+    if (options.ensureNoteData) {
+      const mergedImages = mergeUniqueMediaUrls(options.ensureNoteData.imageUris, addImages, 50);
+      const mergedDrawings = mergeUniqueMediaUrls(options.ensureNoteData.drawingUris, addDrawings, 50);
+      const mergedAudios = mergeUniqueMediaUrls(options.ensureNoteData.audioUris, addAudios, 50);
+      const createPayload = buildCreateNotePayload(uid, {
+        ...options.ensureNoteData,
+        id: noteId,
+        imageUris: mergedImages,
+        drawingUris: mergedDrawings,
+        audioUris: mergedAudios,
+        lastSyncedAt: Date.now(),
+      });
+      for (const target of orderedAll) {
+        try {
+          await withFirestoreTimeout(
+            setDoc(doc(target.db, 'users', uid, 'notes', noteId), createPayload, { merge: true }),
+            timeoutMs,
+            'Firestore note create-with-attachments'
+          );
+          preferredDbKey = target.key;
+          noteDbTracker.set(noteId, new Set([target.key]));
+          return {
+            imageUris: mergedImages,
+            drawingUris: mergedDrawings,
+            audioUris: mergedAudios,
+          };
+        } catch (err) {
+          lastError = err;
+        }
+      }
+    } else if (!lastError) {
+      throw new Error('Note could not be found to attach media.');
+    }
+  }
+
+  if (lastError) {
+    handleFirestoreError(lastError, OperationType.UPDATE, path);
+  }
+  return { imageUris: [], drawingUris: [], audioUris: [] };
 }
 
 export async function deleteNoteForeverInFirestore(
@@ -1484,101 +1732,610 @@ export async function batchUpdateNotesInFirestore(
   }
 }
 
+export interface BulkNoteFailure {
+  noteId: string;
+  title?: string;
+  error: string;
+  code?: string;
+  retryable: boolean;
+}
+
+export interface BulkNoteOperationProgress {
+  current: number;
+  succeeded: number;
+  failed: number;
+  total: number;
+  phase: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  lastSucceededIds?: string[];
+  lastFailedItems?: BulkNoteFailure[];
+}
+
+export interface BulkNoteOperationResult {
+  total: number;
+  succeededIds: string[];
+  failedItems: BulkNoteFailure[];
+  cancelled: boolean;
+  elapsedMs: number;
+}
+
+export type BulkOperationDbKey = 'android' | 'default';
+
+export interface BulkNoteOperationOptions {
+  notesById?: Map<string, Note> | Record<string, Note>;
+  chunkSize?: number;
+  concurrency?: number;
+  timeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: BulkNoteOperationProgress) => void;
+  adapters?: {
+    commitChunkBatch?: (
+      uid: string,
+      noteIds: string[],
+      targetDbKey: BulkOperationDbKey
+    ) => Promise<void>;
+    updateSingleNote?: (
+      uid: string,
+      noteId: string,
+      targetDbKey: BulkOperationDbKey
+    ) => Promise<void>;
+    refreshAuthToken?: () => Promise<string | null>;
+    getTargetsForNote?: (noteId: string) => BulkOperationDbKey[];
+    getAllOrderedTargets?: () => BulkOperationDbKey[];
+  };
+}
+
+function getDbByKey(key: BulkOperationDbKey): Firestore {
+  return key === 'android' ? androidDb : defaultDb;
+}
+
+function resolveNotesLookup(
+  notesById?: Map<string, Note> | Record<string, Note>
+): Map<string, Note> {
+  if (!notesById) return new Map();
+  if (notesById instanceof Map) return notesById;
+  return new Map(Object.entries(notesById));
+}
+
+export function formatBulkFirestoreError(err: unknown): {
+  message: string;
+  code: string;
+  retryable: boolean;
+} {
+  let rawMessage = err instanceof Error ? err.message : String(err || 'Unknown error');
+  let rawCode = String((err as any)?.code || '').toLowerCase();
+
+  // Strip JSON wrapper from handleFirestoreError if present
+  if (rawMessage.startsWith('{') && rawMessage.includes('"authInfo"')) {
+    try {
+      const parsed = JSON.parse(rawMessage);
+      if (parsed?.error) rawMessage = String(parsed.error);
+    } catch {
+      // Keep original string
+    }
+  }
+
+  const lower = `${rawCode} ${rawMessage}`.toLowerCase();
+
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return {
+      code: 'permission-denied',
+      message: 'Permission denied. Please verify account access or sign in again.',
+      retryable: false,
+    };
+  }
+  if (lower.includes('unauthenticated') || lower.includes('auth')) {
+    return {
+      code: 'unauthenticated',
+      message: 'Session expired. Please sign in again and retry.',
+      retryable: true,
+    };
+  }
+  if (
+    (err as any)?.isTimeout ||
+    lower.includes('deadline-exceeded') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      code: 'deadline-exceeded',
+      message: 'Request timed out waiting for cloud sync. Check your connection and retry.',
+      retryable: true,
+    };
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch')
+  ) {
+    return {
+      code: 'unavailable',
+      message: 'Network unavailable or offline. Reconnect and retry failed notes.',
+      retryable: true,
+    };
+  }
+  if (lower.includes('not-found') || lower.includes('no document to update')) {
+    return {
+      code: 'not-found',
+      message: 'Note could not be found in cloud storage.',
+      retryable: false,
+    };
+  }
+  if (lower.includes('resource-exhausted') || lower.includes('quota')) {
+    return {
+      code: 'resource-exhausted',
+      message: 'Cloud write limit temporarily reached. Wait a moment and retry.',
+      retryable: true,
+    };
+  }
+  if (lower.includes('aborted')) {
+    return {
+      code: 'aborted',
+      message: 'Operation was interrupted. Click Retry Failed to complete remaining notes.',
+      retryable: true,
+    };
+  }
+
+  return {
+    code: rawCode || 'unknown',
+    message: rawMessage.slice(0, 180) || 'Failed to update note.',
+    retryable: true,
+  };
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function runResilientBulkNoteOperation(params: {
+  uid: string;
+  noteIds: string[];
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions;
+  defaultCommitChunk: (
+    uid: string,
+    chunkIds: string[],
+    dbKey: BulkOperationDbKey,
+    timeoutMs: number
+  ) => Promise<void>;
+  defaultUpdateSingle: (
+    uid: string,
+    noteId: string,
+    dbKey: BulkOperationDbKey,
+    timeoutMs: number
+  ) => Promise<void>;
+}): Promise<BulkNoteOperationResult> {
+  const { uid, noteIds, optionsOrCallback, defaultCommitChunk, defaultUpdateSingle } = params;
+  const startedAt = Date.now();
+
+  const opts: BulkNoteOperationOptions =
+    typeof optionsOrCallback === 'function'
+      ? { onProgress: optionsOrCallback }
+      : optionsOrCallback || {};
+
+  const uniqueIds = Array.from(new Set(noteIds.map((id) => String(id || '').trim()).filter(Boolean)));
+  const total = uniqueIds.length;
+  if (total === 0) {
+    return { total: 0, succeededIds: [], failedItems: [], cancelled: false, elapsedMs: 0 };
+  }
+
+  const notesMap = resolveNotesLookup(opts.notesById);
+  const chunkSize = Math.max(1, Math.min(200, opts.chunkSize ?? 10));
+  const concurrency = Math.max(1, Math.min(10, opts.concurrency ?? 5));
+  const isBrowserOffline =
+    !opts.adapters && typeof navigator !== 'undefined' && navigator.onLine === false;
+  const timeoutMs = isBrowserOffline ? 1_200 : opts.timeoutMs ?? 8_000;
+  const maxRetries = isBrowserOffline ? 0 : opts.maxRetries ?? 2;
+  const retryBaseDelayMs = opts.retryBaseDelayMs ?? 300;
+  const signal = opts.signal;
+  const onProgress = opts.onProgress;
+
+  const commitChunkFn =
+    opts.adapters?.commitChunkBatch ||
+    ((u: string, ids: string[], key: BulkOperationDbKey) =>
+      defaultCommitChunk(u, ids, key, timeoutMs));
+  const updateSingleFn =
+    opts.adapters?.updateSingleNote ||
+    ((u: string, id: string, key: BulkOperationDbKey) =>
+      defaultUpdateSingle(u, id, key, Math.min(timeoutMs, 6_000)));
+  const refreshAuthTokenFn =
+    opts.adapters?.refreshAuthToken || (() => getFirebaseIdToken(true));
+
+  const getTargetsForNoteFn =
+    opts.adapters?.getTargetsForNote ||
+    ((id: string): BulkOperationDbKey[] => getTargetDbsForNote(id).map((t) => t.key));
+  const getAllOrderedTargetsFn =
+    opts.adapters?.getAllOrderedTargets ||
+    ((): BulkOperationDbKey[] => getOrderedDbTargets().map((t) => t.key));
+
+  const succeededSet = new Set<string>();
+  const failedMap = new Map<string, BulkNoteFailure>();
+  let cancelled = false;
+  let refreshedAuthOnce = false;
+
+  const emitProgress = (
+    phase: BulkNoteOperationProgress['phase'],
+    lastSucceededIds?: string[],
+    lastFailedItems?: BulkNoteFailure[]
+  ) => {
+    onProgress?.({
+      current: succeededSet.size + failedMap.size,
+      succeeded: succeededSet.size,
+      failed: failedMap.size,
+      total,
+      phase,
+      lastSucceededIds,
+      lastFailedItems,
+    });
+  };
+
+  emitProgress('running');
+
+  const processSingleNote = async (noteId: string): Promise<void> => {
+    if (signal?.aborted || succeededSet.has(noteId)) return;
+
+    const tracked = getTargetsForNoteFn(noteId);
+    const allOrdered = getAllOrderedTargetsFn();
+    const orderedTargets: BulkOperationDbKey[] = [];
+    for (const k of [...tracked, ...allOrdered]) {
+      if (!orderedTargets.includes(k)) orderedTargets.push(k);
+    }
+
+    let lastErr: unknown = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (signal?.aborted) {
+        cancelled = true;
+        return;
+      }
+
+      if (attempt > 0) {
+        await sleepAbortable(retryBaseDelayMs * Math.pow(2, attempt - 1), signal);
+        if (signal?.aborted) {
+          cancelled = true;
+          return;
+        }
+      }
+
+      let shouldRetryAttempt = false;
+
+      for (const dbKey of orderedTargets) {
+        if (signal?.aborted) {
+          cancelled = true;
+          return;
+        }
+
+        try {
+          await updateSingleFn(uid, noteId, dbKey);
+
+          // Best-effort secondary mirror if tracked on other DBs
+          const otherTargets = tracked.filter((k) => k !== dbKey);
+          for (const extraKey of otherTargets) {
+            updateSingleFn(uid, noteId, extraKey).catch(() => {});
+          }
+
+          succeededSet.add(noteId);
+          failedMap.delete(noteId);
+          emitProgress('running', [noteId], undefined);
+          return;
+        } catch (err) {
+          lastErr = err;
+          const info = formatBulkFirestoreError(err);
+
+          if (info.code === 'not-found') {
+            // Try fallback DB target immediately
+            continue;
+          }
+
+          if (
+            (info.code === 'permission-denied' || info.code === 'unauthenticated') &&
+            !refreshedAuthOnce
+          ) {
+            refreshedAuthOnce = true;
+            await refreshAuthTokenFn().catch(() => null);
+            try {
+              await updateSingleFn(uid, noteId, dbKey);
+              succeededSet.add(noteId);
+              failedMap.delete(noteId);
+              emitProgress('running', [noteId], undefined);
+              return;
+            } catch (retryAuthErr) {
+              lastErr = retryAuthErr;
+            }
+          }
+
+          if (formatBulkFirestoreError(lastErr).retryable) {
+            shouldRetryAttempt = true;
+          }
+        }
+      }
+
+      if (!shouldRetryAttempt) {
+        break;
+      }
+    }
+
+    const formatted = formatBulkFirestoreError(lastErr || new Error('Note update failed'));
+    const failure: BulkNoteFailure = {
+      noteId,
+      title: notesMap.get(noteId)?.title || undefined,
+      error: formatted.message,
+      code: formatted.code,
+      retryable: formatted.retryable,
+    };
+    failedMap.set(noteId, failure);
+    emitProgress('running', undefined, [failure]);
+  };
+
+  for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+    if (signal?.aborted) {
+      cancelled = true;
+      break;
+    }
+
+    const chunk = uniqueIds.slice(offset, offset + chunkSize);
+
+    // Group chunk notes by their primary tracked DB to prevent mixed-DB batch failures
+    const groupsByPrimaryDb = new Map<BulkOperationDbKey, string[]>();
+    for (const id of chunk) {
+      const targets = getTargetsForNoteFn(id);
+      const primaryKey = targets[0] || getAllOrderedTargetsFn()[0] || 'android';
+      const arr = groupsByPrimaryDb.get(primaryKey) || [];
+      arr.push(id);
+      groupsByPrimaryDb.set(primaryKey, arr);
+    }
+
+    for (const [primaryKey, groupIds] of groupsByPrimaryDb.entries()) {
+      if (signal?.aborted) {
+        cancelled = true;
+        break;
+      }
+
+      let chunkCommitted = false;
+      try {
+        await commitChunkFn(uid, groupIds, primaryKey);
+        chunkCommitted = true;
+
+        // Best-effort sync to any secondary DB where notes also exist
+        const secondaryIdsByDb = new Map<BulkOperationDbKey, string[]>();
+        for (const id of groupIds) {
+          for (const extraKey of getTargetsForNoteFn(id)) {
+            if (extraKey !== primaryKey) {
+              const list = secondaryIdsByDb.get(extraKey) || [];
+              list.push(id);
+              secondaryIdsByDb.set(extraKey, list);
+            }
+          }
+        }
+        for (const [extraKey, extraIds] of secondaryIdsByDb.entries()) {
+          commitChunkFn(uid, extraIds, extraKey).catch(() => {});
+        }
+
+        for (const id of groupIds) {
+          succeededSet.add(id);
+          failedMap.delete(id);
+        }
+        emitProgress('running', groupIds, undefined);
+      } catch {
+        chunkCommitted = false;
+      }
+
+      if (!chunkCommitted) {
+        // Fallback: bounded-concurrency single-note workers so 1 bad/missing/errored note never blocks the rest
+        let cursor = 0;
+        const workerCount = Math.min(concurrency, groupIds.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < groupIds.length) {
+              if (signal?.aborted) {
+                cancelled = true;
+                return;
+              }
+              const nextId = groupIds[cursor++];
+              if (nextId) {
+                await processSingleNote(nextId);
+              }
+            }
+          })
+        );
+      }
+    }
+  }
+
+  const succeededIds = Array.from(succeededSet);
+  const failedItems = Array.from(failedMap.values());
+  const finalPhase: BulkNoteOperationProgress['phase'] = cancelled
+    ? 'cancelled'
+    : failedItems.length === 0
+      ? 'completed'
+      : succeededIds.length > 0
+        ? 'partial'
+        : 'failed';
+
+  emitProgress(finalPhase);
+
+  return {
+    total,
+    succeededIds,
+    failedItems,
+    cancelled,
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
 /**
- * Bulk moves multiple notes to Trash in safe batches.
- * Synchronizes to both androidDb and defaultDb.
+ * Bulk moves multiple notes to Trash (soft-delete only) in safe, timeout-protected batches
+ * with bounded-concurrency fallback, progress updates, and per-note failure recovery.
+ * Preserves original ID, title, content, attachments, labels, colors, and metadata.
  */
 export async function batchTrashNotesInFirestore(
   uid: string,
   noteIds: string[],
-  onProgress?: (progress: { current: number; total: number }) => void
-): Promise<void> {
-  if (noteIds.length === 0) return;
-  const path = `users/${uid}/notes`;
-  const CHUNK_SIZE = 100;
-  const total = noteIds.length;
-  let processed = 0;
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions
+): Promise<BulkNoteOperationResult> {
+  const buildTrashFields = (nowTs: Timestamp) => ({
+    isInTrash: true,
+    inTrash: true,
+    isTrashed: true,
+    trashed: true,
+    isPinned: false,
+    pinned: false,
+    trashDeletedAt: nowTs,
+    sourcePlatform: 'web',
+    updatedAt: serverTimestamp(),
+  });
 
-  for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
-    const chunk = noteIds.slice(i, i + CHUNK_SIZE);
-    const nowTs = Timestamp.now();
-    for (const targetDb of [androidDb, defaultDb]) {
-      try {
-        const batch = writeBatch(targetDb);
-        for (const id of chunk) {
-          batch.update(doc(targetDb, 'users', uid, 'notes', id), {
-            isInTrash: true,
-            inTrash: true,
-            isPinned: false,
-            pinned: false,
-            trashDeletedAt: nowTs,
-            sourcePlatform: 'web',
-            updatedAt: serverTimestamp(),
-          });
-        }
-        await batch.commit();
-      } catch (err: any) {
-        // Non-fatal if target DB does not hold doc
+  const result = await runResilientBulkNoteOperation({
+    uid,
+    noteIds,
+    optionsOrCallback,
+    defaultCommitChunk: async (u, chunkIds, dbKey, timeoutMs) => {
+      const targetDb = getDbByKey(dbKey);
+      const batch = writeBatch(targetDb);
+      const nowTs = Timestamp.now();
+      const fields = buildTrashFields(nowTs);
+      for (const id of chunkIds) {
+        batch.update(doc(targetDb, 'users', u, 'notes', id), fields);
       }
+      await withFirestoreTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Move to Trash batch (${chunkIds.length} notes)`
+      );
+      preferredDbKey = dbKey;
+    },
+    defaultUpdateSingle: async (u, noteId, dbKey, timeoutMs) => {
+      const targetDb = getDbByKey(dbKey);
+      const nowTs = Timestamp.now();
+      await withFirestoreTimeout(
+        updateDoc(doc(targetDb, 'users', u, 'notes', noteId), buildTrashFields(nowTs)),
+        timeoutMs,
+        `Move note ${noteId} to Trash`
+      );
+      preferredDbKey = dbKey;
+      const tracked = noteDbTracker.get(noteId) || new Set<BulkOperationDbKey>();
+      tracked.add(dbKey);
+      noteDbTracker.set(noteId, tracked);
+    },
+  });
+
+  // Update offline cache for succeeded notes so UI & reloads stay immediately consistent
+  if (result.succeededIds.length > 0) {
+    const succeededSet = new Set(result.succeededIds);
+    const cached = getLocalCachedNotes(uid);
+    if (cached.length > 0) {
+      const now = Date.now();
+      saveLocalCachedNotes(
+        uid,
+        cached.map((n) =>
+          succeededSet.has(n.id)
+            ? { ...n, isInTrash: true, isPinned: false, trashDeletedAt: now, updatedAt: now }
+            : n
+        )
+      );
     }
-    processed += chunk.length;
-    onProgress?.({ current: processed, total });
   }
+
+  return result;
 }
 
 /**
- * Bulk restores multiple notes from Trash in safe batches.
+ * Bulk restores multiple notes from Trash in safe, timeout-protected batches
+ * while preserving original content, attachments, labels, colors, and metadata.
  */
 export async function batchRestoreFromTrashInFirestore(
   uid: string,
   noteIds: string[],
-  onProgress?: (progress: { current: number; total: number }) => void
-): Promise<void> {
-  if (noteIds.length === 0) return;
-  const CHUNK_SIZE = 100;
-  const total = noteIds.length;
-  let processed = 0;
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions
+): Promise<BulkNoteOperationResult> {
+  const buildRestoreFields = () => ({
+    isInTrash: false,
+    inTrash: false,
+    isTrashed: false,
+    trashed: false,
+    isDeleted: false,
+    deleted: false,
+    isPinned: false,
+    pinned: false,
+    trashDeletedAt: deleteField(),
+    sourcePlatform: 'web',
+    updatedAt: serverTimestamp(),
+  });
 
-  for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
-    const chunk = noteIds.slice(i, i + CHUNK_SIZE);
-    for (const targetDb of [androidDb, defaultDb]) {
-      try {
-        const batch = writeBatch(targetDb);
-        for (const id of chunk) {
-          batch.update(doc(targetDb, 'users', uid, 'notes', id), {
-            isInTrash: false,
-            inTrash: false,
-            isPinned: false,
-            pinned: false,
-            trashDeletedAt: deleteField(),
-            sourcePlatform: 'web',
-            updatedAt: serverTimestamp(),
-          });
-        }
-        await batch.commit();
-      } catch (err) {
-        // Continue
+  const result = await runResilientBulkNoteOperation({
+    uid,
+    noteIds,
+    optionsOrCallback,
+    defaultCommitChunk: async (u, chunkIds, dbKey, timeoutMs) => {
+      const targetDb = getDbByKey(dbKey);
+      const batch = writeBatch(targetDb);
+      const fields = buildRestoreFields();
+      for (const id of chunkIds) {
+        batch.update(doc(targetDb, 'users', u, 'notes', id), fields);
       }
+      await withFirestoreTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Restore from Trash batch (${chunkIds.length} notes)`
+      );
+      preferredDbKey = dbKey;
+    },
+    defaultUpdateSingle: async (u, noteId, dbKey, timeoutMs) => {
+      const targetDb = getDbByKey(dbKey);
+      await withFirestoreTimeout(
+        updateDoc(doc(targetDb, 'users', u, 'notes', noteId), buildRestoreFields()),
+        timeoutMs,
+        `Restore note ${noteId} from Trash`
+      );
+      preferredDbKey = dbKey;
+      const tracked = noteDbTracker.get(noteId) || new Set<BulkOperationDbKey>();
+      tracked.add(dbKey);
+      noteDbTracker.set(noteId, tracked);
+    },
+  });
+
+  if (result.succeededIds.length > 0) {
+    const succeededSet = new Set(result.succeededIds);
+    const cached = getLocalCachedNotes(uid);
+    if (cached.length > 0) {
+      const now = Date.now();
+      saveLocalCachedNotes(
+        uid,
+        cached.map((n) =>
+          succeededSet.has(n.id)
+            ? { ...n, isInTrash: false, trashDeletedAt: null, updatedAt: now }
+            : n
+        )
+      );
     }
-    processed += chunk.length;
-    onProgress?.({ current: processed, total });
   }
+
+  return result;
 }
 
 /**
  * Bulk permanently deletes notes forever across both androidDb and defaultDb,
  * writes noteTombstones and keepTombstones, cancels offline mutations, and
- * invokes progress callbacks so users see real-time deletion progress.
+ * invokes bounded-timeout progress callbacks.
  */
 export async function batchDeleteNotesForeverInFirestore(
   uid: string,
   noteIds: string[],
   notesMeta?: Array<{ id: string; externalKeepId?: string }>,
-  onProgress?: (progress: { current: number; total: number }) => void
-): Promise<void> {
-  if (noteIds.length === 0) return;
-  const path = `users/${uid}/notes`;
-  const now = Date.now();
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions
+): Promise<BulkNoteOperationResult> {
   const extMap = new Map<string, string>();
   if (notesMeta) {
     for (const m of notesMeta) {
@@ -1586,7 +2343,74 @@ export async function batchDeleteNotesForeverInFirestore(
     }
   }
 
-  for (const id of noteIds) {
+  const now = Date.now();
+  const addForeverOpsToBatch = (
+    batch: ReturnType<typeof writeBatch>,
+    targetDb: Firestore,
+    u: string,
+    id: string
+  ) => {
+    const ext = extMap.get(id);
+    batch.delete(doc(targetDb, 'users', u, 'notes', id));
+    batch.set(
+      doc(targetDb, 'users', u, 'noteTombstones', id),
+      {
+        noteId: id,
+        userId: u,
+        deletedAt: Timestamp.fromMillis(now),
+        deletedAtMs: now,
+        deletedByPlatform: 'web',
+        updatedAt: serverTimestamp(),
+        ...(ext ? { externalKeepId: ext } : {}),
+      },
+      { merge: true }
+    );
+    if (ext) {
+      const keepDocId = computeSafeKeepTombstoneDocId(ext);
+      batch.set(
+        doc(targetDb, 'users', u, 'keepTombstones', keepDocId),
+        {
+          externalKeepId: ext,
+          noteId: id,
+          userId: u,
+          deletedAt: Timestamp.fromMillis(now),
+          deletedAtMs: now,
+        },
+        { merge: true }
+      );
+    }
+  };
+
+  const result = await runResilientBulkNoteOperation({
+    uid,
+    noteIds,
+    optionsOrCallback,
+    defaultCommitChunk: async (u, chunkIds, dbKey, timeoutMs) => {
+      const targetDb = getDbByKey(dbKey);
+      const batch = writeBatch(targetDb);
+      for (const id of chunkIds) {
+        addForeverOpsToBatch(batch, targetDb, u, id);
+      }
+      await withFirestoreTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Delete Forever batch (${chunkIds.length} notes)`
+      );
+    },
+    defaultUpdateSingle: async (u, noteId, dbKey, timeoutMs) => {
+      const targetDb = getDbByKey(dbKey);
+      const batch = writeBatch(targetDb);
+      addForeverOpsToBatch(batch, targetDb, u, noteId);
+      await withFirestoreTimeout(
+        batch.commit(),
+        timeoutMs,
+        `Delete note ${noteId} forever`
+      );
+    },
+  });
+
+  // Record tombstones only for notes permanently deleted (or attempted locally)
+  for (const id of result.succeededIds) {
     const ext = extMap.get(id);
     recordLocalNoteTombstone(uid, {
       noteId: id,
@@ -1608,76 +2432,19 @@ export async function batchDeleteNotesForeverInFirestore(
     removeNoteFromLocalCache(uid, id);
   }
 
-  // Max 3 writes per note -> chunk size 100 stays safely at 300 ops (well under 500 limit)
-  const CHUNK_SIZE = 100;
-  const total = noteIds.length;
-  let processed = 0;
-  let lastError: unknown = null;
-  let anyDbSucceeded = false;
-
-  for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
-    const chunk = noteIds.slice(i, i + CHUNK_SIZE);
-
-    for (const targetDb of [androidDb, defaultDb]) {
-      try {
-        const batch = writeBatch(targetDb);
-        for (const id of chunk) {
-          const ext = extMap.get(id);
-          batch.delete(doc(targetDb, 'users', uid, 'notes', id));
-          batch.set(
-            doc(targetDb, 'users', uid, 'noteTombstones', id),
-            {
-              noteId: id,
-              userId: uid,
-              deletedAt: Timestamp.fromMillis(now),
-              deletedAtMs: now,
-              deletedByPlatform: 'web',
-              updatedAt: serverTimestamp(),
-              ...(ext ? { externalKeepId: ext } : {}),
-            },
-            { merge: true }
-          );
-          if (ext) {
-            const keepDocId = computeSafeKeepTombstoneDocId(ext);
-            batch.set(
-              doc(targetDb, 'users', uid, 'keepTombstones', keepDocId),
-              {
-                externalKeepId: ext,
-                noteId: id,
-                userId: uid,
-                deletedAt: Timestamp.fromMillis(now),
-                deletedAtMs: now,
-              },
-              { merge: true }
-            );
-          }
-        }
-        await batch.commit();
-        anyDbSucceeded = true;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-
-    processed += chunk.length;
-    onProgress?.({ current: processed, total });
-  }
-
-  if (!anyDbSucceeded && lastError) {
-    handleFirestoreError(lastError, OperationType.DELETE, path);
-  }
+  return result;
 }
 
 /**
- * Permanently empties all trash notes across both databases.
+ * Permanently empties all trash notes across databases.
  */
 export async function emptyTrashInFirestore(
   uid: string,
   trashedIds: string[],
   notesMeta?: Array<{ id: string; externalKeepId?: string }>,
-  onProgress?: (progress: { current: number; total: number }) => void
-): Promise<void> {
-  return batchDeleteNotesForeverInFirestore(uid, trashedIds, notesMeta, onProgress);
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions
+): Promise<BulkNoteOperationResult> {
+  return batchDeleteNotesForeverInFirestore(uid, trashedIds, notesMeta, optionsOrCallback);
 }
 
 /**
@@ -1689,28 +2456,29 @@ export async function deleteAllNotesInFirestore(
   uid: string,
   mode: 'trash' | 'forever',
   allNotes: Note[],
-  onProgress?: (progress: { current: number; total: number }) => void
-): Promise<void> {
-  if (!uid || allNotes.length === 0) return;
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions
+): Promise<BulkNoteOperationResult> {
+  if (!uid || allNotes.length === 0) {
+    return { total: 0, succeededIds: [], failedItems: [], cancelled: false, elapsedMs: 0 };
+  }
   const userNotes = allNotes.filter((n) => n.userId === uid);
   const noteIds = userNotes.map((n) => n.id);
   const notesMeta = userNotes.map((n) => ({ id: n.id, externalKeepId: n.externalKeepId }));
 
   if (mode === 'trash') {
-    // Only trash notes that are not already in trash
     const activeIds = userNotes.filter((n) => !n.isInTrash).map((n) => n.id);
-    await batchTrashNotesInFirestore(uid, activeIds, onProgress);
+    return batchTrashNotesInFirestore(uid, activeIds, optionsOrCallback);
   } else {
-    // Permanent deletion forever with tombstones
-    await batchDeleteNotesForeverInFirestore(uid, noteIds, notesMeta, onProgress);
+    return batchDeleteNotesForeverInFirestore(uid, noteIds, notesMeta, optionsOrCallback);
   }
 }
 
 export async function restoreAllTrashInFirestore(
   uid: string,
-  trashedIds: string[]
-): Promise<void> {
-  return batchRestoreFromTrashInFirestore(uid, trashedIds);
+  trashedIds: string[],
+  optionsOrCallback?: ((progress: BulkNoteOperationProgress) => void) | BulkNoteOperationOptions
+): Promise<BulkNoteOperationResult> {
+  return batchRestoreFromTrashInFirestore(uid, trashedIds, optionsOrCallback);
 }
 
 export async function cleanupExpiredTrashInFirestore(

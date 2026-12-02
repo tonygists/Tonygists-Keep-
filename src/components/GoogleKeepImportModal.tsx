@@ -31,8 +31,10 @@ import {
   getCachedGoogleKeepAuth,
   importParsedKeepNotes,
   isConsumerGmailAddress,
+  loadFailedKeepAttachments,
   loadKeepImportCheckpoint,
   parseGoogleKeepTakeoutFiles,
+  retryFailedKeepAttachments,
   revokeAndDisconnectGoogleKeep,
   saveKeepImportCheckpoint,
   type GoogleKeepAuthResult,
@@ -41,7 +43,12 @@ import {
   type KeepImportResult,
   type ParsedKeepNote,
 } from '../lib/googleKeepImport';
-import type { ImportHistoryRecord, Note } from '../types';
+import type {
+  FailedKeepAttachmentRepairRecord,
+  ImportHistoryRecord,
+  KeepAttachmentProgressItem,
+  Note,
+} from '../types';
 
 interface GoogleKeepImportModalProps {
   isOpen: boolean;
@@ -83,8 +90,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   initialSourceMode = 'google_account',
   initialReimportMode = 'skip_existing',
 }) => {
-  if (!isOpen) return null;
-
   const [activeTab, setActiveTab] = useState<'import' | 'manage' | 'history'>(initialTab);
   const [importSourceMode, setImportSourceMode] = useState<'google_account' | 'takeout'>(
     initialSourceMode
@@ -121,11 +126,19 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     total: number;
     newCount: number;
     duplicates: number;
+    invalidOrEmpty: number;
     checklists: number;
     attachments: number;
   } | null>(null);
   const [backgroundAttachmentStatus, setBackgroundAttachmentStatus] =
     useState<KeepBackgroundAttachmentsStatus | null>(null);
+  const [attachmentItems, setAttachmentItems] = useState<KeepAttachmentProgressItem[]>([]);
+  const [failedRepairRecords, setFailedRepairRecords] = useState<
+    FailedKeepAttachmentRepairRecord[]
+  >(() => loadFailedKeepAttachments(user.uid));
+  const [repairingAttachments, setRepairingAttachments] = useState(false);
+  const [repairStatus, setRepairStatus] = useState<KeepBackgroundAttachmentsStatus | null>(null);
+  const [showFailedRepairDetails, setShowFailedRepairDetails] = useState(false);
   const [showImportDetails, setShowImportDetails] = useState(false);
   const [checkpointDismissed, setCheckpointDismissed] = useState(false);
 
@@ -143,6 +156,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const importAbortRef = useRef<AbortController | null>(null);
   const attachmentAbortRef = useRef<AbortController | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const lastHistoryRecordIdRef = useRef<string | null>(null);
 
   const importedNotes = useMemo(
     () =>
@@ -163,10 +177,21 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const previewStats = useMemo(() => {
     if (!parsedNotes) return null;
     let duplicates = 0;
+    let invalidOrEmpty = 0;
     let checklists = 0;
     let attachments = 0;
     const seen = new Set<string>();
     for (const item of parsedNotes) {
+      const hasContent =
+        Boolean(item?.externalKeepId) &&
+        (item.title.trim().length > 0 ||
+          item.content.trim().length > 0 ||
+          item.checklist.length > 0 ||
+          item.attachments.length > 0);
+      if (!hasContent) {
+        invalidOrEmpty++;
+        continue;
+      }
       if (existingKeepIds.has(item.externalKeepId) || seen.has(item.externalKeepId)) {
         duplicates++;
       } else {
@@ -177,8 +202,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     }
     return {
       total: parsedNotes.length,
-      newCount: Math.max(0, parsedNotes.length - duplicates),
+      newCount: Math.max(0, parsedNotes.length - duplicates - invalidOrEmpty),
       duplicates,
+      invalidOrEmpty,
       checklists,
       attachments,
     };
@@ -206,6 +232,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setDeleteBanner(null);
     setScopeError(null);
     setCheckpointDismissed(false);
+    setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
     loadImportHistory();
 
     const cached = getCachedGoogleKeepAuth(user.uid);
@@ -443,6 +470,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setParseError(null);
     setShowImportDetails(false);
     setBackgroundAttachmentStatus(null);
+    setAttachmentItems([]);
+    lastHistoryRecordIdRef.current = null;
     if (!runOpts?.onlyExternalIds) {
       setImportResult(null);
     }
@@ -497,9 +526,17 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         attachmentConcurrency: 3,
         signal: controller.signal,
         attachmentSignal: attController.signal,
-        onProgress: (p) => setImportProgress(p),
+        onProgress: (p) => {
+          setImportProgress(p);
+          if (p.attachmentItems && p.attachmentItems.length > 0) {
+            setAttachmentItems(p.attachmentItems);
+          }
+        },
         onAttachmentsProgress: (attStatus) => {
           setBackgroundAttachmentStatus(attStatus);
+          if (attStatus.items && attStatus.items.length > 0) {
+            setAttachmentItems(attStatus.items);
+          }
         },
         onAttachmentsComplete: (bgResult) => {
           setBackgroundAttachmentStatus({
@@ -508,10 +545,18 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
             completed: bgResult.completed,
             failed: bgResult.failed,
             remaining: 0,
-            progressPct: 100,
+            progressPct:
+              bgResult.total === 0
+                ? 100
+                : Math.round((bgResult.completed / bgResult.total) * 100),
             currentFilename: '',
             interrupted: bgResult.interrupted,
+            items: bgResult.items,
           });
+          if (bgResult.items && bgResult.items.length > 0) {
+            setAttachmentItems(bgResult.items);
+          }
+          setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
           setImportResult((prev) =>
             prev
               ? {
@@ -520,6 +565,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   attachmentsFailed: bgResult.failed,
                   attachmentsInBackground: false,
                   failedAttachmentExternalIds: bgResult.failedAttachmentExternalIds,
+                  attachmentItems: bgResult.items,
+                  failedAttachmentRecords: bgResult.failedRecords,
                   errors:
                     bgResult.errors.length > 0
                       ? [...prev.errors, ...bgResult.errors]
@@ -527,9 +574,35 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 }
               : prev
           );
-          if (!bgResult.interrupted && bgResult.total > 0) {
+
+          const histId = lastHistoryRecordIdRef.current;
+          if (histId) {
+            const finalStatus: 'completed' | 'interrupted' | 'partial' | 'failed' =
+              bgResult.interrupted || bgResult.failed > 0 ? 'partial' : 'completed';
+            api
+              .updateKeepImportHistory(histId, {
+                attachmentsTotal: bgResult.total,
+                attachmentsCompleted: bgResult.completed,
+                attachmentsFailed: bgResult.failed,
+                status: finalStatus,
+              })
+              .then(() => {
+                loadImportHistory();
+                onHistoryUpdated?.();
+              })
+              .catch(() => {});
+          }
+
+          if (bgResult.interrupted) {
+            onShowToast('Attachment uploads were paused.');
+          } else if (bgResult.failed > 0) {
+            setShowImportDetails(true);
             onShowToast(
-              `Google Keep attachments completed (${bgResult.completed}/${bgResult.total}).`
+              `Attachments finished with ${bgResult.failed} error${bgResult.failed === 1 ? '' : 's'} (${bgResult.completed}/${bgResult.total} uploaded). Use "Retry Failed Attachments" to repair.`
+            );
+          } else if (bgResult.total > 0) {
+            onShowToast(
+              `All Google Keep attachments completed (${bgResult.completed}/${bgResult.total}).`
             );
           }
         },
@@ -544,6 +617,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       }
 
       setImportResult(result);
+      if (result.attachmentItems.length > 0) {
+        setAttachmentItems(result.attachmentItems);
+      }
 
       const usedMethod =
         parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
@@ -551,12 +627,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         ? 'interrupted'
         : result.failedCount > 0 && result.importedCount + result.updatedCount === 0
           ? 'failed'
-          : result.failedCount > 0
+          : result.failedCount > 0 || result.attachmentsFailed > 0
             ? 'partial'
             : 'completed';
 
-      await api
-        .recordKeepImportHistory({
+      try {
+        const histRes = await api.recordKeepImportHistory({
           source: usedMethod === 'google_keep_api' ? 'Google Keep API' : 'Google Takeout',
           method: usedMethod,
           accountEmail: connectedEmail || user.email,
@@ -568,11 +644,19 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
           totalFound: result.totalDiscovered,
           importedCount: result.importedCount,
           updatedCount: result.updatedCount,
-          skippedDuplicates: result.skippedDuplicates,
+          skippedDuplicates: result.skippedDuplicates + result.invalidSkipped,
           failedCount: result.failedCount,
+          attachmentsTotal: result.attachmentsTotal,
+          attachmentsCompleted: result.attachmentsCompleted,
+          attachmentsFailed: result.attachmentsFailed,
           status,
-        })
-        .catch(() => {});
+        });
+        if (histRes?.record?.id) {
+          lastHistoryRecordIdRef.current = histRes.record.id;
+        }
+      } catch {
+        // Non-blocking
+      }
       loadImportHistory();
       onHistoryUpdated?.();
 
@@ -580,7 +664,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         onShowToast('Import paused safely. Your imported notes have been saved.');
       } else if (result.attachmentsInBackground && result.attachmentsTotal > 0) {
         onShowToast(
-          `Notes import completed (100%)! Processing ${result.attachmentsTotal} attachments in background...`
+          `Notes import completed (100%)! Uploading ${result.attachmentsTotal} attachment${result.attachmentsTotal === 1 ? '' : 's'}...`
         );
       } else if (result.importedCount > 0 || result.updatedCount > 0) {
         onShowToast(
@@ -588,7 +672,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
             result.updatedCount > 0 ? ` and updated ${result.updatedCount}` : ''
           } Google Keep notes!`
         );
-      } else if (result.skippedDuplicates > 0) {
+      } else if (result.skippedDuplicates + result.invalidSkipped > 0) {
         onShowToast('All notes from this export are already in Tonygists Keep.');
       }
     } catch (err: any) {
@@ -596,6 +680,115 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     } finally {
       importAbortRef.current = null;
       setImporting(false);
+    }
+  };
+
+  const handleRetryFailedAttachments = async (onlyIds?: Set<string>) => {
+    if (repairingAttachments || importing) return;
+    const recordsToRetry = loadFailedKeepAttachments(user.uid);
+    if (recordsToRetry.length === 0) {
+      setFailedRepairRecords([]);
+      onShowToast('No failed attachments left to repair.');
+      return;
+    }
+
+    const attController = new AbortController();
+    attachmentAbortRef.current = attController;
+    setRepairingAttachments(true);
+    setRepairStatus({
+      running: true,
+      total: onlyIds ? onlyIds.size : recordsToRetry.length,
+      completed: 0,
+      failed: 0,
+      remaining: onlyIds ? onlyIds.size : recordsToRetry.length,
+      progressPct: 0,
+      currentFilename: recordsToRetry[0]?.filename || '',
+      interrupted: false,
+    });
+
+    try {
+      const repairRes = await retryFailedKeepAttachments({
+        uid: user.uid,
+        existingNotes: notes,
+        parsedNotes,
+        onlyIds,
+        concurrency: 3,
+        signal: attController.signal,
+        onProgress: (st) => {
+          setRepairStatus(st);
+          if (st.items && st.items.length > 0) {
+            setAttachmentItems((prev) => {
+              if (prev.length === 0) return st.items!;
+              const byId = new Map(prev.map((item) => [item.id, item]));
+              for (const updated of st.items!) {
+                byId.set(updated.id, updated);
+              }
+              return Array.from(byId.values());
+            });
+          }
+        },
+        onRegisterFallback,
+      });
+
+      const remaining = repairRes.remainingRecords;
+      setFailedRepairRecords(remaining);
+      setImportResult((prev) => {
+        if (!prev) return prev;
+        const nextCompleted = Math.min(
+          prev.attachmentsTotal,
+          prev.attachmentsCompleted + repairRes.recovered
+        );
+        const nextFailed = Math.max(0, prev.attachmentsTotal - nextCompleted);
+        const updatedMap = new Map(prev.attachmentItems.map((it) => [it.id, it]));
+        for (const it of repairRes.items) {
+          updatedMap.set(it.id, it);
+        }
+        return {
+          ...prev,
+          attachmentsCompleted: nextCompleted,
+          attachmentsFailed: nextFailed,
+          attachmentItems: Array.from(updatedMap.values()),
+          failedAttachmentRecords: remaining,
+          errors: repairRes.errors.length > 0 ? repairRes.errors : remaining.length === 0 ? [] : prev.errors,
+        };
+      });
+
+      const histId = lastHistoryRecordIdRef.current;
+      if (histId && importResult) {
+        const nextCompleted = Math.min(
+          importResult.attachmentsTotal,
+          importResult.attachmentsCompleted + repairRes.recovered
+        );
+        const nextFailed = Math.max(0, importResult.attachmentsTotal - nextCompleted);
+        await api
+          .updateKeepImportHistory(histId, {
+            attachmentsTotal: importResult.attachmentsTotal,
+            attachmentsCompleted: nextCompleted,
+            attachmentsFailed: nextFailed,
+            status:
+              importResult.failedCount > 0 || nextFailed > 0 ? 'partial' : 'completed',
+          })
+          .catch(() => {});
+        loadImportHistory();
+        onHistoryUpdated?.();
+      }
+
+      if (repairRes.recovered > 0 && repairRes.failed === 0) {
+        onShowToast(
+          `Successfully repaired ${repairRes.recovered} attachment${repairRes.recovered === 1 ? '' : 's'} without duplicates!`
+        );
+      } else if (repairRes.recovered > 0) {
+        onShowToast(
+          `Recovered ${repairRes.recovered} attachment${repairRes.recovered === 1 ? '' : 's'}; ${repairRes.failed} still need attention.`
+        );
+      } else {
+        onShowToast(
+          repairRes.errors[0] || 'Could not recover failed attachments. See details below.'
+        );
+      }
+    } finally {
+      attachmentAbortRef.current = null;
+      setRepairingAttachments(false);
     }
   };
 
@@ -657,6 +850,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const notesSavedCanBrowseEarly = Boolean(
     importing && importProgress?.phase === 'processing_attachments'
   );
+
+  if (!isOpen) return null;
 
   return (
     <div
@@ -754,6 +949,88 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {activeTab === 'import' ? (
             <>
+              {/* Persistent Failed Attachment Repair Banner (visible even across reloads/reopens) */}
+              {failedRepairRecords.length > 0 && !importing && !backgroundAttachmentStatus?.running && (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/35 p-3.5 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-semibold text-amber-950 dark:text-amber-100">
+                          {failedRepairRecords.length} attachment{failedRepairRecords.length === 1 ? '' : 's'} failed to save during import
+                        </div>
+                        <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                          Retry failed attachments directly onto their existing notes without creating duplicate notes or duplicate files.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowFailedRepairDetails((v) => !v)}
+                        className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold text-[11px] hover:bg-amber-100/70 dark:hover:bg-amber-900/40"
+                      >
+                        {showFailedRepairDetails ? 'Hide List' : 'View Failed'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={repairingAttachments}
+                        onClick={() => handleRetryFailedAttachments()}
+                        className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 shadow-xs disabled:opacity-60"
+                      >
+                        {repairingAttachments ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {repairingAttachments
+                            ? `Repairing (${repairStatus?.completed ?? 0}/${repairStatus?.total ?? failedRepairRecords.length})...`
+                            : `Retry Failed Attachments (${failedRepairRecords.length})`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {repairingAttachments && repairStatus && (
+                    <div className="space-y-1 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-amber-900 dark:text-amber-200 tabular-nums">
+                        <span className="truncate">
+                          Repairing {repairStatus.currentFilename || 'attachments'} ({repairStatus.completed} uploaded · {repairStatus.failed} failed · {repairStatus.remaining} pending)
+                        </span>
+                        <span className="font-semibold">{repairStatus.progressPct}%</span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-amber-200 dark:bg-amber-900/60 overflow-hidden">
+                        <div
+                          className="h-full bg-amber-600 transition-all duration-150"
+                          style={{ width: `${repairStatus.progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {showFailedRepairDetails && (
+                    <div className="rounded-lg bg-white/85 dark:bg-slate-900/80 border border-amber-200 dark:border-amber-900/60 divide-y divide-slate-100 dark:divide-slate-800 max-h-40 overflow-y-auto">
+                      {failedRepairRecords.map((rec) => (
+                        <div key={rec.id} className="p-2 text-[11px] flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {rec.filename} <span className="font-normal text-slate-500">on "{rec.noteTitle}"</span>
+                            </div>
+                            <div className="text-red-600 dark:text-red-400 break-words">
+                              {rec.lastError}
+                            </div>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 text-[10px] font-semibold shrink-0">
+                            Failed ({rec.attempts}/3)
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Source Switcher */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
@@ -1462,11 +1739,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         </span>
                       </div>
 
-                      {/* Track 1: Concurrent Notes Batch Import */}
+                      {/* Track 1: Notes Import */}
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
                           <span>
-                            Notes processed ({importProgress.completedEligible}/
+                            Notes Import ({importProgress.completedEligible}/
                             {importProgress.totalEligible} eligible)
                           </span>
                           <span>{importProgress.notesProgressPct}%</span>
@@ -1479,6 +1756,25 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         </div>
                       </div>
 
+                      {/* Track 2: Attachment Uploads (if any discovered) */}
+                      {importProgress.attachmentsTotal > 0 && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                            <span>
+                              Attachment Uploads ({importProgress.attachmentsCompleted}/
+                              {importProgress.attachmentsTotal} queued)
+                            </span>
+                            <span>{importProgress.attachmentsProgressPct}%</span>
+                          </div>
+                          <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-purple-600 transition-all duration-150"
+                              style={{ width: `${importProgress.attachmentsProgressPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
                       {/* Reconciled Live Counters Grid */}
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums pt-0.5">
                         <div>Discovered: {importProgress.totalDiscovered}</div>
@@ -1490,7 +1786,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             ? ` (+${importProgress.updatedCount} upd)`
                             : ''}
                         </div>
-                        <div>Skipped: {importProgress.skippedDuplicates}</div>
+                        <div>
+                          Skipped:{' '}
+                          {importProgress.skippedDuplicates + importProgress.invalidSkipped}
+                        </div>
                         <div>
                           Failed:{' '}
                           <span
@@ -1511,220 +1810,439 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                   )}
 
-                  {/* Import Completion / Paused Summary */}
-                  {importResult && !importing && (
-                    <div
-                      className={`rounded-xl border p-4 space-y-3.5 ${
-                        importResult.interrupted
-                          ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30'
-                          : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2.5">
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          {importResult.interrupted ? (
-                            <PauseCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                          ) : (
-                            <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                          )}
-                          <div className="space-y-1 min-w-0">
-                            <h4 className="text-sm font-bold tracking-wide text-slate-900 dark:text-slate-100">
-                              {importResult.interrupted
-                                ? 'Import paused safely. Your imported notes have been saved.'
-                                : 'GOOGLE KEEP IMPORT COMPLETED'}
-                            </h4>
-                            <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                              {importResult.interrupted
-                                ? 'Resume anytime without creating duplicate notes.'
-                                : `Finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · 100% progress`}
-                              {importResult.stalledRecoveries > 0
-                                ? ` · ${importResult.stalledRecoveries} stalled task${importResult.stalledRecoveries === 1 ? '' : 's'} auto-recovered`
-                                : ''}
-                            </p>
-                          </div>
-                        </div>
-                        {!importResult.interrupted && (
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-xs font-bold tabular-nums shrink-0">
-                            100%
-                          </span>
-                        )}
-                      </div>
+                  {/* Import Completion / Warning / Paused Summary */}
+                  {importResult && !importing && (() => {
+                    const attRunning = Boolean(backgroundAttachmentStatus?.running);
+                    const totalAtt = importResult.attachmentsTotal;
+                    const completedAtt = attRunning
+                      ? backgroundAttachmentStatus?.completed ?? importResult.attachmentsCompleted
+                      : importResult.attachmentsCompleted;
+                    const failedAtt = attRunning
+                      ? backgroundAttachmentStatus?.failed ?? importResult.attachmentsFailed
+                      : importResult.attachmentsFailed;
+                    const pendingAtt = Math.max(0, totalAtt - completedAtt - failedAtt);
+                    const attPct =
+                      totalAtt === 0
+                        ? 100
+                        : attRunning
+                          ? backgroundAttachmentStatus?.progressPct ?? 0
+                          : Math.round((completedAtt / totalAtt) * 100);
+                    const hasNoteFailures = importResult.failedCount > 0;
+                    const hasAttachmentFailures = failedAtt > 0;
+                    const hasWarnings = hasNoteFailures || hasAttachmentFailures;
+                    const isFullyCompleted =
+                      !importResult.interrupted && !attRunning && !hasWarnings;
+                    const totalSkipped =
+                      importResult.skippedDuplicates + importResult.invalidSkipped;
+                    const notesTotalProcessed =
+                      importResult.importedCount + importResult.updatedCount;
+                    const notesDenominator = Math.max(1, importResult.totalEligible);
+                    const notesPct =
+                      importResult.totalEligible === 0
+                        ? 100
+                        : Math.round((notesTotalProcessed / notesDenominator) * 100);
 
-                      {/* Background Attachments Banner (non-blocking after 100% notes completion) */}
-                      {importResult.attachmentsTotal > 0 && (
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5 space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium tabular-nums">
-                            <span className="inline-flex items-center gap-1.5 text-purple-700 dark:text-purple-300">
-                              {backgroundAttachmentStatus?.running ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                              ) : (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                              )}
-                              <span>
-                                {backgroundAttachmentStatus?.running
-                                  ? `Attachments: Processing in background (${backgroundAttachmentStatus.completed + backgroundAttachmentStatus.failed}/${backgroundAttachmentStatus.total})`
-                                  : `Attachments completed (${importResult.attachmentsCompleted}/${importResult.attachmentsTotal})`}
-                                {importResult.attachmentsFailed > 0
-                                  ? ` · ${importResult.attachmentsFailed} failed`
+                    return (
+                      <div
+                        className={`rounded-xl border p-4 space-y-3.5 ${
+                          importResult.interrupted || hasWarnings
+                            ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30'
+                            : attRunning
+                              ? 'border-purple-200 dark:border-purple-900/60 bg-purple-50/60 dark:bg-purple-950/25'
+                              : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            {importResult.interrupted ? (
+                              <PauseCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                            ) : attRunning ? (
+                              <Loader2 className="w-5 h-5 text-purple-600 dark:text-purple-400 animate-spin shrink-0 mt-0.5" />
+                            ) : hasWarnings ? (
+                              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                            )}
+                            <div className="space-y-1 min-w-0">
+                              <h4 className="text-sm font-bold tracking-wide text-slate-900 dark:text-slate-100">
+                                {importResult.interrupted
+                                  ? 'Import paused safely. Your imported notes have been saved.'
+                                  : attRunning
+                                    ? 'NOTES SAVED · UPLOADING ATTACHMENTS...'
+                                    : hasWarnings
+                                      ? 'IMPORT COMPLETED WITH WARNINGS'
+                                      : 'GOOGLE KEEP IMPORT COMPLETED'}
+                              </h4>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                                {importResult.interrupted
+                                  ? 'Resume anytime without creating duplicate notes.'
+                                  : attRunning
+                                    ? `Notes finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · Saving ${totalAtt} attachment${totalAtt === 1 ? '' : 's'}...`
+                                    : hasWarnings
+                                      ? `Finished notes in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · ${failedAtt > 0 ? `${failedAtt} attachment${failedAtt === 1 ? '' : 's'} failed` : ''}${hasNoteFailures && failedAtt > 0 ? ' · ' : ''}${hasNoteFailures ? `${importResult.failedCount} note${importResult.failedCount === 1 ? '' : 's'} failed` : ''}`
+                                      : `Finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · 100% completed`}
+                                {importResult.stalledRecoveries > 0
+                                  ? ` · ${importResult.stalledRecoveries} stalled task${importResult.stalledRecoveries === 1 ? '' : 's'} auto-recovered`
                                   : ''}
-                              </span>
-                            </span>
-                            <span className="font-semibold">
-                              {backgroundAttachmentStatus?.running
-                                ? `${backgroundAttachmentStatus.progressPct}%`
-                                : '100%'}
-                            </span>
+                              </p>
+                            </div>
                           </div>
-                          {backgroundAttachmentStatus?.running && (
+                          {!importResult.interrupted && (
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-white text-xs font-bold tabular-nums shrink-0 ${
+                                isFullyCompleted
+                                  ? 'bg-emerald-600'
+                                  : attRunning
+                                    ? 'bg-purple-600'
+                                    : 'bg-amber-600'
+                              }`}
+                            >
+                              {attRunning
+                                ? `${attPct}% att.`
+                                : hasWarnings
+                                  ? totalAtt > 0
+                                    ? `${completedAtt}/${totalAtt} att.`
+                                    : 'Partial'
+                                  : '100%'}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Separate Progress Tracks: Notes Import vs Attachment Uploads */}
+                        <div className="rounded-lg bg-white/85 dark:bg-slate-900/75 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5 space-y-2.5">
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px] font-medium tabular-nums">
+                              <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
+                                {hasNoteFailures ? (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                ) : (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                )}
+                                <span>
+                                  Notes Import: {importResult.importedCount} imported
+                                  {importResult.updatedCount > 0 ? `, ${importResult.updatedCount} updated` : ''}
+                                  {hasNoteFailures ? `, ${importResult.failedCount} failed` : ''}
+                                </span>
+                              </span>
+                              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                {notesPct}%
+                              </span>
+                            </div>
                             <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                               <div
-                                className="h-full bg-purple-600 transition-all duration-150"
-                                style={{ width: `${backgroundAttachmentStatus.progressPct}%` }}
+                                className={`h-full transition-all duration-150 ${
+                                  hasNoteFailures ? 'bg-amber-500' : 'bg-emerald-600'
+                                }`}
+                                style={{ width: `${notesPct}%` }}
                               />
                             </div>
-                          )}
-                        </div>
-                      )}
+                          </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs tabular-nums">
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Discovered</div>
-                          <div className="font-bold text-sm">{importResult.totalDiscovered}</div>
-                        </div>
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Already imported</div>
-                          <div className="font-bold text-sm">{importResult.alreadyImportedCount}</div>
-                        </div>
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                            Successfully imported
-                          </div>
-                          <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
-                            {importResult.importedCount}
-                            {importResult.updatedCount > 0
-                              ? ` (+${importResult.updatedCount} upd)`
-                              : ''}
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Skipped</div>
-                          <div className="font-bold text-sm">{importResult.skippedDuplicates}</div>
-                        </div>
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Failed</div>
-                          <div
-                            className={`font-bold text-sm ${
-                              importResult.failedCount > 0 ? 'text-red-600 dark:text-red-400' : ''
-                            }`}
-                          >
-                            {importResult.failedCount}
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">Remaining</div>
-                          <div className="font-bold text-sm">
-                            {importResult.remainingExternalIds.length}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={onClose}
-                          className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-                        >
-                          View My Notes
-                        </button>
-                        {importResult.failedExternalIds.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              executeImportRun({
-                                onlyExternalIds: new Set(importResult.failedExternalIds),
-                              })
-                            }
-                            className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
-                          >
-                            Retry Failed Notes ({importResult.failedExternalIds.length})
-                          </button>
-                        )}
-                        {importResult.remainingExternalIds.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              executeImportRun({
-                                onlyExternalIds: new Set(importResult.remainingExternalIds),
-                              })
-                            }
-                            className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
-                          >
-                            Resume Remaining ({importResult.remainingExternalIds.length})
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setShowImportDetails((v) => !v)}
-                          className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
-                        >
-                          {showImportDetails ? 'Hide Details' : 'View Import Details'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onClose}
-                          className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 ml-auto"
-                        >
-                          Close
-                        </button>
-                      </div>
-
-                      {showImportDetails && (
-                        <div className="rounded-lg bg-white/90 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 p-3 space-y-2 text-[11px]">
-                          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-700 dark:text-slate-200">
-                            <span>Import Details &amp; Activity Log</span>
-                            <span className="tabular-nums text-slate-500">
-                              Eligible: {importResult.totalEligible} · Intra-batch duplicates:{' '}
-                              {importResult.intraBatchSkipped} · Invalid/empty:{' '}
-                              {importResult.invalidSkipped}
-                            </span>
-                          </div>
-                          {importResult.importLogs.length > 0 && (
-                            <div className="max-h-36 overflow-y-auto space-y-1 divide-y divide-slate-100 dark:divide-slate-800/70">
-                              {importResult.importLogs.slice(-25).map((entry, idx) => (
-                                <div key={`${entry.timestamp}-${idx}`} className="pt-1 flex items-start gap-2">
-                                  <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
-                                    {new Date(entry.timestamp).toLocaleTimeString()}
+                          {totalAtt > 0 && (
+                            <div className="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-800">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium tabular-nums">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 ${
+                                    attRunning
+                                      ? 'text-purple-700 dark:text-purple-300'
+                                      : hasAttachmentFailures
+                                        ? 'text-amber-800 dark:text-amber-300'
+                                        : 'text-emerald-700 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  {attRunning ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                  ) : hasAttachmentFailures ? (
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                  ) : (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  )}
+                                  <span>
+                                    Attachments: {completedAtt}/{totalAtt} uploaded
+                                    {failedAtt > 0 ? ` · ${failedAtt} failed` : ''}
+                                    {pendingAtt > 0 ? ` · ${pendingAtt} pending` : ''}
                                   </span>
-                                  <span
-                                    className={`font-semibold shrink-0 ${
-                                      entry.level === 'error'
-                                        ? 'text-red-600 dark:text-red-400'
-                                        : entry.level === 'warning'
-                                          ? 'text-amber-600 dark:text-amber-400'
-                                          : entry.level === 'success'
-                                            ? 'text-emerald-600 dark:text-emerald-400'
-                                            : 'text-slate-600 dark:text-slate-300'
-                                    }`}
-                                  >
-                                    [{entry.stage}]
-                                  </span>
-                                  <span className="text-slate-600 dark:text-slate-300 break-words">
-                                    {entry.message}
-                                  </span>
+                                </span>
+                                <span
+                                  className={`font-semibold ${
+                                    hasAttachmentFailures
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : ''
+                                  }`}
+                                >
+                                  {attPct}%
+                                </span>
+                              </div>
+                              <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden flex">
+                                <div
+                                  className={`h-full transition-all duration-150 ${
+                                    attRunning ? 'bg-purple-600' : 'bg-emerald-600'
+                                  }`}
+                                  style={{
+                                    width: `${totalAtt > 0 ? Math.round((completedAtt / totalAtt) * 100) : 0}%`,
+                                  }}
+                                />
+                                {failedAtt > 0 && (
+                                  <div
+                                    className="h-full bg-red-500 transition-all duration-150"
+                                    style={{
+                                      width: `${Math.round((failedAtt / totalAtt) * 100)}%`,
+                                    }}
+                                  />
+                                )}
+                              </div>
+                              {repairingAttachments && repairStatus && (
+                                <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                                  Repairing failed attachments ({repairStatus.completed}/{repairStatus.total})...
                                 </div>
-                              ))}
+                              )}
                             </div>
                           )}
                         </div>
-                      )}
 
-                      {importResult.errors.length > 0 && !showImportDetails && (
-                        <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                          Notes/attachments with warnings: {importResult.errors.slice(0, 3).join(' · ')}
-                        </p>
-                      )}
-                    </div>
-                  )}
+                        {/* Reconciled Counters Grid */}
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs tabular-nums">
+                          <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                            <div className="text-[11px] text-slate-500">Discovered</div>
+                            <div className="font-bold text-sm">{importResult.totalDiscovered}</div>
+                          </div>
+                          <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                            <div className="text-[11px] text-slate-500">Already imported</div>
+                            <div className="font-bold text-sm">{importResult.alreadyImportedCount}</div>
+                          </div>
+                          <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                              Successfully imported
+                            </div>
+                            <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
+                              {importResult.importedCount}
+                              {importResult.updatedCount > 0
+                                ? ` (+${importResult.updatedCount} upd)`
+                                : ''}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                            <div className="text-[11px] text-slate-500">
+                              Skipped
+                              {importResult.invalidSkipped > 0 || importResult.intraBatchSkipped > 0
+                                ? ` (${importResult.alreadyImportedCount} dup, ${importResult.invalidSkipped + importResult.intraBatchSkipped} empty/intra)`
+                                : ''}
+                            </div>
+                            <div className="font-bold text-sm">{totalSkipped}</div>
+                          </div>
+                          <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                            <div className="text-[11px] text-slate-500">Failed</div>
+                            <div
+                              className={`font-bold text-sm ${
+                                importResult.failedCount > 0 || failedAtt > 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : ''
+                              }`}
+                            >
+                              {importResult.failedCount} notes
+                              {totalAtt > 0 ? ` · ${failedAtt} att.` : ''}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
+                            <div className="text-[11px] text-slate-500">Remaining</div>
+                            <div className="font-bold text-sm">
+                              {importResult.remainingExternalIds.length}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={onClose}
+                            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                          >
+                            View My Notes
+                          </button>
+                          {(failedRepairRecords.length > 0 || failedAtt > 0) && !attRunning && (
+                            <button
+                              type="button"
+                              disabled={repairingAttachments}
+                              onClick={() => handleRetryFailedAttachments()}
+                              className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                            >
+                              {repairingAttachments ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                Retry Failed Attachments ({Math.max(failedRepairRecords.length, failedAtt)})
+                              </span>
+                            </button>
+                          )}
+                          {importResult.failedExternalIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                executeImportRun({
+                                  onlyExternalIds: new Set(importResult.failedExternalIds),
+                                })
+                              }
+                              className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+                            >
+                              Retry Failed Notes ({importResult.failedExternalIds.length})
+                            </button>
+                          )}
+                          {importResult.remainingExternalIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                executeImportRun({
+                                  onlyExternalIds: new Set(importResult.remainingExternalIds),
+                                })
+                              }
+                              className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
+                            >
+                              Resume Remaining ({importResult.remainingExternalIds.length})
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setShowImportDetails((v) => !v)}
+                            className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold"
+                          >
+                            {showImportDetails ? 'Hide Details' : 'View Import Details'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onClose}
+                            className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 ml-auto"
+                          >
+                            Close
+                          </button>
+                        </div>
+
+                        {showImportDetails && (
+                          <div className="rounded-lg bg-white/95 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-800 p-3 space-y-3 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                              <span>Import Details &amp; Attachment Diagnostics</span>
+                              <span className="tabular-nums text-slate-500">
+                                Eligible: {importResult.totalEligible} · Intra-batch dup:{' '}
+                                {importResult.intraBatchSkipped} · Invalid/empty:{' '}
+                                {importResult.invalidSkipped}
+                              </span>
+                            </div>
+
+                            {/* Per-attachment status breakdown */}
+                            {attachmentItems.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                  <span>
+                                    Attachments ({completedAtt} uploaded · {failedAtt} failed · {pendingAtt} pending)
+                                  </span>
+                                  {failedRepairRecords.length > 0 && !attRunning && (
+                                    <button
+                                      type="button"
+                                      disabled={repairingAttachments}
+                                      onClick={() => handleRetryFailedAttachments()}
+                                      className="text-amber-700 dark:text-amber-300 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                                    >
+                                      <RefreshCw className={`w-3 h-3 ${repairingAttachments ? 'animate-spin' : ''}`} />
+                                      <span>Retry Failed</span>
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-100 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                                  {attachmentItems.map((att) => (
+                                    <div key={att.id} className="p-2 flex items-start justify-between gap-2">
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          {att.kind === 'audio' ? (
+                                            <Mic className="w-3 h-3 text-purple-500 shrink-0" />
+                                          ) : (
+                                            <ImageIcon className="w-3 h-3 text-orange-500 shrink-0" />
+                                          )}
+                                          <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                            {att.filename}
+                                          </span>
+                                          <span className="text-slate-400 truncate">
+                                            · {att.noteTitle}
+                                          </span>
+                                        </div>
+                                        {att.error && (
+                                          <div className="text-red-600 dark:text-red-400 break-words">
+                                            {att.error}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 capitalize ${
+                                          att.status === 'uploaded'
+                                            ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                            : att.status === 'failed'
+                                              ? 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                              : att.status === 'retrying'
+                                                ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                                : att.status === 'uploading'
+                                                  ? 'bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300'
+                                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        {att.status === 'retrying'
+                                          ? `Retrying (${att.attempts}/${att.maxAttempts})`
+                                          : att.status === 'failed'
+                                            ? `Failed (${att.attempts}/${att.maxAttempts})`
+                                            : att.status}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {importResult.importLogs.length > 0 && (
+                              <div className="max-h-36 overflow-y-auto space-y-1 divide-y divide-slate-100 dark:divide-slate-800/70">
+                                {importResult.importLogs.slice(-25).map((entry, idx) => (
+                                  <div key={`${entry.timestamp}-${idx}`} className="pt-1 flex items-start gap-2">
+                                    <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                                      {new Date(entry.timestamp).toLocaleTimeString()}
+                                    </span>
+                                    <span
+                                      className={`font-semibold shrink-0 ${
+                                        entry.level === 'error'
+                                          ? 'text-red-600 dark:text-red-400'
+                                          : entry.level === 'warning'
+                                            ? 'text-amber-600 dark:text-amber-400'
+                                            : entry.level === 'success'
+                                              ? 'text-emerald-600 dark:text-emerald-400'
+                                              : 'text-slate-600 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      [{entry.stage}]
+                                    </span>
+                                    <span className="text-slate-600 dark:text-slate-300 break-words">
+                                      {entry.message}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {importResult.errors.length > 0 && !showImportDetails && (
+                          <div className="rounded-lg bg-amber-100/70 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/50 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 space-y-1">
+                            <div className="font-semibold">
+                              Attachment / Note Warnings ({importResult.errors.length})
+                            </div>
+                            <ul className="list-disc pl-4 space-y-0.5">
+                              {importResult.errors.slice(0, 3).map((errText, idx) => (
+                                <li key={idx} className="break-words">
+                                  {errText}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </section>
               )}
             </>
@@ -1934,6 +2452,20 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         <span>Imported: {item.importedCount}</span>
                         {item.updatedCount > 0 && <span>Updated: {item.updatedCount}</span>}
                         <span>Skipped: {item.skippedDuplicates}</span>
+                        {(item.attachmentsTotal || 0) > 0 && (
+                          <span
+                            className={
+                              (item.attachmentsFailed || 0) > 0
+                                ? 'text-amber-700 dark:text-amber-300 font-medium'
+                                : ''
+                            }
+                          >
+                            Attachments: {item.attachmentsCompleted ?? 0}/{item.attachmentsTotal}
+                            {(item.attachmentsFailed || 0) > 0
+                              ? ` (${item.attachmentsFailed} failed)`
+                              : ''}
+                          </span>
+                        )}
                         {item.failedCount > 0 && (
                           <span className="text-red-600 dark:text-red-400">
                             Failed: {item.failedCount}
