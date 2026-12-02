@@ -98,8 +98,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenDeleteAllNotes,
   historyRefreshKey = 0,
 }) => {
-  if (!isOpen) return null;
-
   const [keepAuthState, setKeepAuthState] = useState(() => getCachedGoogleKeepAuth(user.uid));
   const [keepAuthBusy, setKeepAuthBusy] = useState(false);
   const [keepNotice, setKeepNotice] = useState<string | null>(null);
@@ -211,6 +209,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const latestHasFailuresOrInterruption = Boolean(
     latestImport && (latestImport.failedCount > 0 || latestImport.status === 'interrupted')
   );
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">

@@ -36,6 +36,7 @@ function initFirestoreDb(databaseId?: string): Firestore {
     return initializeFirestore(
       app,
       {
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -55,7 +56,10 @@ export const db = androidDb;
 // Validate Firestore connectivity on boot (non-blocking)
 async function testFirestoreConnection() {
   try {
-    await getDocFromServer(doc(androidDb, 'test', 'connection'));
+    await Promise.allSettled([
+      getDocFromServer(doc(androidDb, 'test', 'connection')),
+      getDocFromServer(doc(defaultDb, 'test', 'connection')),
+    ]);
   } catch {
     // Non-blocking connectivity check
   }

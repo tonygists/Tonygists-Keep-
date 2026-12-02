@@ -80,6 +80,44 @@ export function getLocalNoteTombstones(uid: string): Record<string, NoteTombston
   return {};
 }
 
+export function removeLocalNoteTombstones(uid: string, noteIds: string[]): void {
+  if (noteIds.length === 0) return;
+  const map = { ...getLocalNoteTombstones(uid) };
+  let changed = false;
+  for (const id of noteIds) {
+    if (id && map[id]) {
+      delete map[id];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  memoryNoteTombstones.set(uid, map);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`tgk_note_tombs_${uid}`, JSON.stringify(map));
+    }
+  } catch {}
+}
+
+export function removeLocalKeepTombstones(uid: string, externalKeepIds: string[]): void {
+  if (externalKeepIds.length === 0) return;
+  const map = { ...getLocalKeepTombstones(uid) };
+  let changed = false;
+  for (const extId of externalKeepIds) {
+    if (extId && map[extId]) {
+      delete map[extId];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  memoryKeepTombstones.set(uid, map);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`tgk_keep_tombs_${uid}`, JSON.stringify(map));
+    }
+  } catch {}
+}
+
 export function recordLocalKeepTombstone(uid: string, tomb: KeepTombstone): void {
   let map = memoryKeepTombstones.get(uid);
   if (!map) {
