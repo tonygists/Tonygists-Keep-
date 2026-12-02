@@ -82,6 +82,24 @@ export interface CleanupAuditResult {
   failures: Array<{ r2ObjectKey: string; error: string }>;
 }
 
+export type SyncStatusState = 'synced' | 'saving' | 'offline' | 'error';
+
+export interface NoteTombstone {
+  noteId: string;
+  userId: string;
+  deletedAt: number;
+  deletedByPlatform: 'android' | 'web';
+  externalKeepId?: string;
+  noteUpdatedAt?: number;
+}
+
+export interface KeepTombstone {
+  externalKeepId: string;
+  noteId: string;
+  userId: string;
+  deletedAt: number;
+}
+
 /**
  * Mirrors com.example.model.Note in the Tonygists Keep Android application.
  */
@@ -92,9 +110,13 @@ export interface Note {
   content: string;
   color: string; // Hex color e.g. "#FFFFFF", "#F28B82"
   isPinned: boolean;
+  isStarred?: boolean;
   isArchived: boolean;
   isInTrash: boolean;
   trashDeletedAt: number | null; // epoch ms (converted from Firestore Timestamp)
+  deletedAt?: number | null;
+  isPermanentlyDeleted?: boolean;
+  syncVersion?: number;
   labels: string[];
   checklist: ChecklistItem[];
   imageUris: string[];

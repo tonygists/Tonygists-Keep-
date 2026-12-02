@@ -388,7 +388,7 @@ export default function App() {
     const unsubKeepTombstones = subscribeToKeepTombstones(
       fbUser.uid,
       (tombstones) => {
-        setDeletedKeepIds(new Set(tombstones.map((t) => t.externalKeepId)));
+        setDeletedKeepIds(tombstones);
       }
     );
 
