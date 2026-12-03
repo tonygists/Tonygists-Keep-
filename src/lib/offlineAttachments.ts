@@ -25,6 +25,18 @@ function openPendingDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('IndexedDB open timed out'));
+    }, 3_000);
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -37,8 +49,11 @@ function openPendingDb(): Promise<IDBDatabase> {
         repairStore.createIndex('by_uid', 'uid', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open pending uploads IndexedDB'));
+    req.onsuccess = () => done(() => resolve(req.result));
+    req.onerror = () =>
+      done(() => reject(req.error || new Error('Failed to open pending uploads IndexedDB')));
+    req.onblocked = () =>
+      done(() => reject(new Error('IndexedDB open blocked by another tab')));
   });
 }
 

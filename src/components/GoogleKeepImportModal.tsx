@@ -38,6 +38,7 @@ import {
   revokeAndDisconnectGoogleKeep,
   saveKeepImportCheckpoint,
   type GoogleKeepAuthResult,
+  type KeepBackgroundAttachmentsResult,
   type KeepBackgroundAttachmentsStatus,
   type KeepImportProgress,
   type KeepImportResult,
@@ -550,11 +551,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       notesProgressPct: 0,
       attachmentsProgressPct: 0,
       progressPct: 0,
-      concurrency: 8,
+      concurrency: 2,
       stageStatus: 'Scanning eligible notes',
       currentStage: 'Scanning eligible notes...',
-      currentTitle: 'Preparing 8-worker queue...',
+      currentTitle: 'Preparing batch import queue...',
     });
+
+    const settledBgAttBox: { current: KeepBackgroundAttachmentsResult | null } = { current: null };
 
     try {
       const result = await importParsedKeepNotes({
@@ -567,8 +570,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         respectDeletedTombstones: !shouldRecoverDeleted,
         onlyExternalIds: runOpts?.onlyExternalIds,
         skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
-        concurrency: 8,
-        batchSize: 5,
+        concurrency: 2,
+        batchSize: 25,
         attachmentConcurrency: 3,
         signal: controller.signal,
         attachmentSignal: attController.signal,
@@ -585,6 +588,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
           }
         },
         onAttachmentsComplete: (bgResult) => {
+          settledBgAttBox.current = bgResult;
           setBackgroundAttachmentStatus({
             running: false,
             total: bgResult.total,
@@ -662,23 +666,42 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         await onAddLabels(missingLabels).catch(() => {});
       }
 
-      setImportResult(result);
-      if (result.savedNotes && result.savedNotes.length > 0) {
-        onNotesImported?.(result.savedNotes);
+      const settledBgAttResult = settledBgAttBox.current;
+      const finalResultSnapshot = settledBgAttResult
+        ? {
+            ...result,
+            attachmentsCompleted: settledBgAttResult.completed,
+            attachmentsFailed: settledBgAttResult.failed,
+            attachmentsInBackground: false,
+            failedAttachmentExternalIds: settledBgAttResult.failedAttachmentExternalIds,
+            attachmentItems: settledBgAttResult.items,
+            failedAttachmentRecords: settledBgAttResult.failedRecords,
+            errors:
+              settledBgAttResult.errors.length > 0
+                ? [...result.errors, ...settledBgAttResult.errors]
+                : result.errors,
+          }
+        : result;
+
+      setImportResult(finalResultSnapshot);
+      if (finalResultSnapshot.savedNotes && finalResultSnapshot.savedNotes.length > 0) {
+        onNotesImported?.(finalResultSnapshot.savedNotes);
       }
-      if (result.attachmentItems.length > 0) {
-        setAttachmentItems(result.attachmentItems);
+      if (finalResultSnapshot.attachmentItems.length > 0) {
+        setAttachmentItems(finalResultSnapshot.attachmentItems);
       }
 
       const usedMethod =
         parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
-      const status: 'completed' | 'interrupted' | 'partial' | 'failed' = result.interrupted
-        ? 'interrupted'
-        : result.failedCount > 0 && result.importedCount + result.updatedCount === 0
-          ? 'failed'
-          : result.failedCount > 0 || result.attachmentsFailed > 0
-            ? 'partial'
-            : 'completed';
+      const status: 'completed' | 'interrupted' | 'partial' | 'failed' =
+        finalResultSnapshot.interrupted
+          ? 'interrupted'
+          : finalResultSnapshot.failedCount > 0 &&
+              finalResultSnapshot.importedCount + finalResultSnapshot.updatedCount === 0
+            ? 'failed'
+            : finalResultSnapshot.failedCount > 0 || finalResultSnapshot.attachmentsFailed > 0
+              ? 'partial'
+              : 'completed';
 
       try {
         const histRes = await api.recordKeepImportHistory({
@@ -690,18 +713,42 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
               ? `Keep API (${connectedEmail || user.email})`
               : selectedTakeoutLabel || 'Takeout archive',
           reimportMode: activeMode,
-          totalFound: result.totalDiscovered,
-          importedCount: result.importedCount,
-          updatedCount: result.updatedCount,
-          skippedDuplicates: result.skippedDuplicates + result.invalidSkipped,
-          failedCount: result.failedCount,
-          attachmentsTotal: result.attachmentsTotal,
-          attachmentsCompleted: result.attachmentsCompleted,
-          attachmentsFailed: result.attachmentsFailed,
-          status,
+          totalFound: finalResultSnapshot.totalDiscovered,
+          importedCount: finalResultSnapshot.importedCount,
+          updatedCount: finalResultSnapshot.updatedCount,
+          skippedDuplicates:
+            finalResultSnapshot.skippedDuplicates + finalResultSnapshot.invalidSkipped,
+          failedCount: finalResultSnapshot.failedCount,
+          attachmentsTotal: finalResultSnapshot.attachmentsTotal,
+          attachmentsCompleted:
+            settledBgAttResult?.completed ?? finalResultSnapshot.attachmentsCompleted,
+          attachmentsFailed:
+            settledBgAttResult?.failed ?? finalResultSnapshot.attachmentsFailed,
+          status: settledBgAttResult
+            ? settledBgAttResult.interrupted ||
+              settledBgAttResult.failed > 0 ||
+              finalResultSnapshot.failedCount > 0
+              ? 'partial'
+              : status
+            : status,
         });
         if (histRes?.record?.id) {
           lastHistoryRecordIdRef.current = histRes.record.id;
+          if (settledBgAttResult) {
+            api
+              .updateKeepImportHistory(histRes.record.id, {
+                attachmentsTotal: settledBgAttResult.total,
+                attachmentsCompleted: settledBgAttResult.completed,
+                attachmentsFailed: settledBgAttResult.failed,
+                status:
+                  settledBgAttResult.interrupted ||
+                  settledBgAttResult.failed > 0 ||
+                  finalResultSnapshot.failedCount > 0
+                    ? 'partial'
+                    : 'completed',
+              })
+              .catch(() => {});
+          }
         }
       } catch {
         // Non-blocking
@@ -2037,15 +2084,16 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
                   {/* Import Completion / Warning / Paused Summary */}
                   {importResult && !importing && (() => {
-                    const attRunning = Boolean(backgroundAttachmentStatus?.running);
                     const totalAtt = importResult.attachmentsTotal;
-                    const completedAtt = attRunning
-                      ? backgroundAttachmentStatus?.completed ?? importResult.attachmentsCompleted
-                      : importResult.attachmentsCompleted;
-                    const failedAtt = attRunning
-                      ? backgroundAttachmentStatus?.failed ?? importResult.attachmentsFailed
-                      : importResult.attachmentsFailed;
+                    const completedAtt =
+                      backgroundAttachmentStatus?.completed ?? importResult.attachmentsCompleted;
+                    const failedAtt =
+                      backgroundAttachmentStatus?.failed ?? importResult.attachmentsFailed;
                     const pendingAtt = Math.max(0, totalAtt - completedAtt - failedAtt);
+                    const rawRemainingAtt = backgroundAttachmentStatus?.remaining ?? pendingAtt;
+                    const attRunning = Boolean(
+                      backgroundAttachmentStatus?.running && rawRemainingAtt > 0 && pendingAtt > 0
+                    );
                     const attPct =
                       totalAtt === 0
                         ? 100
@@ -2409,6 +2457,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                               onClick={() =>
                                 executeImportRun({
                                   onlyExternalIds: new Set(importResult.failedExternalIds),
+                                  recoverDeletedOverride:
+                                    recoverDeleted ||
+                                    (importResult.restoredCount ?? 0) > 0 ||
+                                    (importResult.previouslyDeletedCount ?? 0) > 0,
                                 })
                               }
                               className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"

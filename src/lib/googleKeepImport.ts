@@ -2299,8 +2299,8 @@ export async function importParsedKeepNotes(options: {
     respectDeletedTombstones = true,
     onlyExternalIds,
     skipCompletedExternalIds,
-    concurrency = 8,
-    batchSize = 5,
+    concurrency = 2,
+    batchSize = 25,
     attachmentConcurrency = 3,
     timeouts,
     signal,
@@ -2318,15 +2318,15 @@ export async function importParsedKeepNotes(options: {
   const chunkBatchSize = Math.max(1, Math.min(25, Math.round(batchSize)));
   const mediaConcurrency = Math.max(1, Math.min(6, Math.round(attachmentConcurrency)));
 
-  const batchTaskTimeoutMs = timeouts?.batchTaskTimeoutMs ?? 18_000;
-  const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 14_000;
+  const batchTaskTimeoutMs = timeouts?.batchTaskTimeoutMs ?? 36_000;
+  const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 24_000;
   const innerBatchTimeoutMs =
-    batchTaskTimeoutMs >= 16_000 ? Math.floor(batchTaskTimeoutMs / 2) - 1_000 : batchTaskTimeoutMs;
+    batchTaskTimeoutMs >= 24_000 ? Math.floor(batchTaskTimeoutMs * 0.72) : batchTaskTimeoutMs;
   const innerNoteTimeoutMs =
-    noteTaskTimeoutMs >= 12_000 ? Math.floor(noteTaskTimeoutMs / 2) - 500 : noteTaskTimeoutMs;
-  const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 65_000;
+    noteTaskTimeoutMs >= 16_000 ? Math.floor(noteTaskTimeoutMs * 0.72) : noteTaskTimeoutMs;
+  const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 90_000;
   const watchdogIntervalMs = timeouts?.watchdogIntervalMs ?? 2_000;
-  const stallThresholdMs = timeouts?.stallThresholdMs ?? 15_000;
+  const stallThresholdMs = timeouts?.stallThresholdMs ?? 32_000;
   const retryBaseDelayMs = timeouts?.retryBaseDelayMs ?? 350;
 
   const persistBatch = adapters?.persistBatch || batchUpsertNotesInFirestore;
@@ -2423,6 +2423,7 @@ export async function importParsedKeepNotes(options: {
   const eligibleEntries: EligibleEntry[] = [];
   const savedNotes: Note[] = [];
   const errors: string[] = [];
+  const noteErrorByExtId = new Map<string, string>();
   let alreadyImportedCount = 0;
   let previouslyDeletedCount = 0;
   let intraBatchSkipped = 0;
@@ -2788,8 +2789,33 @@ export async function importParsedKeepNotes(options: {
     }
     const cleanReason = formatKeepAttachmentErrorMessage(reason);
     const msg = `"${entry.displayTitle}": ${cleanReason}`;
+    noteErrorByExtId.set(extId, msg);
     errors.push(msg);
     pushLog('error', 'Retrying note', msg, extId);
+  };
+
+  const promoteRescuedEntry = async (entry: EligibleEntry, now: number) => {
+    const extId = entry.item.externalKeepId;
+    const wasFailed = failedExternalIdsSet.has(extId);
+    if (wasFailed) {
+      failedExternalIdsSet.delete(extId);
+      failedCount = Math.max(0, failedCount - 1);
+      if (entry.willQueueAttachments) {
+        attachmentsTotal += entry.item.attachments.length;
+      }
+      const prevErrMsg = noteErrorByExtId.get(extId);
+      if (prevErrMsg) {
+        noteErrorByExtId.delete(extId);
+        const errIdx = errors.indexOf(prevErrMsg);
+        if (errIdx >= 0) errors.splice(errIdx, 1);
+      }
+    }
+    if (settledExternalIds.has(extId) && wasFailed) {
+      settledExternalIds.delete(extId);
+    }
+    if (!settledExternalIds.has(extId)) {
+      await recordNoteSuccess(entry, now);
+    }
   };
 
   const toBatchItem = (entry: EligibleEntry, now: number): BatchUpsertNoteItem => {
@@ -3091,48 +3117,93 @@ export async function importParsedKeepNotes(options: {
   // Reconcile any leftover un-settled items if aborted cleanly
   const interrupted = Boolean(signal?.aborted);
 
-  // Verify persisted documents against Firestore before claiming completion
-  if (!interrupted && savedNotes.length > 0 && verifyPersistedNotesFn) {
+  // Verify ALL eligible documents against Firestore so timed-out client writes that actually committed are promoted cleanly
+  if (!interrupted && eligibleEntries.length > 0 && verifyPersistedNotesFn) {
     emitProgress(
       'importing_notes',
       'Finalizing import',
-      `Verifying ${savedNotes.length} saved notes in Firestore...`,
+      `Verifying ${eligibleEntries.length} notes in Firestore...`,
       '',
       true
     );
     try {
-      let verification = await verifyPersistedNotesFn(
-        uid,
-        savedNotes.map((n) => n.id)
-      );
+      const allEligibleIds = eligibleEntries.map((e) => e.targetNoteId);
+      let verification = await verifyPersistedNotesFn(uid, allEligibleIds);
+
+      // Promote any note already confirmed in Firestore even if an earlier worker timed out
+      if (verification.verifiedIds.size > 0) {
+        const rescueNow = Date.now();
+        for (const entry of eligibleEntries) {
+          if (
+            verification.verifiedIds.has(entry.targetNoteId) &&
+            (failedExternalIdsSet.has(entry.item.externalKeepId) ||
+              !savedNotes.some((sn) => sn.id === entry.targetNoteId))
+          ) {
+            await promoteRescuedEntry(entry, rescueNow);
+          }
+        }
+      }
 
       if (verification.missingIds.length > 0) {
         const entryByTargetId = new Map(eligibleEntries.map((e) => [e.targetNoteId, e]));
+        const missingEntries = verification.missingIds
+          .map((id) => entryByTargetId.get(id))
+          .filter((e): e is EligibleEntry => Boolean(e));
+
         pushLog(
           'warning',
           'Finalizing import',
-          `${verification.missingIds.length} note${verification.missingIds.length === 1 ? '' : 's'} not confirmed on read-back; retrying write...`
+          `${missingEntries.length} note${missingEntries.length === 1 ? '' : 's'} not confirmed on read-back; retrying batch write...`
         );
-        for (const missingId of verification.missingIds) {
-          const entry = entryByTargetId.get(missingId);
-          if (!entry) continue;
+
+        for (let offset = 0; offset < missingEntries.length; offset += chunkBatchSize) {
+          const retrySlice = missingEntries.slice(offset, offset + chunkBatchSize);
           const retryNow = Date.now();
-          const singleItem = toBatchItem(entry, retryNow);
+          const batchPayload = retrySlice.map((entry) => toBatchItem(entry, retryNow));
+          let sliceTargetsToSingleRetry: EligibleEntry[] = [];
           try {
-            if (singleItem.mode === 'create') {
-              await persistSingleCreate(
-                uid,
-                { ...singleItem.data, id: singleItem.id },
-                innerNoteTimeoutMs
-              );
-            } else {
-              await persistSingleUpdate(uid, singleItem.id, singleItem.data, innerNoteTimeoutMs);
-            }
+            await withPromiseTimeout(
+              persistBatch(uid, batchPayload, innerBatchTimeoutMs),
+              batchTaskTimeoutMs,
+              `Verification batch retry (${retrySlice.length} notes)`
+            );
+            const sliceCheck = await verifyPersistedNotesFn(
+              uid,
+              retrySlice.map((e) => e.targetNoteId)
+            );
+            const stillMissing = new Set(sliceCheck.missingIds);
+            sliceTargetsToSingleRetry = retrySlice.filter((e) => stillMissing.has(e.targetNoteId));
           } catch {
-            // Re-verification will accurately demote unverified docs
+            sliceTargetsToSingleRetry = retrySlice;
+          }
+          for (const entry of sliceTargetsToSingleRetry) {
+            const singleItem = toBatchItem(entry, Date.now());
+            try {
+              if (singleItem.mode === 'create') {
+                await persistSingleCreate(
+                  uid,
+                  { ...singleItem.data, id: singleItem.id },
+                  innerNoteTimeoutMs
+                );
+              } else {
+                await persistSingleUpdate(uid, singleItem.id, singleItem.data, innerNoteTimeoutMs);
+              }
+            } catch {
+              // Re-verification below reconciles final truth
+            }
           }
         }
         verification = await verifyPersistedNotesFn(uid, verification.missingIds);
+
+        // Promote notes recovered by verification retry
+        if (verification.verifiedIds.size > 0) {
+          const postRetryNow = Date.now();
+          for (const entry of missingEntries) {
+            if (verification.verifiedIds.has(entry.targetNoteId)) {
+              await promoteRescuedEntry(entry, postRetryNow);
+            }
+          }
+        }
       }
 
       if (verification.missingIds.length > 0) {
@@ -3159,7 +3230,9 @@ export async function importParsedKeepNotes(options: {
             failedCount++;
             failedExternalIdsSet.add(extId);
             const reason = `Firestore verification failed for users/${uid}/notes/${sn.id}`;
-            errors.push(`"${entry?.displayTitle || sn.title || sn.id}": ${reason}`);
+            const msg = `"${entry?.displayTitle || sn.title || sn.id}": ${reason}`;
+            noteErrorByExtId.set(extId, msg);
+            errors.push(msg);
             pushLog('error', 'Finalizing import', reason, extId);
           }
         }
@@ -3272,20 +3345,21 @@ export async function importParsedKeepNotes(options: {
     const emitBgAttachmentStatus = (running: boolean, currentFilename: string) => {
       const handled = Math.min(attachmentsTotal, attachmentsCompleted + attachmentsFailed);
       const remaining = Math.max(0, attachmentsTotal - handled);
+      const effectiveRunning = Boolean(running && remaining > 0);
       const pct =
         attachmentsTotal === 0
           ? 100
-          : !running && remaining === 0
+          : !effectiveRunning && remaining === 0
             ? 100
             : Math.round((handled / attachmentsTotal) * 100);
       onAttachmentsProgress?.({
-        running,
+        running: effectiveRunning,
         total: attachmentsTotal,
         completed: attachmentsCompleted,
         failed: attachmentsFailed,
         remaining,
         progressPct: pct,
-        currentFilename,
+        currentFilename: effectiveRunning ? currentFilename : '',
         interrupted: Boolean(mediaSignal?.aborted),
         items: getAttachmentItemsSnapshot(),
       });
@@ -3324,7 +3398,8 @@ export async function importParsedKeepNotes(options: {
         loadFailedKeepAttachments(uid).map((rec) => [rec.id, rec])
       );
 
-      await runSelfRecoveringQueue<AttachmentTask>({
+      try {
+        await runSelfRecoveringQueue<AttachmentTask>({
         items: attachmentTasks,
         concurrency: mediaConcurrency,
         taskTimeoutMs: attachmentTaskTimeoutMs,
@@ -3462,9 +3537,15 @@ export async function importParsedKeepNotes(options: {
           pushLog('error', 'Importing attachments', fullMsg, task.externalKeepId);
           emitBgAttachmentStatus(true, task.attachment.filename);
         },
-      });
+        });
+      } catch (attQueueErr: any) {
+        const errMsg = formatKeepAttachmentErrorMessage(attQueueErr);
+        attachmentErrors.push(errMsg);
+        pushLog('error', 'Importing attachments', errMsg);
+      } finally {
+        await Promise.allSettled(Array.from(notePatchChain.values()));
+      }
 
-      await Promise.allSettled(Array.from(notePatchChain.values()));
       const finalItems = getAttachmentItemsSnapshot();
       const bgResult: KeepBackgroundAttachmentsResult = {
         total: attachmentsTotal,

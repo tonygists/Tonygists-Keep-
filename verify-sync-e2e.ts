@@ -2107,7 +2107,119 @@ async function runAllTests() {
   assert.equal(verifyRes.failedCount, 1, 'Unverified missing doc must be demoted to failed');
   assert.deepEqual(verifyRes.failedExternalIds, ['verify_permanently_missing']);
 
-  console.log('PASS: All 27 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note & 120-note restoration, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, verification read-back, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 28: Post-Timeout Note Promotion & Attachment Failure Settlement
+  // ---------------------------------------------------------------------------
+  const UID_RESCUE = 'google_uid_timeout_rescue_att_settle';
+  clearFailedKeepAttachments(UID_RESCUE);
+  const rescueStore = new Map<string, Note>();
+  const rescueInput: ParsedKeepNote[] = Array.from({ length: 5 }, (_, idx) => ({
+    externalKeepId: `rescue_keep_${idx}`,
+    title: `Rescue Note ${idx}`,
+    content: `Body ${idx}`,
+    checklist: [],
+    labels: [],
+    color: '#FFFFFF',
+    isPinned: false,
+    isArchived: false,
+    isInTrash: false,
+    createdAt: 1710010000000 + idx,
+    updatedAt: 1710010000000 + idx,
+    attachments:
+      idx === 0
+        ? [
+            {
+              filename: 'broken_photo.jpg',
+              mimeType: 'image/jpeg',
+              kind: 'image',
+              loadBlob: async () => new Blob(['mock'], { type: 'image/jpeg' }),
+            },
+          ]
+        : [],
+    method: 'google_keep_api',
+  }));
+
+  const attStatusEvents: Array<{ running: boolean; remaining: number; failed: number; progressPct: number }> = [];
+  const attCompleteBox: { value: { total: number; completed: number; failed: number } | null } = {
+    value: null,
+  };
+
+  const rescueRes = await importParsedKeepNotes({
+    uid: UID_RESCUE,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: rescueInput,
+    existingNotes: [],
+    deletedKeepIds: new Set(rescueInput.map((n) => n.externalKeepId)),
+    respectDeletedTombstones: false,
+    concurrency: 2,
+    batchSize: 5,
+    timeouts: {
+      batchTaskTimeoutMs: 500,
+      noteTaskTimeoutMs: 500,
+      attachmentTaskTimeoutMs: 1_200,
+      watchdogIntervalMs: 100,
+      stallThresholdMs: 2_000,
+      retryBaseDelayMs: 10,
+    },
+    onAttachmentsProgress: (st) => {
+      attStatusEvents.push({
+        running: st.running,
+        remaining: st.remaining,
+        failed: st.failed,
+        progressPct: st.progressPct,
+      });
+    },
+    onAttachmentsComplete: (done) => {
+      attCompleteBox.value = {
+        total: done.total,
+        completed: done.completed,
+        failed: done.failed,
+      };
+    },
+    adapters: {
+      clearTombstones: async () => {},
+      persistBatch: async (u, items) => {
+        // Persist in Firestore store, then simulate client timeout error
+        for (const it of items) {
+          rescueStore.set(it.id, makeNote({ id: it.id, userId: u, ...(it.data as Partial<Note>) }));
+        }
+        throw new Error('Client batch promise timed out after server commit');
+      },
+      persistSingleCreate: async (u, initial) => {
+        rescueStore.set(initial.id!, makeNote({ id: initial.id!, userId: u, ...initial }));
+        throw new Error('Client single write promise timed out after server commit');
+      },
+      verifyPersistedNotes: async (_u, noteIds) => ({
+        verifiedIds: new Set(noteIds.filter((id) => rescueStore.has(id))),
+        missingIds: noteIds.filter((id) => !rescueStore.has(id)),
+      }),
+      uploadAttachment: async () => {
+        throw new Error('Keep attachment binary not accessible');
+      },
+    },
+  });
+
+  if (rescueRes.attachmentsPromise) {
+    await rescueRes.attachmentsPromise;
+  }
+
+  assert.equal(rescueRes.importedCount, 5, 'All 5 Firestore-verified notes must promote from failed');
+  assert.equal(rescueRes.restoredCount, 5, 'All 5 promoted notes count as restored');
+  assert.equal(rescueRes.failedCount, 0, 'False timeout failures must clear when verified in Firestore');
+  assert.equal(rescueRes.failedExternalIds.length, 0);
+  assert.equal(rescueRes.savedNotes.length, 5);
+  assert.ok(attCompleteBox.value, 'onAttachmentsComplete must always fire');
+  assert.equal(attCompleteBox.value.total, 1);
+  assert.equal(attCompleteBox.value.completed, 0);
+  assert.equal(attCompleteBox.value.failed, 1);
+  const lastAttStatus = attStatusEvents[attStatusEvents.length - 1];
+  assert.ok(lastAttStatus, 'Attachment status events must be emitted');
+  assert.equal(lastAttStatus.running, false, 'Attachment runner must settle with running: false');
+  assert.equal(lastAttStatus.remaining, 0);
+  assert.equal(lastAttStatus.failed, 1);
+  assert.equal(lastAttStatus.progressPct, 100);
+
+  console.log('PASS: All 28 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note & 120-note restoration, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, verification read-back, timeout promotion/attachment settlement, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
 }
 
 runAllTests().catch((err) => {

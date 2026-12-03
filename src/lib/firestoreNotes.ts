@@ -337,6 +337,10 @@ function markDbHealthFromError(
   const code = String((err as any)?.code || '').toLowerCase();
   const msg = String((err as any)?.message || '').toLowerCase();
   const isTimeout = Boolean((err as any)?.isTimeout) || code === 'deadline-exceeded' || msg.includes('timed out');
+  // Never mark the configured default DB unhealthy merely on a transient write timeout when no secondary Android DB is configured
+  if (key === 'default' && !hasConfiguredAndroidDb && isTimeout) {
+    return;
+  }
   if (
     isTimeout ||
     code === 'unavailable' ||
@@ -1707,7 +1711,7 @@ export interface BatchUpsertNoteItem {
 export async function batchUpsertNotesInFirestore(
   uid: string,
   items: BatchUpsertNoteItem[],
-  timeoutMs = 8_000
+  timeoutMs = 20_000
 ): Promise<void> {
   if (items.length === 0) return;
   const path = `users/${uid}/notes`;
@@ -1771,6 +1775,13 @@ export async function batchUpsertNotesInFirestore(
         }
       }
       if (!recovered) {
+        const skipDeadAndroidSecondary =
+          secondary.key === 'android' &&
+          !hasConfiguredAndroidDb &&
+          getFirestoreDbHealth().android.status === 'unhealthy';
+        if (skipDeadAndroidSecondary) {
+          handleFirestoreError(primaryError, OperationType.WRITE, path);
+        }
         console.warn('[Firestore] Primary batch upsert failed, failing over to secondary DB:', {
           uid,
           path,
@@ -1797,37 +1808,67 @@ export async function batchUpsertNotesInFirestore(
 export async function createNoteInFirestore(
   uid: string,
   initial: Partial<Note> & { id?: string } = {},
-  timeoutMs = 8_000
+  timeoutMs = 15_000
 ): Promise<string> {
   const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
   const payload = buildCreateNotePayload(uid, { ...initial, id: noteId });
+  const { createdAt: _omitCreatedAt, ...mergeSafePayload } = payload;
+
+  const tryCreateWithPayload = async (
+    targetDb: Firestore,
+    key: FirestoreDbKey,
+    dataPayload: Record<string, any>
+  ) => {
+    await withFirestoreTimeout(
+      setDoc(doc(targetDb, 'users', uid, 'notes', noteId), dataPayload, { merge: true }),
+      timeoutMs,
+      'Firestore note create'
+    );
+    markFirestoreDbHealthy(key);
+    preferredDbKey = key;
+    noteDbTracker.set(noteId, new Set([key]));
+  };
 
   const runCreate = async () => {
     const [primary, secondary] = getOrderedDbTargets();
     try {
-      await withFirestoreTimeout(
-        setDoc(doc(primary.db, 'users', uid, 'notes', noteId), payload, { merge: true }),
-        timeoutMs,
-        'Firestore note create'
-      );
-      markFirestoreDbHealthy(primary.key);
-      preferredDbKey = primary.key;
-      noteDbTracker.set(noteId, new Set([primary.key]));
+      await tryCreateWithPayload(primary.db, primary.key, payload);
     } catch (primaryError: any) {
       markDbHealthFromError(primary.key, primaryError, 'db');
+      const code = String(primaryError?.code || '').toLowerCase();
+      const msg = String(primaryError?.message || '').toLowerCase();
+      if (
+        code.includes('permission-denied') ||
+        code.includes('unauthenticated') ||
+        msg.includes('insufficient permissions')
+      ) {
+        await getFirebaseIdToken(true).catch(() => null);
+        try {
+          await tryCreateWithPayload(primary.db, primary.key, mergeSafePayload);
+          return;
+        } catch (retryPrimaryErr) {
+          markDbHealthFromError(primary.key, retryPrimaryErr, 'db');
+        }
+      }
+
+      const skipDeadAndroidSecondary =
+        secondary.key === 'android' &&
+        !hasConfiguredAndroidDb &&
+        getFirestoreDbHealth().android.status === 'unhealthy';
+      if (skipDeadAndroidSecondary) {
+        handleFirestoreError(primaryError, OperationType.CREATE, path);
+      }
+
       try {
-        await withFirestoreTimeout(
-          setDoc(doc(secondary.db, 'users', uid, 'notes', noteId), payload, { merge: true }),
-          timeoutMs,
-          'Firestore fallback note create'
-        );
-        markFirestoreDbHealthy(secondary.key);
-        preferredDbKey = secondary.key;
-        noteDbTracker.set(noteId, new Set([secondary.key]));
-      } catch (secondaryError) {
-        markDbHealthFromError(secondary.key, secondaryError, 'db');
-        handleFirestoreError(secondaryError || primaryError, OperationType.CREATE, path);
+        await tryCreateWithPayload(secondary.db, secondary.key, payload);
+      } catch (secondaryError: any) {
+        try {
+          await tryCreateWithPayload(secondary.db, secondary.key, mergeSafePayload);
+        } catch (finalSecondaryErr: any) {
+          markDbHealthFromError(secondary.key, finalSecondaryErr || secondaryError, 'db');
+          handleFirestoreError(finalSecondaryErr || secondaryError || primaryError, OperationType.CREATE, path);
+        }
       }
     }
   };
