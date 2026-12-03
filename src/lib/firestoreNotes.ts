@@ -628,6 +628,48 @@ const activeKeepTombstoneClearListeners = new Map<
 >();
 const trackedKeepTombstoneDocIdsByExtId = new Map<string, Map<string, Set<string>>>();
 const trackedNoteTombstoneIdsByExtId = new Map<string, Map<string, Set<string>>>();
+// Guards against stale IndexedDB/onSnapshot replays resurrecting tombstones right after recovery clear
+const recentlyClearedNoteTombstones = new Map<string, Map<string, number>>();
+const recentlyClearedKeepTombstones = new Map<string, Map<string, number>>();
+
+function markTombstonesClearedGuard(
+  uid: string,
+  noteIds: string[],
+  extIds: string[],
+  clearedAtMs: number
+): void {
+  if (!uid) return;
+  if (noteIds.length > 0) {
+    let noteMap = recentlyClearedNoteTombstones.get(uid);
+    if (!noteMap) {
+      noteMap = new Map();
+      recentlyClearedNoteTombstones.set(uid, noteMap);
+    }
+    for (const id of noteIds) {
+      if (id) noteMap.set(id, clearedAtMs);
+    }
+  }
+  if (extIds.length > 0) {
+    let extMap = recentlyClearedKeepTombstones.get(uid);
+    if (!extMap) {
+      extMap = new Map();
+      recentlyClearedKeepTombstones.set(uid, extMap);
+    }
+    for (const extId of extIds) {
+      if (extId) extMap.set(extId, clearedAtMs);
+    }
+  }
+}
+
+function unmarkTombstonesClearedGuard(
+  uid: string,
+  noteId?: string,
+  extId?: string
+): void {
+  if (!uid) return;
+  if (noteId) recentlyClearedNoteTombstones.get(uid)?.delete(noteId);
+  if (extId) recentlyClearedKeepTombstones.get(uid)?.delete(extId);
+}
 
 function trackKeepTombstoneDocId(uid: string, extId: string, docId: string): void {
   if (!uid || !extId || !docId) return;
@@ -712,18 +754,36 @@ export async function clearTombstonesForNotesInFirestore(
   await Promise.allSettled(
     activeScanTargets.map(async ({ db: targetDb, key }) => {
       try {
-        const [noteSnap, keepSnap] = await Promise.all([
-          withFirestoreTimeout(
-            getDocs(collection(targetDb, 'users', uid, 'noteTombstones')),
-            4_000,
-            'Scan noteTombstones for recovery'
-          ),
-          withFirestoreTimeout(
-            getDocs(collection(targetDb, 'users', uid, 'keepTombstones')),
-            4_000,
-            'Scan keepTombstones for recovery'
-          ),
-        ]);
+        let noteSnap;
+        let keepSnap;
+        try {
+          [noteSnap, keepSnap] = await Promise.all([
+            withFirestoreTimeout(
+              getDocsFromServer(collection(targetDb, 'users', uid, 'noteTombstones')),
+              4_000,
+              'Scan noteTombstones server for recovery'
+            ),
+            withFirestoreTimeout(
+              getDocsFromServer(collection(targetDb, 'users', uid, 'keepTombstones')),
+              4_000,
+              'Scan keepTombstones server for recovery'
+            ),
+          ]);
+        } catch {
+          [noteSnap, keepSnap] = await Promise.all([
+            withFirestoreTimeout(
+              getDocs(collection(targetDb, 'users', uid, 'noteTombstones')),
+              4_000,
+              'Scan noteTombstones cache for recovery'
+            ),
+            withFirestoreTimeout(
+              getDocs(collection(targetDb, 'users', uid, 'keepTombstones')),
+              4_000,
+              'Scan keepTombstones cache for recovery'
+            ),
+          ]);
+        }
+        markFirestoreDbHealthy(key);
         for (const d of noteSnap.docs) {
           const data = d.data();
           const extId = String(data.externalKeepId || '').trim();
@@ -751,8 +811,10 @@ export async function clearTombstonesForNotesInFirestore(
   const allNoteIds = Array.from(noteIdSet);
   const allExtIds = Array.from(extIdSet);
   const allKeepDocIds = Array.from(keepDocIdSet);
+  const clearedAtMs = Date.now();
 
-  // Purge local & tracked caches immediately
+  // Purge local, tracked, and guard caches immediately
+  markTombstonesClearedGuard(uid, allNoteIds, allExtIds, clearedAtMs);
   removeLocalNoteTombstones(uid, allNoteIds);
   removeLocalKeepTombstones(uid, allExtIds);
   const userTrackedKeep = trackedKeepTombstoneDocIdsByExtId.get(uid);
@@ -788,7 +850,7 @@ export async function clearTombstonesForNotesInFirestore(
   if (ops.length === 0) return;
 
   await Promise.allSettled(
-    orderedTargets.map(async ({ db: targetDb }) => {
+    activeScanTargets.map(async ({ db: targetDb }) => {
       for (let i = 0; i < ops.length; i += 200) {
         const chunk = ops.slice(i, i + 200);
         const batch = writeBatch(targetDb);
@@ -799,11 +861,28 @@ export async function clearTombstonesForNotesInFirestore(
               : doc(targetDb, 'users', uid, 'keepTombstones', op.docId);
           batch.delete(ref);
         }
-        await withFirestoreTimeout(
-          batch.commit(),
-          6_000,
-          'Clear Keep recovery tombstones'
-        ).catch(() => {});
+        try {
+          await withFirestoreTimeout(
+            batch.commit(),
+            6_000,
+            'Clear Keep recovery tombstones'
+          );
+        } catch {
+          // Isolate deleteDoc per-document if any legacy ID or rule constraint fails the batch
+          await Promise.allSettled(
+            chunk.map((op) => {
+              const ref =
+                op.type === 'note'
+                  ? doc(targetDb, 'users', uid, 'noteTombstones', op.docId)
+                  : doc(targetDb, 'users', uid, 'keepTombstones', op.docId);
+              return withFirestoreTimeout(
+                deleteDoc(ref),
+                3_000,
+                `Clear Keep recovery tombstone (${op.docId})`
+              );
+            })
+          );
+        }
       }
     })
   );
@@ -1084,6 +1163,13 @@ export function subscribeToNotes(
       // Ignore un-acked optimistic local writes so a failing Delete Forever / Empty Trash batch never hides UI notes prematurely
       if (d.metadata.hasPendingWrites) continue;
       const parsed = parseDocToNoteTombstone(d.id, d.data());
+      const clearedNoteAt = recentlyClearedNoteTombstones.get(uid)?.get(parsed.noteId) ?? 0;
+      const clearedExtAt = parsed.externalKeepId
+        ? recentlyClearedKeepTombstones.get(uid)?.get(parsed.externalKeepId) ?? 0
+        : 0;
+      if (parsed.deletedAt <= Math.max(clearedNoteAt, clearedExtAt)) {
+        continue;
+      }
       if (parsed.externalKeepId) {
         trackNoteTombstoneIdForExt(uid, parsed.externalKeepId, parsed.noteId);
       }
@@ -1216,13 +1302,20 @@ export function subscribeToKeepTombstones(
       const data = d.data();
       const extId = String(data.externalKeepId || '').trim();
       if (!extId) continue;
-      trackKeepTombstoneDocId(uid, extId, d.id);
       const tomb: KeepTombstone = {
         externalKeepId: extId,
         noteId: String(data.noteId || ''),
         userId: String(data.userId || uid),
         deletedAt: toEpochMs(data.deletedAtMs ?? data.deletedAt, Date.now()),
       };
+      const clearedExtAt = recentlyClearedKeepTombstones.get(uid)?.get(extId) ?? 0;
+      const clearedNoteAt = tomb.noteId
+        ? recentlyClearedNoteTombstones.get(uid)?.get(tomb.noteId) ?? 0
+        : 0;
+      if (tomb.deletedAt <= Math.max(clearedExtAt, clearedNoteAt)) {
+        continue;
+      }
+      trackKeepTombstoneDocId(uid, extId, d.id);
       const prev = deletedMap.get(extId);
       if (!prev || tomb.deletedAt > prev.deletedAt) {
         deletedMap.set(extId, tomb);
@@ -2152,6 +2245,7 @@ export async function deleteNoteForeverInFirestore(
   const now = Date.now();
   const externalKeepId = meta?.externalKeepId;
 
+  unmarkTombstonesClearedGuard(uid, noteId, externalKeepId);
   recordLocalNoteTombstone(uid, {
     noteId,
     userId: uid,
@@ -2975,6 +3069,7 @@ export async function batchDeleteNotesForeverInFirestore(
       if (recordedLocally.has(id)) continue;
       recordedLocally.add(id);
       const ext = extMap.get(id);
+      unmarkTombstonesClearedGuard(uid, id, ext);
       recordLocalNoteTombstone(uid, {
         noteId: id,
         userId: uid,
@@ -3521,6 +3616,13 @@ export async function refreshNotesForUserInFirestore(
         for (const d of tombsSnap.docs) {
           if (d.metadata.hasPendingWrites) continue;
           const parsed = parseDocToNoteTombstone(d.id, d.data());
+          const clearedNoteAt = recentlyClearedNoteTombstones.get(uid)?.get(parsed.noteId) ?? 0;
+          const clearedExtAt = parsed.externalKeepId
+            ? recentlyClearedKeepTombstones.get(uid)?.get(parsed.externalKeepId) ?? 0
+            : 0;
+          if (parsed.deletedAt <= Math.max(clearedNoteAt, clearedExtAt)) {
+            continue;
+          }
           const prev = remoteTombstonesMap.get(parsed.noteId);
           if (!prev || parsed.deletedAt > prev.deletedAt) {
             remoteTombstonesMap.set(parsed.noteId, parsed);
