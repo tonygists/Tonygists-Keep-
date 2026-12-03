@@ -271,6 +271,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setDeleteResult(null);
     setDeleteError(null);
     setLocallyDeletedIds(new Set());
+    setRecoverDeleted(false);
     setConfirmRestoreDeleted(null);
     setScopeError(null);
     setCheckpointDismissed(false);
@@ -420,6 +421,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setParseError(null);
     setImportResult(null);
     setSessionBaseline(null);
+    setRecoverDeleted(false);
     setBackgroundAttachmentStatus(null);
     try {
       const list = await fetchAllGoogleKeepApiNotes(
@@ -471,6 +473,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setParseError(null);
     setImportResult(null);
     setSessionBaseline(null);
+    setRecoverDeleted(false);
     setBackgroundAttachmentStatus(null);
     setSelectedTakeoutLabel(
       files.length === 1 ? files[0].name : `${files.length} files selected`
@@ -776,9 +779,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         );
       } else if ((result.previouslyDeletedCount ?? 0) > 0 && result.importedCount === 0) {
         onShowToast(
-          `${result.previouslyDeletedCount} note${
+          `Skipped ${result.previouslyDeletedCount} permanently deleted note${
             result.previouslyDeletedCount === 1 ? '' : 's'
-          } were previously deleted in Tonygists Keep. Click "Restore Deleted Notes" to recover them.`
+          } still present in your Google Keep source.`
         );
       } else if (result.skippedDuplicates + result.invalidSkipped > 0) {
         onShowToast('All notes from this export are already in Tonygists Keep.');
@@ -1733,11 +1736,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           importing ||
                           (reimportMode === 'skip_existing' &&
                             (previewStats?.newCount ?? 0) === 0 &&
-                            (previewStats?.previouslyDeletedCount ?? 0) === 0)
+                            !(recoverDeleted && (previewStats?.previouslyDeletedCount ?? 0) > 0))
                         }
                         onClick={() => {
                           const prevDel = previewStats?.previouslyDeletedCount ?? 0;
-                          if (prevDel > 0 && (recoverDeleted || (previewStats?.newCount ?? 0) === 0)) {
+                          if (prevDel > 0 && recoverDeleted) {
                             setConfirmRestoreDeleted({ count: prevDel });
                             return;
                           }
@@ -1750,10 +1753,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           {reimportMode === 'update_imported'
                             ? `Import & Sync (${previewStats?.total ?? displayPreviewStats.total})`
                             : recoverDeleted && (previewStats?.previouslyDeletedCount ?? 0) > 0
-                              ? `Restore & Import ${(previewStats?.newCount ?? 0) + (previewStats?.previouslyDeletedCount ?? 0)} Notes`
+                              ? (previewStats?.newCount ?? 0) > 0
+                                ? `Import & Re-import ${(previewStats?.newCount ?? 0) + (previewStats?.previouslyDeletedCount ?? 0)} Notes`
+                                : `Re-import ${previewStats?.previouslyDeletedCount} from Google Keep`
                               : (previewStats?.newCount ?? 0) === 0
                                 ? (previewStats?.previouslyDeletedCount ?? 0) > 0
-                                  ? `Restore ${previewStats?.previouslyDeletedCount} Deleted Notes`
+                                  ? '0 New Notes (Deleted Excluded)'
                                   : 'All Notes Already Imported'
                                 : `Import ${previewStats?.newCount ?? displayPreviewStats.newCount} New Notes`}
                         </span>
@@ -1838,12 +1843,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       </div>
                     </div>
                     {(displayPreviewStats.previouslyDeletedCount ?? 0) > 0 && (
-                      <div className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-2.5">
-                        <div className="text-base font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                      <div className="rounded-lg bg-slate-100 dark:bg-slate-800/70 p-2.5">
+                        <div className="text-base font-bold tabular-nums text-slate-700 dark:text-slate-200">
                           {displayPreviewStats.previouslyDeletedCount}
                         </div>
-                        <div className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
-                          Previously Deleted
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Deleted Here (Skipped)
                         </div>
                       </div>
                     )}
@@ -1858,80 +1863,98 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   </div>
 
                   {(displayPreviewStats.previouslyDeletedCount ?? 0) > 0 && !importing && (
-                    <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 p-3 space-y-1 text-xs text-amber-900 dark:text-amber-200">
-                      <label className="flex items-start gap-2.5 cursor-pointer font-semibold">
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-900/50 p-3.5 space-y-2 text-xs text-slate-700 dark:text-slate-200">
+                      <div className="flex items-start gap-2">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            {displayPreviewStats.previouslyDeletedCount}{' '}
+                            {displayPreviewStats.previouslyDeletedCount === 1 ? 'note is' : 'notes are'} permanently deleted from Tonygists Keep
+                          </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                            These notes are gone from your Tonygists Keep workspace and Trash. They appear in this scan only because copies still exist inside your external Google Keep account ({connectedEmail || 'keep.google.com'}), and they are skipped automatically so they do not come back. To stop them from appearing in Google Keep scans, delete them inside Google Keep.
+                          </p>
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-2.5 pt-1 border-t border-slate-200/80 dark:border-slate-800 cursor-pointer font-medium text-[11px] text-slate-700 dark:text-slate-300">
                         <input
                           type="checkbox"
                           checked={recoverDeleted}
                           onChange={(e) => setRecoverDeleted(e.target.checked)}
                           disabled={importing}
-                          className="mt-0.5 rounded text-amber-600 focus:ring-amber-500"
+                          className="rounded text-orange-500 focus:ring-orange-500"
                         />
-                        <div className="flex-1 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span>Re-import previously deleted notes</span>
-                            <span className="px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 text-[10px] font-bold tabular-nums">
-                              {displayPreviewStats.previouslyDeletedCount} found
-                            </span>
-                          </div>
-                          <p className="font-normal text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 leading-relaxed">
-                            {displayPreviewStats.previouslyDeletedCount}{' '}
-                            {displayPreviewStats.previouslyDeletedCount === 1 ? 'note was' : 'notes were'} previously deleted in Tonygists Keep. Enable this option to restore them back to your workspace and synchronize with your Android app.
-                          </p>
-                        </div>
+                        <span>
+                          Re-import copies of these permanently deleted notes from Google Keep ({displayPreviewStats.previouslyDeletedCount} found)
+                        </span>
                       </label>
                     </div>
                   )}
 
                   {/* Keep-Inspired Sample Preview Strip */}
-                  {!importing && !importResult && parsedNotes && parsedNotes.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                        Note Preview ({Math.min(4, parsedNotes.length)} of {parsedNotes.length})
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {parsedNotes.slice(0, 4).map((note) => (
-                          <div
-                            key={note.externalKeepId}
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 space-y-1 text-xs"
-                            style={{
-                              borderLeftWidth: 4,
-                              borderLeftColor:
-                                note.color && note.color !== '#FFFFFF' ? note.color : '#f97316',
-                            }}
-                          >
-                            <div className="font-semibold truncate">
-                              {note.title || note.content.split('\n')[0] || 'Checklist note'}
-                            </div>
-                            {note.checklist.length > 0 ? (
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                                <CheckSquare className="w-3 h-3 shrink-0" />
-                                <span className="truncate">
-                                  {note.checklist.length} checklist items
-                                </span>
+                  {!importing && !importResult && parsedNotes && parsedNotes.length > 0 && (() => {
+                    const visiblePreviewNotes = parsedNotes.filter(
+                      (note) =>
+                        recoverDeleted ||
+                        reimportMode === 'update_imported' ||
+                        !deletedKeepIds?.has(note.externalKeepId)
+                    );
+                    if (visiblePreviewNotes.length === 0) {
+                      return (
+                        <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 px-3.5 py-3 text-[11px] text-slate-500 dark:text-slate-400">
+                          All {parsedNotes.length} notes returned by Google Keep were permanently deleted from Tonygists Keep and remain hidden &amp; excluded from import.
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                          Note Preview ({Math.min(4, visiblePreviewNotes.length)} of {visiblePreviewNotes.length})
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {visiblePreviewNotes.slice(0, 4).map((note) => (
+                            <div
+                              key={note.externalKeepId}
+                              className="rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 space-y-1 text-xs"
+                              style={{
+                                borderLeftWidth: 4,
+                                borderLeftColor:
+                                  note.color && note.color !== '#FFFFFF' ? note.color : '#f97316',
+                              }}
+                            >
+                              <div className="font-semibold truncate">
+                                {note.title || note.content.split('\n')[0] || 'Checklist note'}
                               </div>
-                            ) : (
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
-                                {note.content || 'Media note'}
-                              </div>
-                            )}
-                            {note.labels.length > 0 && (
-                              <div className="flex flex-wrap gap-1 pt-0.5">
-                                {note.labels.slice(0, 3).map((lbl) => (
-                                  <span
-                                    key={lbl}
-                                    className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px]"
-                                  >
-                                    {lbl}
+                              {note.checklist.length > 0 ? (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                                  <CheckSquare className="w-3 h-3 shrink-0" />
+                                  <span className="truncate">
+                                    {note.checklist.length} checklist items
                                   </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                                </div>
+                              ) : (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                                  {note.content || 'Media note'}
+                                </div>
+                              )}
+                              {note.labels.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {note.labels.slice(0, 3).map((lbl) => (
+                                    <span
+                                      key={lbl}
+                                      className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px]"
+                                    >
+                                      {lbl}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Resume saved checkpoint banner if available */}
                   {!importing && !importResult && !checkpointDismissed && savedCheckpoint && checkpointResumeCount > 0 && (
@@ -2160,11 +2183,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                                   : attRunning
                                     ? 'NOTES SAVED · UPLOADING ATTACHMENTS...'
                                     : isZeroImportedWithDeleted
-                                      ? 'NOTES PREVIOUSLY DELETED FROM TONYGISTS KEEP'
+                                      ? 'DELETED NOTES KEPT EXCLUDED'
                                       : hasWarnings
                                         ? 'IMPORT COMPLETED WITH WARNINGS'
                                         : restoredTotal > 0 && newlyImportedTotal === 0
-                                          ? 'GOOGLE KEEP NOTES RESTORED'
+                                          ? 'GOOGLE KEEP NOTES RE-IMPORTED'
                                           : 'GOOGLE KEEP IMPORT COMPLETED'}
                               </h4>
                               <p className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -2173,7 +2196,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                                   : attRunning
                                     ? `Notes finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · Saving ${totalAtt} attachment${totalAtt === 1 ? '' : 's'}...`
                                     : isZeroImportedWithDeleted
-                                      ? `${prevDeletedCount} previously deleted Google Keep ${prevDeletedCount === 1 ? 'note was' : 'notes were'} skipped. Click "Restore Deleted Notes" below or check "Re-import previously deleted notes" above to restore them.`
+                                      ? `${prevDeletedCount} permanently deleted ${prevDeletedCount === 1 ? 'note remains' : 'notes remain'} skipped. They only appear in scans because copies still live inside your external Google Keep source.`
                                       : hasWarnings
                                         ? `Finished notes in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · ${failedAtt > 0 ? `${failedAtt} attachment${failedAtt === 1 ? '' : 's'} failed` : ''}${hasNoteFailures && failedAtt > 0 ? ' · ' : ''}${hasNoteFailures ? `${importResult.failedCount} note${importResult.failedCount === 1 ? '' : 's'} failed` : ''}${hasUnrecoverable ? ` · ${importResult.unrecoverableSkipped} empty/unrecoverable skipped` : ''}`
                                         : restoredTotal > 0
@@ -2394,12 +2417,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             <button
                               type="button"
                               onClick={() => setConfirmRestoreDeleted({ count: prevDeletedCount })}
-                              className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                              className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5"
                             >
                               <RefreshCw className="w-3.5 h-3.5" />
                               <span>
-                                Restore {prevDeletedCount} Deleted{' '}
-                                {prevDeletedCount === 1 ? 'Note' : 'Notes'}
+                                Re-import {prevDeletedCount} from Google Keep
                               </span>
                             </button>
                           ) : (
@@ -3095,12 +3117,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 </div>
                 <div className="space-y-1.5 min-w-0">
                   <h3 className="font-display font-bold text-sm sm:text-base">
-                    Restore previously deleted Google Keep notes?
+                    Re-import permanently deleted notes from Google Keep?
                   </h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {confirmRestoreDeleted.count} previously deleted Google Keep{' '}
-                    {confirmRestoreDeleted.count === 1 ? 'note was' : 'notes were'} found. Do you want to restore{' '}
-                    {confirmRestoreDeleted.count === 1 ? 'this note' : 'these notes'} to your Tonygists Keep account?
+                    These {confirmRestoreDeleted.count} Google Keep{' '}
+                    {confirmRestoreDeleted.count === 1 ? 'note was' : 'notes were'} permanently deleted from Tonygists Keep (workspace &amp; Trash), but copies still exist in your Google Keep source ({connectedEmail || 'Google Keep'}). Pull fresh copies back into Tonygists Keep, or click Cancel to keep them deleted here.
                   </p>
                 </div>
               </div>
@@ -3123,7 +3144,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>
-                    Restore {confirmRestoreDeleted.count}{' '}
+                    Re-import {confirmRestoreDeleted.count}{' '}
                     {confirmRestoreDeleted.count === 1 ? 'Note' : 'Notes'}
                   </span>
                 </button>
