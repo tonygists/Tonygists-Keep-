@@ -51,6 +51,7 @@ import type {
   FailedKeepAttachmentRepairRecord,
   ImportHistoryRecord,
   KeepAttachmentProgressItem,
+  NavSection,
   Note,
 } from '../types';
 
@@ -69,6 +70,7 @@ interface GoogleKeepImportModalProps {
   onRegisterFallback?: (primary: string, fallback: string) => void;
   onImportedNotesDeleted?: (deletedIds: string[]) => void;
   onNotesImported?: (savedNotes: Note[]) => void;
+  onViewImportedNotes?: (targetSection: NavSection) => void;
   onShowToast: (msg: string) => void;
   onHistoryUpdated?: () => void;
   initialTab?: 'import' | 'manage' | 'history';
@@ -92,6 +94,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   onRegisterFallback,
   onImportedNotesDeleted,
   onNotesImported,
+  onViewImportedNotes,
   onShowToast,
   onHistoryUpdated,
   initialTab = 'import',
@@ -2283,14 +2286,53 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           </div>
                         </div>
 
+                        {importResult.importedCount + importResult.updatedCount > 0 &&
+                          importResult.activeImportedCount === 0 && (
+                            <div className="rounded-lg bg-slate-100/90 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 px-3 py-2 text-[11px] text-slate-700 dark:text-slate-200">
+                              {importResult.archivedImportedCount > 0 &&
+                              importResult.trashedImportedCount === 0
+                                ? `These ${importResult.archivedImportedCount} imported Google Keep notes were archived in Google Keep, so they appear in Archive rather than the main Notes view.`
+                                : importResult.trashedImportedCount > 0 &&
+                                    importResult.archivedImportedCount === 0
+                                  ? `These ${importResult.trashedImportedCount} imported Google Keep notes were trashed in Google Keep, so they appear in Trash.`
+                                  : `Imported notes were placed in ${
+                                      importResult.archivedImportedCount > 0 ? 'Archive' : 'Notes'
+                                    }${
+                                      importResult.trashedImportedCount > 0 ? ' / Trash' : ''
+                                    } matching their Google Keep status.`}
+                            </div>
+                          )}
+
                         <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={onClose}
-                            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-                          >
-                            View My Notes
-                          </button>
+                          {(() => {
+                            const targetSection: NavSection =
+                              importResult.activeImportedCount > 0 ||
+                              (importResult.archivedImportedCount === 0 &&
+                                importResult.trashedImportedCount === 0)
+                                ? 'notes'
+                                : importResult.archivedImportedCount > 0
+                                  ? 'archive'
+                                  : 'trash';
+                            const btnLabel =
+                              targetSection === 'archive'
+                                ? 'View in Archive'
+                                : targetSection === 'trash'
+                                  ? 'View in Trash'
+                                  : 'View My Notes';
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onViewImportedNotes
+                                    ? onViewImportedNotes(targetSection)
+                                    : onClose()
+                                }
+                                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                              >
+                                {btnLabel}
+                              </button>
+                            );
+                          })()}
                           {(failedRepairRecords.length > 0 || failedAtt > 0) && !attRunning && (
                             <button
                               type="button"
@@ -2587,8 +2629,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                               {n.isPinned && (
                                 <Pin className="w-3 h-3 text-orange-500 shrink-0" />
                               )}
-                              {n.isArchived && (
-                                <Archive className="w-3 h-3 text-slate-400 shrink-0" />
+                              {n.isArchived && !n.isInTrash && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 shrink-0">
+                                  <Archive className="w-2.5 h-2.5" />
+                                  Archived
+                                </span>
                               )}
                               {n.isInTrash && (
                                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-300">
@@ -2782,6 +2827,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
                         {deleting ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-red-600" />
+                        ) : isFullSuccess ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                         ) : failedCount > 0 && succeededCount === 0 ? (
                           <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
                         ) : (
@@ -2791,11 +2838,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           ? currentCount === 0
                             ? 'Starting deletion...'
                             : 'Deleting imported notes...'
-                          : deleteResult?.cancelled
-                            ? 'Stopped'
-                            : failedCount > 0 && succeededCount === 0
-                              ? 'Deletion failed'
-                              : 'Completed with errors'}
+                          : isFullSuccess
+                            ? 'Completed'
+                            : deleteResult?.cancelled
+                              ? 'Stopped'
+                              : failedCount > 0 && succeededCount === 0
+                                ? 'Deletion failed'
+                                : 'Completed with errors'}
                       </span>
                       <span className="text-slate-500 dark:text-slate-400 tabular-nums">
                         {currentCount} / {totalCount} ({pct}%)
@@ -2805,11 +2854,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                       <div
                         className={`h-full transition-all duration-200 ${
-                          failedCount > 0 && succeededCount === 0
-                            ? 'bg-red-600'
-                            : failedCount > 0
-                              ? 'bg-amber-500'
-                              : 'bg-red-600'
+                          isFullSuccess
+                            ? 'bg-emerald-600'
+                            : failedCount > 0 && succeededCount === 0
+                              ? 'bg-red-600'
+                              : failedCount > 0
+                                ? 'bg-amber-500'
+                                : 'bg-red-600'
                         }`}
                         style={{ width: `${pct}%` }}
                       />

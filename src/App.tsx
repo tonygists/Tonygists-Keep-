@@ -1795,43 +1795,91 @@ export default function App() {
               ))}
             </div>
           ) : filteredNotes.length === 0 ? (
-            <div className="py-16 text-center space-y-3 max-w-md mx-auto">
-              <div className="w-16 h-16 rounded-2xl bg-purple-100 dark:bg-purple-950/50 text-purple-600 dark:text-purple-300 mx-auto flex items-center justify-center">
-                <img
-                  src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  className="w-10 h-10 rounded-xl object-cover"
-                />
-              </div>
-              <h2 className="font-display font-semibold text-lg">
-                {searchQuery || typeFilter !== 'all'
-                  ? 'No matching notes'
-                  : activeSection === 'trash'
-                    ? 'Trash is empty'
-                    : activeSection === 'archive'
-                      ? 'Your archived notes appear here'
-                      : activeSection === 'reminders'
-                        ? 'Notes with upcoming reminders appear here'
-                        : 'No notes yet'}
-              </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                {activeSection === 'notes' && !searchQuery
-                  ? 'Notes created on your Tonygists Keep Android app appear here automatically — or tap the orange + button to create one now.'
-                  : 'Try adjusting your search or switching sections from the menu.'}
-              </p>
-              {activeSection === 'notes' && !searchQuery && (
-                <div className="pt-2 flex flex-wrap justify-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handleCreateNote('text')}
-                    className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-sm font-semibold"
-                  >
-                    Create first note
-                  </button>
+            (() => {
+              const archivedNotesCount = notes.filter(
+                (n) => n.userId === fbUser.uid && !n.isInTrash && n.isArchived
+              ).length;
+              const trashedNotesCount = notes.filter(
+                (n) => n.userId === fbUser.uid && n.isInTrash
+              ).length;
+              const hasHiddenInOtherSections =
+                activeSection === 'notes' &&
+                !searchQuery &&
+                typeFilter === 'all' &&
+                (archivedNotesCount > 0 || trashedNotesCount > 0);
+
+              return (
+                <div className="py-16 text-center space-y-3 max-w-md mx-auto">
+                  <div className="w-16 h-16 rounded-2xl bg-purple-100 dark:bg-purple-950/50 text-purple-600 dark:text-purple-300 mx-auto flex items-center justify-center">
+                    <img
+                      src="/assets/aistudio/Screenshot_20261113-102604_174223c0.jpg"
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 rounded-xl object-cover"
+                    />
+                  </div>
+                  <h2 className="font-display font-semibold text-lg">
+                    {searchQuery || typeFilter !== 'all'
+                      ? 'No matching notes'
+                      : activeSection === 'trash'
+                        ? 'Trash is empty'
+                        : activeSection === 'archive'
+                          ? 'Your archived notes appear here'
+                          : activeSection === 'reminders'
+                            ? 'Notes with upcoming reminders appear here'
+                            : 'No notes yet'}
+                  </h2>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                    {hasHiddenInOtherSections
+                      ? `You have ${
+                          archivedNotesCount > 0 ? `${archivedNotesCount} archived` : ''
+                        }${
+                          archivedNotesCount > 0 && trashedNotesCount > 0 ? ' and ' : ''
+                        }${
+                          trashedNotesCount > 0 ? `${trashedNotesCount} trashed` : ''
+                        } note${archivedNotesCount + trashedNotesCount === 1 ? '' : 's'} saved in your account.`
+                      : activeSection === 'notes' && !searchQuery
+                        ? 'Notes created on your Tonygists Keep Android app appear here automatically — or tap the orange + button to create one now.'
+                        : 'Try adjusting your search or switching sections from the menu.'}
+                  </p>
+                  {activeSection === 'notes' && !searchQuery && (
+                    <div className="pt-2 flex flex-wrap justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleCreateNote('text')}
+                        className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-sm font-semibold"
+                      >
+                        Create first note
+                      </button>
+                      {archivedNotesCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTypeFilter('all');
+                            setActiveSection('archive');
+                          }}
+                          className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold"
+                        >
+                          View Archive ({archivedNotesCount})
+                        </button>
+                      )}
+                      {trashedNotesCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTypeFilter('all');
+                            setActiveSection('trash');
+                          }}
+                          className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold"
+                        >
+                          View Trash ({trashedNotesCount})
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()
           ) : (
             <div className="space-y-6">
               {pinnedNotes.length > 0 && (
@@ -2003,6 +2051,7 @@ export default function App() {
           }
           onNotesImported={(savedNotes) => {
             if (savedNotes.length === 0) return;
+            setLoadingNotes(false);
             setNotes((prev) => {
               const map = new Map(prev.map((n) => [n.id, n]));
               for (const n of savedNotes) {
@@ -2014,6 +2063,13 @@ export default function App() {
               }
               return combined;
             });
+          }}
+          onViewImportedNotes={(targetSection) => {
+            setSearchQuery('');
+            setTypeFilter('all');
+            setActiveLabel('');
+            setActiveSection(targetSection);
+            setGoogleKeepImportOpen(false);
           }}
           onShowToast={showToast}
         />

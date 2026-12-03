@@ -31,6 +31,7 @@ import {
   batchUpsertNotesInFirestore,
   clearTombstonesForNotesInFirestore,
   createNoteInFirestore,
+  getPreferredFirestoreDbKey,
   mergeUniqueMediaUrls,
   updateNoteInFirestore,
   type BatchUpsertNoteItem,
@@ -242,17 +243,17 @@ export interface KeepBackgroundAttachmentsResult {
 }
 
 export interface KeepImportTimeoutConfig {
-  /** Hard per-batch timeout in ms (default 9000ms) */
+  /** Hard per-batch timeout in ms (default 18000ms) */
   batchTaskTimeoutMs?: number;
-  /** Hard per-note timeout in ms (default 8500ms) */
+  /** Hard per-note timeout in ms (default 14000ms) */
   noteTaskTimeoutMs?: number;
-  /** Hard per-attachment timeout in ms (default 25000ms) */
+  /** Hard per-attachment timeout in ms (default 65000ms) */
   attachmentTaskTimeoutMs?: number;
   /** Watchdog polling cadence in ms (default 2000ms) */
   watchdogIntervalMs?: number;
   /** Watchdog global stall threshold in ms (default 15000ms) */
   stallThresholdMs?: number;
-  /** Base retry backoff delay in ms (default 250ms) */
+  /** Base retry backoff delay in ms (default 350ms) */
   retryBaseDelayMs?: number;
 }
 
@@ -310,6 +311,9 @@ export interface KeepImportResult {
   totalEligible: number;
   importedCount: number;
   updatedCount: number;
+  activeImportedCount: number;
+  archivedImportedCount: number;
+  trashedImportedCount: number;
   savedNotes: Note[];
   skippedDuplicates: number;
   intraBatchSkipped: number;
@@ -1424,12 +1428,29 @@ export async function parseGoogleKeepTakeoutFiles(
       content = extractPlainTextFromSafeHtml(raw.textContentHtml);
     }
 
+    const flattenTakeoutList = (entries: any[], depth = 0): ChecklistItem[] => {
+      const items: ChecklistItem[] = [];
+      for (let idx = 0; idx < entries.length; idx++) {
+        const entry = entries[idx];
+        if (!entry || typeof entry !== 'object') continue;
+        const text = String(entry?.text ?? '').trim();
+        const prefix = depth > 0 ? `${'  '.repeat(depth)}↳ ` : '';
+        if (text || !Array.isArray(entry?.childListItems) || entry.childListItems.length === 0) {
+          items.push({
+            id: `keep_ci_${depth}_${idx}_${safeRandomId().slice(0, 6)}`,
+            text: `${prefix}${text}`,
+            isChecked: Boolean(entry?.isChecked),
+          });
+        }
+        if (Array.isArray(entry?.childListItems) && entry.childListItems.length > 0) {
+          items.push(...flattenTakeoutList(entry.childListItems, depth + 1));
+        }
+      }
+      return items;
+    };
+
     const rawList = Array.isArray(raw.listContent) ? raw.listContent : [];
-    const checklist: ChecklistItem[] = rawList.map((entry: any, idx: number) => ({
-      id: `keep_ci_${idx}_${safeRandomId().slice(0, 6)}`,
-      text: String(entry?.text || ''),
-      isChecked: Boolean(entry?.isChecked),
-    }));
+    const checklist: ChecklistItem[] = flattenTakeoutList(rawList);
 
     if (Array.isArray(raw.annotations) && raw.annotations.length > 0) {
       const extraUrls: string[] = [];
@@ -2287,8 +2308,12 @@ export async function importParsedKeepNotes(options: {
   const chunkBatchSize = Math.max(1, Math.min(25, Math.round(batchSize)));
   const mediaConcurrency = Math.max(1, Math.min(6, Math.round(attachmentConcurrency)));
 
-  const batchTaskTimeoutMs = timeouts?.batchTaskTimeoutMs ?? 9_000;
-  const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 8_500;
+  const batchTaskTimeoutMs = timeouts?.batchTaskTimeoutMs ?? 18_000;
+  const noteTaskTimeoutMs = timeouts?.noteTaskTimeoutMs ?? 14_000;
+  const innerBatchTimeoutMs =
+    batchTaskTimeoutMs >= 16_000 ? Math.floor(batchTaskTimeoutMs / 2) - 1_000 : batchTaskTimeoutMs;
+  const innerNoteTimeoutMs =
+    noteTaskTimeoutMs >= 12_000 ? Math.floor(noteTaskTimeoutMs / 2) - 500 : noteTaskTimeoutMs;
   const attachmentTaskTimeoutMs = timeouts?.attachmentTaskTimeoutMs ?? 65_000;
   const watchdogIntervalMs = timeouts?.watchdogIntervalMs ?? 2_000;
   const stallThresholdMs = timeouts?.stallThresholdMs ?? 15_000;
@@ -2635,29 +2660,41 @@ export async function importParsedKeepNotes(options: {
 
     const existingImageUris = existingMatch ? [...existingMatch.imageUris] : [];
     const existingAudioUris = existingMatch ? [...existingMatch.audioUris] : [];
+    const safeCreatedAt =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) && item.createdAt > 0
+        ? item.createdAt
+        : now;
+    const baseUpdatedAt =
+      typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0
+        ? item.updatedAt
+        : safeCreatedAt;
     const effectiveUpdatedAt = !respectDeletedTombstones
-      ? Math.max(now, item.updatedAt)
-      : item.updatedAt;
+      ? Math.max(now, baseUpdatedAt)
+      : baseUpdatedAt;
+    const isInTrash = Boolean(item.isInTrash);
+    const isArchived = isInTrash ? false : Boolean(item.isArchived);
+    const isPinned = isInTrash ? false : Boolean(item.isPinned);
+
     const noteSnapshot: Note = {
       id: targetNoteId,
       userId: uid,
       title: item.title,
       content: item.content,
       color: item.color,
-      isPinned: item.isInTrash ? false : item.isPinned,
-      isArchived: item.isInTrash ? false : item.isArchived,
-      isInTrash: item.isInTrash,
-      trashDeletedAt: item.isInTrash ? now : null,
+      isPinned,
+      isArchived,
+      isInTrash,
+      trashDeletedAt: isInTrash ? now : null,
       labels: item.labels,
       checklist: item.checklist,
       imageUris: existingImageUris,
       drawingUris: existingMatch ? [...existingMatch.drawingUris] : [],
       audioUris: existingAudioUris,
       reminderTime: existingMatch?.reminderTime ?? null,
-      createdAt: existingMatch?.createdAt ?? item.createdAt,
+      createdAt: existingMatch?.createdAt ?? safeCreatedAt,
       updatedAt: effectiveUpdatedAt,
       importSource: 'google_keep',
-      externalKeepId: extId,
+      externalKeepId: String(extId).slice(0, 512),
       importedAt: existingMatch?.importedAt ?? now,
       lastSyncedAt: now,
       importedFromEmail: userEmail,
@@ -2840,7 +2877,7 @@ export async function importParsedKeepNotes(options: {
         );
 
         await withPromiseTimeout(
-          persistBatch(uid, batchPayload, batchTaskTimeoutMs),
+          persistBatch(uid, batchPayload, innerBatchTimeoutMs),
           batchTaskTimeoutMs,
           `Saving batch (${chunk.length} notes)`,
           workerSignal
@@ -2893,7 +2930,7 @@ export async function importParsedKeepNotes(options: {
     });
   }
 
-  // Phase 1B: Isolated non-blocking Retry Queue (processes problematic/slow notes 1-by-1 with hard 8-10s timeout)
+  // Phase 1B: Isolated non-blocking Retry Queue (processes problematic/slow notes 1-by-1 with hard timeout)
   if (retryQueue.length > 0 && !signal?.aborted) {
     const itemsToRetry = retryQueue.splice(0, retryQueue.length);
     pushLog(
@@ -2943,9 +2980,9 @@ export async function importParsedKeepNotes(options: {
                 ? persistSingleCreate(
                     uid,
                     { ...singleItem.data, id: singleItem.id },
-                    noteTaskTimeoutMs
+                    innerNoteTimeoutMs
                   )
-                : persistSingleUpdate(uid, singleItem.id, singleItem.data, noteTaskTimeoutMs),
+                : persistSingleUpdate(uid, singleItem.id, singleItem.data, innerNoteTimeoutMs),
               noteTaskTimeoutMs,
               `Saving "${entry.displayTitle}"`,
               workerSignal
@@ -3307,6 +3344,26 @@ export async function importParsedKeepNotes(options: {
     })();
   }
 
+  const activeImportedCount = savedNotes.filter((n) => !n.isArchived && !n.isInTrash).length;
+  const archivedImportedCount = savedNotes.filter((n) => n.isArchived && !n.isInTrash).length;
+  const trashedImportedCount = savedNotes.filter((n) => n.isInTrash).length;
+
+  console.info('[GoogleKeepImport] Summary:', {
+    uid,
+    dbKey: getPreferredFirestoreDbKey(),
+    collectionPath: `users/${uid}/notes`,
+    totalDiscovered,
+    totalEligible,
+    importedCount,
+    updatedCount,
+    activeImportedCount,
+    archivedImportedCount,
+    trashedImportedCount,
+    skippedDuplicates,
+    failedCount,
+    interrupted,
+  });
+
   return {
     totalDiscovered,
     totalFound: totalDiscovered,
@@ -3315,6 +3372,9 @@ export async function importParsedKeepNotes(options: {
     totalEligible,
     importedCount,
     updatedCount,
+    activeImportedCount,
+    archivedImportedCount,
+    trashedImportedCount,
     savedNotes,
     skippedDuplicates,
     intraBatchSkipped,
@@ -3706,6 +3766,14 @@ export async function deleteImportedKeepNotes(
     };
   }
 
+  console.info('[GoogleKeepDelete] Starting deletion:', {
+    uid,
+    requestedCount: notesToDelete.length,
+    eligibleImportedCount: verifiedImported.length,
+    dbKey: getPreferredFirestoreDbKey(),
+    collectionPath: `users/${uid}/notes`,
+  });
+
   const notesById = new Map<string, Note>();
   const notesMeta: Array<{ id: string; externalKeepId?: string }> = [];
   const ids: string[] = [];
@@ -3729,6 +3797,16 @@ export async function deleteImportedKeepNotes(
     signal: options?.signal,
     onProgress: options?.onProgress,
     adapters: options?.adapters,
+  });
+
+  console.info('[GoogleKeepDelete] Completed:', {
+    uid,
+    dbKey: getPreferredFirestoreDbKey(),
+    total: result.total,
+    succeeded: result.succeededIds.length,
+    failed: result.failedItems.length,
+    cancelled: result.cancelled,
+    errorCodes: Array.from(new Set(result.failedItems.map((f) => f.code).filter(Boolean))),
   });
 
   if (result.succeededIds.length > 0) {

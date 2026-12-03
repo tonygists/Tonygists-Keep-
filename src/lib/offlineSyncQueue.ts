@@ -19,13 +19,34 @@ const memoryKnownIds = new Map<string, Set<string>>();
 const memoryQueuedMutations = new Map<string, Array<{ type: string; noteId: string; payload?: any }>>();
 const memorySyncedLabels = new Map<string, string[]>();
 
-export function saveLocalCachedNotes(uid: string, notes: Note[]): void {
+function readSyncStorage(key: string): string | null {
   try {
-    memoryNotesCache.set(uid, notes);
+    if (activeStorageAdapter) {
+      const val = activeStorageAdapter.getItem(key);
+      return typeof val === 'string' ? val : null;
+    }
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`tgk_notes_${uid}`, JSON.stringify(notes.slice(0, 500)));
+      return localStorage.getItem(key);
     }
   } catch {}
+  return null;
+}
+
+function writeSyncStorage(key: string, value: string): void {
+  try {
+    if (activeStorageAdapter) {
+      activeStorageAdapter.setItem(key, value);
+      return;
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+    }
+  } catch {}
+}
+
+export function saveLocalCachedNotes(uid: string, notes: Note[]): void {
+  memoryNotesCache.set(uid, notes);
+  writeSyncStorage(`tgk_notes_${uid}`, JSON.stringify(notes.slice(0, 500)));
 }
 
 export function getLocalCachedNotes(uid: string): Note[] {
@@ -33,14 +54,12 @@ export function getLocalCachedNotes(uid: string): Note[] {
     return memoryNotesCache.get(uid)!;
   }
   try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(`tgk_notes_${uid}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          memoryNotesCache.set(uid, parsed);
-          return parsed;
-        }
+    const raw = readSyncStorage(`tgk_notes_${uid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        memoryNotesCache.set(uid, parsed);
+        return parsed;
       }
     }
   } catch {}
@@ -50,15 +69,11 @@ export function getLocalCachedNotes(uid: string): Note[] {
 export function recordLocalNoteTombstone(uid: string, tomb: NoteTombstone): void {
   let map = memoryNoteTombstones.get(uid);
   if (!map) {
-    map = {};
+    map = { ...getLocalNoteTombstones(uid) };
     memoryNoteTombstones.set(uid, map);
   }
   map[tomb.noteId] = tomb;
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`tgk_note_tombs_${uid}`, JSON.stringify(map));
-    }
-  } catch {}
+  writeSyncStorage(`tgk_note_tombs_${uid}`, JSON.stringify(map));
 }
 
 export function getLocalNoteTombstones(uid: string): Record<string, NoteTombstone> {
@@ -66,14 +81,12 @@ export function getLocalNoteTombstones(uid: string): Record<string, NoteTombston
     return memoryNoteTombstones.get(uid)!;
   }
   try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(`tgk_note_tombs_${uid}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          memoryNoteTombstones.set(uid, parsed);
-          return parsed;
-        }
+    const raw = readSyncStorage(`tgk_note_tombs_${uid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        memoryNoteTombstones.set(uid, parsed);
+        return parsed;
       }
     }
   } catch {}
@@ -92,11 +105,7 @@ export function removeLocalNoteTombstones(uid: string, noteIds: string[]): void 
   }
   if (!changed) return;
   memoryNoteTombstones.set(uid, map);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`tgk_note_tombs_${uid}`, JSON.stringify(map));
-    }
-  } catch {}
+  writeSyncStorage(`tgk_note_tombs_${uid}`, JSON.stringify(map));
 }
 
 export function removeLocalKeepTombstones(uid: string, externalKeepIds: string[]): void {
@@ -111,25 +120,17 @@ export function removeLocalKeepTombstones(uid: string, externalKeepIds: string[]
   }
   if (!changed) return;
   memoryKeepTombstones.set(uid, map);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`tgk_keep_tombs_${uid}`, JSON.stringify(map));
-    }
-  } catch {}
+  writeSyncStorage(`tgk_keep_tombs_${uid}`, JSON.stringify(map));
 }
 
 export function recordLocalKeepTombstone(uid: string, tomb: KeepTombstone): void {
   let map = memoryKeepTombstones.get(uid);
   if (!map) {
-    map = {};
+    map = { ...getLocalKeepTombstones(uid) };
     memoryKeepTombstones.set(uid, map);
   }
   map[tomb.externalKeepId] = tomb;
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`tgk_keep_tombs_${uid}`, JSON.stringify(map));
-    }
-  } catch {}
+  writeSyncStorage(`tgk_keep_tombs_${uid}`, JSON.stringify(map));
 }
 
 export function getLocalKeepTombstones(uid: string): Record<string, KeepTombstone> {
@@ -137,14 +138,12 @@ export function getLocalKeepTombstones(uid: string): Record<string, KeepTombston
     return memoryKeepTombstones.get(uid)!;
   }
   try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(`tgk_keep_tombs_${uid}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          memoryKeepTombstones.set(uid, parsed);
-          return parsed;
-        }
+    const raw = readSyncStorage(`tgk_keep_tombs_${uid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        memoryKeepTombstones.set(uid, parsed);
+        return parsed;
       }
     }
   } catch {}
@@ -240,26 +239,35 @@ export function cancelQueuedMutationsForNote(uid: string, noteId: string): void 
 }
 
 export function removeNoteFromLocalCache(uid: string, noteId: string): void {
-  const notes = memoryNotesCache.get(uid);
-  if (notes) {
-    memoryNotesCache.set(
-      uid,
-      notes.filter((n) => n.id !== noteId)
-    );
+  const notes = getLocalCachedNotes(uid);
+  if (notes.length > 0) {
+    const filtered = notes.filter((n) => n.id !== noteId);
+    if (filtered.length !== notes.length) {
+      saveLocalCachedNotes(uid, filtered);
+    }
   }
 }
 
 export function getCachedSyncedLabels(uid: string): string[] {
-  return memorySyncedLabels.get(uid) || [];
+  if (memorySyncedLabels.has(uid)) {
+    return memorySyncedLabels.get(uid)!;
+  }
+  try {
+    const raw = readSyncStorage(`tgk_labels_${uid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        memorySyncedLabels.set(uid, parsed);
+        return parsed;
+      }
+    }
+  } catch {}
+  return [];
 }
 
 export function saveCachedSyncedLabels(uid: string, labels: string[]): void {
   memorySyncedLabels.set(uid, labels);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`tgk_labels_${uid}`, JSON.stringify(labels));
-    }
-  } catch {}
+  writeSyncStorage(`tgk_labels_${uid}`, JSON.stringify(labels));
 }
 
 export function resolveUpdateConflict(

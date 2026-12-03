@@ -6,10 +6,18 @@ import {
   clearTombstonesForNotesInFirestore,
   computeSafeKeepTombstoneDocId,
   formatBulkFirestoreError,
+  getPreferredFirestoreDbKey,
   mergeSyncedNotesSnapshot,
   parseDocToNote,
+  setPreferredFirestoreDbKey,
   type BulkNoteOperationProgress,
 } from './src/lib/firestoreNotes';
+import {
+  getFirestoreDbHealth,
+  markFirestoreDbHealthy,
+  markFirestoreDbUnhealthy,
+  resetFirestoreDbHealth,
+} from './src/lib/firebase';
 import {
   applyOfflineQueueToNotes,
   cancelQueuedMutationsForNote,
@@ -26,6 +34,7 @@ import {
   recordLocalNoteTombstone,
   removeLocalKeepTombstones,
   removeLocalNoteTombstones,
+  removeNoteFromLocalCache,
   resolveUpdateConflict,
   saveCachedSyncedLabels,
   saveLocalCachedNotes,
@@ -40,6 +49,7 @@ import {
   importParsedKeepNotes,
   loadFailedKeepAttachments,
   loadKeepImportCheckpoint,
+  parseGoogleKeepTakeoutFiles,
   retryFailedKeepAttachments,
   saveKeepImportCheckpoint,
   setKeepRepairStorageAdapter,
@@ -1453,7 +1463,296 @@ async function runAllTests() {
   assert.equal(fallbackStore.get('fb_1')?.isInTrash, true);
   assert.equal(fallbackStore.get('fb_2')?.isInTrash, true);
 
-  console.log('PASS: All 19 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, bulk Trash/Restore, 124-note Keep delete, honest preview/recovery, and resilient sibling DB tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 20: Full 4-Note Google Keep Import -> Cloud Persistence -> Reload & Dashboard Routing
+  // ---------------------------------------------------------------------------
+  const UID_KEEP_4 = 'google_uid_keep_4_notes_test';
+  const UID_OTHER = 'google_uid_other_isolated_999';
+  clearOfflineMutationQueue(UID_KEEP_4);
+  clearOfflineMutationQueue(UID_OTHER);
+  clearFailedKeepAttachments(UID_KEEP_4);
+
+  const cloudDefaultNotes = new Map<string, Note>();
+  const nativeNoteKeepSafe = makeNote({
+    id: 'native_personal_note_1',
+    userId: UID_KEEP_4,
+    title: 'Native Tonygists Keep Note',
+    content: 'Must never be touched by Keep import or Keep delete',
+    importSource: undefined,
+  });
+  cloudDefaultNotes.set(nativeNoteKeepSafe.id, nativeNoteKeepSafe);
+
+  const fourKeepParsed: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'notes/keep_4_text',
+      title: 'Meeting Notes',
+      content: 'Quarterly planning agenda',
+      checklist: [],
+      labels: ['Work'],
+      color: '#FFF475',
+      isPinned: true,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000001000,
+      updatedAt: 1710000001000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+    {
+      externalKeepId: 'notes/keep_4_checklist',
+      title: 'Groceries',
+      content: '',
+      checklist: [
+        { id: 'c1', text: 'Milk', isChecked: false },
+        { id: 'c2', text: '  ↳ Oat Milk', isChecked: true },
+      ],
+      labels: ['Personal'],
+      color: '#CCFF90',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000002000,
+      updatedAt: 1710000002000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+    {
+      externalKeepId: 'notes/keep_4_archived',
+      title: 'Old Receipt Reference',
+      content: 'Archived reference number 9981',
+      checklist: [],
+      labels: ['Finance'],
+      color: '#D7AEFB',
+      isPinned: false,
+      isArchived: true,
+      isInTrash: false,
+      createdAt: 1710000003000,
+      updatedAt: 1710000003000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+    {
+      externalKeepId: 'notes/keep_4_active_4',
+      title: 'Studio Setup',
+      content: 'Microphone & lighting checklist',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000004000,
+      updatedAt: 1710000004000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+  ];
+
+  const import4Result = await importParsedKeepNotes({
+    uid: UID_KEEP_4,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: fourKeepParsed,
+    existingNotes: [nativeNoteKeepSafe],
+    reimportMode: 'skip_existing',
+    respectDeletedTombstones: true,
+    adapters: {
+      persistBatch: async (u, items) => {
+        for (const item of items) {
+          const prev = cloudDefaultNotes.get(item.id);
+          const mergedNote: Note = {
+            ...(prev || makeNote({ id: item.id, userId: u })),
+            ...item.data,
+            id: item.id,
+            userId: u,
+          };
+          cloudDefaultNotes.set(item.id, mergedNote);
+        }
+      },
+    },
+  });
+
+  assert.equal(import4Result.importedCount, 4, 'All 4 Keep notes must report importedCount === 4');
+  assert.equal(import4Result.failedCount, 0);
+  assert.equal(import4Result.activeImportedCount, 3, '3 Keep notes are active in Notes section');
+  assert.equal(import4Result.archivedImportedCount, 1, '1 Keep note is archived');
+  assert.equal(import4Result.trashedImportedCount, 0);
+  assert.equal(import4Result.savedNotes.length, 4, 'savedNotes must include all 4 persisted notes');
+  assert.equal(cloudDefaultNotes.size, 5, 'Cloud store holds 1 native note + 4 Keep notes');
+
+  // Simulate main dashboard hydration via mergeSyncedNotesSnapshot (androidDb empty/dead, defaultDb has all notes)
+  const reloadedSnapshot = mergeSyncedNotesSnapshot({
+    uid: UID_KEEP_4,
+    androidNotes: new Map(),
+    defaultNotes: cloudDefaultNotes,
+    remoteTombstones: new Map(),
+    localTombstones: getLocalNoteTombstones(UID_KEEP_4),
+  });
+
+  assert.equal(reloadedSnapshot.notes.length, 5, 'All 5 notes (1 native + 4 Keep) must appear after snapshot merge');
+  const dashboardActiveNotes = reloadedSnapshot.notes.filter((n) => !n.isInTrash && !n.isArchived);
+  const dashboardArchivedNotes = reloadedSnapshot.notes.filter((n) => !n.isInTrash && n.isArchived);
+  const importedVisible = reloadedSnapshot.notes.filter((n) => n.importSource === 'google_keep');
+  assert.equal(dashboardActiveNotes.length, 4, 'Active Notes view shows 1 native + 3 active Keep notes');
+  assert.equal(dashboardArchivedNotes.length, 1, 'Archive view shows 1 archived Keep note');
+  assert.equal(importedVisible.length, 4, 'Manage Imported shows all 4 Keep notes');
+
+  // Cache persistence + cross-account isolation
+  saveLocalCachedNotes(UID_KEEP_4, reloadedSnapshot.notes);
+  assert.equal(getLocalCachedNotes(UID_KEEP_4).length, 5);
+  assert.equal(getLocalCachedNotes(UID_OTHER).length, 0, 'Other signed-in user must not see UID_KEEP_4 Keep notes');
+
+  // ---------------------------------------------------------------------------
+  // TEST 21: Re-import Duplicate Prevention Skips Already Imported Keep Notes
+  // ---------------------------------------------------------------------------
+  const duplicateReimport4 = await importParsedKeepNotes({
+    uid: UID_KEEP_4,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: fourKeepParsed,
+    existingNotes: reloadedSnapshot.notes,
+    reimportMode: 'skip_existing',
+    respectDeletedTombstones: true,
+    adapters: {
+      persistBatch: async () => {
+        throw new Error('Duplicate notes should not trigger Firestore writes in skip_existing mode');
+      },
+    },
+  });
+
+  assert.equal(duplicateReimport4.alreadyImportedCount, 4);
+  assert.equal(duplicateReimport4.importedCount, 0);
+  assert.equal(duplicateReimport4.skippedDuplicates, 4);
+
+  // ---------------------------------------------------------------------------
+  // TEST 22: Bulk Delete 4 Imported Keep Notes Under Dead androidDb Failover + Cache Purge
+  // ---------------------------------------------------------------------------
+  const fourKeepNotes = reloadedSnapshot.notes.filter((n) => n.importSource === 'google_keep');
+  saveKeepImportCheckpoint(UID_KEEP_4, {
+    uid: UID_KEEP_4,
+    method: 'google_keep_api',
+    reimportMode: 'skip_existing',
+    totalDiscovered: 4,
+    completedExternalIds: fourKeepNotes.map((n) => n.externalKeepId!).filter(Boolean),
+    failedExternalIds: [],
+    updatedAt: Date.now(),
+  });
+  upsertFailedKeepAttachment(UID_KEEP_4, {
+    id: 'repair_4_att',
+    uid: UID_KEEP_4,
+    noteId: fourKeepNotes[0].id,
+    externalKeepId: fourKeepNotes[0].externalKeepId!,
+    noteTitle: fourKeepNotes[0].title,
+    filename: 'broken.png',
+    kind: 'image',
+    mimeType: 'image/png',
+    lastError: 'timeout',
+    attempts: 1,
+    updatedAt: Date.now(),
+  });
+
+  const keep4Progress: BulkNoteOperationProgress[] = [];
+  let androidFailCalls = 0;
+
+  const del4Res = await deleteImportedKeepNotes(UID_KEEP_4, [nativeNoteKeepSafe, ...fourKeepNotes], {
+    chunkSize: 2,
+    onProgress: (p) => keep4Progress.push(p),
+    adapters: {
+      getTargetsForNote: () => ['android', 'default'],
+      getAllOrderedTargets: () => ['android', 'default'],
+      commitChunkBatch: async (_u, batchIds, target) => {
+        if (target === 'android') {
+          androidFailCalls++;
+          throw Object.assign(new Error('Database android does not exist'), { code: 'not-found' });
+        }
+        for (const id of batchIds) {
+          cloudDefaultNotes.delete(id);
+        }
+      },
+      updateSingleNote: async (_u, noteId, target) => {
+        if (target === 'android') {
+          throw Object.assign(new Error('Database android does not exist'), { code: 'not-found' });
+        }
+        cloudDefaultNotes.delete(noteId);
+      },
+    },
+  });
+
+  assert.equal(del4Res.total, 4, 'Must target only the 4 Keep notes and exclude native note');
+  assert.equal(del4Res.succeededIds.length, 4, 'All 4 Keep notes must delete cleanly via defaultDb failover');
+  assert.equal(del4Res.failedItems.length, 0);
+  assert.equal(del4Res.cancelled, false);
+  assert.ok(androidFailCalls >= 1 && androidFailCalls <= 2, 'Degraded androidDb deprioritized after failing chunk 1');
+  assert.ok(cloudDefaultNotes.has(nativeNoteKeepSafe.id), 'Native note remains safe in cloud store');
+  assert.equal(cloudDefaultNotes.size, 1, 'All 4 Keep notes removed from cloud store');
+  assert.equal(loadFailedKeepAttachments(UID_KEEP_4).length, 0, 'Orphaned attachment repairs removed');
+  assert.deepEqual(loadKeepImportCheckpoint(UID_KEEP_4)?.completedExternalIds, [], 'Checkpoint purged deleted external IDs');
+  assert.equal(getLocalCachedNotes(UID_KEEP_4).length, 1, 'removeNoteFromLocalCache updated cached notes for UID_KEEP_4');
+  assert.equal(keep4Progress[keep4Progress.length - 1]?.phase, 'completed');
+
+  // Verify storage adapter reflects removeNoteFromLocalCache across simulated memory reset
+  removeNoteFromLocalCache(UID_KEEP_4, nativeNoteKeepSafe.id);
+  const persistedRawNotes = storage.getItem(`tgk_notes_${UID_KEEP_4}`);
+  assert.ok(persistedRawNotes !== null);
+  assert.deepEqual(JSON.parse(persistedRawNotes!), [], 'Persistent storage cache must reflect deleted notes');
+
+  // ---------------------------------------------------------------------------
+  // TEST 23: Firestore DB Health & Preferred DB State Helpers
+  // ---------------------------------------------------------------------------
+  resetFirestoreDbHealth();
+  setPreferredFirestoreDbKey(null);
+  assert.equal(getFirestoreDbHealth().android.status, 'unknown');
+  assert.equal(getFirestoreDbHealth().default.status, 'unknown');
+  markFirestoreDbUnhealthy('android', 'not-found');
+  markFirestoreDbHealthy('default');
+  setPreferredFirestoreDbKey('default');
+  assert.equal(getFirestoreDbHealth().android.status, 'unhealthy');
+  assert.equal(getFirestoreDbHealth().android.code, 'not-found');
+  assert.equal(getFirestoreDbHealth().default.status, 'healthy');
+  assert.equal(getPreferredFirestoreDbKey(), 'default');
+  resetFirestoreDbHealth();
+  setPreferredFirestoreDbKey(null);
+
+  // ---------------------------------------------------------------------------
+  // TEST 24: Google Takeout JSON Parser with Nested childListItems & Timestamps
+  // ---------------------------------------------------------------------------
+  const takeoutJsonPayload = JSON.stringify({
+    title: 'Project Tasks',
+    isPinned: true,
+    isArchived: false,
+    isTrashed: false,
+    color: 'TEAL',
+    createdTimestampUsec: 1710000000000000,
+    userEditedTimestampUsec: 1710000500000000,
+    labels: [{ name: 'Launch' }],
+    listContent: [
+      {
+        text: 'Parent Task',
+        isChecked: false,
+        childListItems: [
+          {
+            text: 'Subtask A',
+            isChecked: true,
+            childListItems: [{ text: 'Deep Subtask', isChecked: false }],
+          },
+        ],
+      },
+    ],
+  });
+  const syntheticJsonFile = new File([takeoutJsonPayload], 'Project Tasks.json', {
+    type: 'application/json',
+  });
+  const parsedTakeout = await parseGoogleKeepTakeoutFiles([syntheticJsonFile]);
+  assert.equal(parsedTakeout.length, 1);
+  assert.equal(parsedTakeout[0].title, 'Project Tasks');
+  assert.equal(parsedTakeout[0].isPinned, true);
+  assert.deepEqual(parsedTakeout[0].labels, ['Launch']);
+  assert.equal(parsedTakeout[0].checklist.length, 3, 'Nested childListItems must flatten accurately');
+  assert.equal(parsedTakeout[0].checklist[0].text, 'Parent Task');
+  assert.ok(parsedTakeout[0].checklist[1].text.includes('↳ Subtask A'));
+  assert.equal(parsedTakeout[0].checklist[1].isChecked, true);
+  assert.ok(parsedTakeout[0].checklist[2].text.includes('↳ Deep Subtask'));
+  assert.ok(parsedTakeout[0].externalKeepId.length <= 512);
+
+  console.log('PASS: All 24 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
 }
 
 runAllTests().catch((err) => {

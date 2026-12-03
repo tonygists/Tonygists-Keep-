@@ -25,7 +25,19 @@ import type {
 } from '../types';
 import { normalizeHexColor } from './colors';
 import { safeRandomId } from './id';
-import { androidDb, db, defaultDb, getFirebaseIdToken, handleFirestoreError, OperationType } from './firebase';
+import {
+  androidDb,
+  db,
+  defaultDb,
+  getFirebaseIdToken,
+  getFirestoreDbHealth,
+  handleFirestoreError,
+  hasConfiguredAndroidDb,
+  markFirestoreDbHealthy,
+  markFirestoreDbUnhealthy,
+  OperationType,
+  type FirestoreDbKey,
+} from './firebase';
 import {
   applyOfflineQueueToNotes,
   cancelQueuedMutationsForNote,
@@ -253,16 +265,48 @@ function parseDocToNoteTombstone(id: string, data: DocumentData): NoteTombstone 
 }
 
 // Tracks which Firestore database(s) hold each noteId so edits/deletes update all copies
-const noteDbTracker = new Map<string, Set<'android' | 'default'>>();
+const noteDbTracker = new Map<string, Set<FirestoreDbKey>>();
 
-let preferredDbKey: 'android' | 'default' | null = null;
+let preferredDbKey: FirestoreDbKey | null = null;
 
-export function getPreferredFirestoreDbKey(): 'android' | 'default' | null {
+export function getPreferredFirestoreDbKey(): FirestoreDbKey | null {
   return preferredDbKey;
 }
 
-function getOrderedDbTargets(): Array<{ key: 'android' | 'default'; db: Firestore }> {
+export function setPreferredFirestoreDbKey(key: FirestoreDbKey | null): void {
+  preferredDbKey = key;
+}
+
+function getOrderedDbTargets(): Array<{ key: FirestoreDbKey; db: Firestore }> {
+  const health = getFirestoreDbHealth();
+  const androidUnhealthy = health.android.status === 'unhealthy';
+  const defaultUnhealthy = health.default.status === 'unhealthy';
+
+  if (androidUnhealthy && !defaultUnhealthy) {
+    return [
+      { key: 'default', db: defaultDb },
+      { key: 'android', db: androidDb },
+    ];
+  }
+  if (defaultUnhealthy && !androidUnhealthy) {
+    return [
+      { key: 'android', db: androidDb },
+      { key: 'default', db: defaultDb },
+    ];
+  }
   if (preferredDbKey === 'default') {
+    return [
+      { key: 'default', db: defaultDb },
+      { key: 'android', db: androidDb },
+    ];
+  }
+  if (preferredDbKey === 'android') {
+    return [
+      { key: 'android', db: androidDb },
+      { key: 'default', db: defaultDb },
+    ];
+  }
+  if (!hasConfiguredAndroidDb && health.default.status === 'healthy') {
     return [
       { key: 'default', db: defaultDb },
       { key: 'android', db: androidDb },
@@ -274,15 +318,34 @@ function getOrderedDbTargets(): Array<{ key: 'android' | 'default'; db: Firestor
   ];
 }
 
-function getTargetDbsForNote(noteId: string): Array<{ key: 'android' | 'default'; db: Firestore }> {
+function getTargetDbsForNote(noteId: string): Array<{ key: FirestoreDbKey; db: Firestore }> {
+  const ordered = getOrderedDbTargets();
   const tracked = noteDbTracker.get(noteId);
   if (!tracked || tracked.size === 0) {
-    return getOrderedDbTargets().slice(0, 1);
+    return ordered.slice(0, 1);
   }
-  const targets: Array<{ key: 'android' | 'default'; db: Firestore }> = [];
-  if (tracked.has('android')) targets.push({ key: 'android', db: androidDb });
-  if (tracked.has('default')) targets.push({ key: 'default', db: defaultDb });
-  return targets.length > 0 ? targets : getOrderedDbTargets().slice(0, 1);
+  const targets = ordered.filter((t) => tracked.has(t.key));
+  return targets.length > 0 ? targets : ordered.slice(0, 1);
+}
+
+function markDbHealthFromError(
+  key: FirestoreDbKey,
+  err: unknown,
+  context: 'doc' | 'db' = 'db'
+): void {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || '').toLowerCase();
+  const isTimeout = Boolean((err as any)?.isTimeout) || code === 'deadline-exceeded' || msg.includes('timed out');
+  if (
+    isTimeout ||
+    code === 'unavailable' ||
+    code === 'failed-precondition' ||
+    code === 'unimplemented' ||
+    (context === 'db' && code === 'not-found') ||
+    (code === 'not-found' && msg.includes('database'))
+  ) {
+    markFirestoreDbUnhealthy(key, code || (isTimeout ? 'deadline-exceeded' : 'unavailable'));
+  }
 }
 
 export interface MergeSnapshotInput {
@@ -721,9 +784,13 @@ export function subscribeToNotes(
     { includeMetadataChanges: true },
     (snapshot) => {
       const removedIds = new Set<string>();
-      for (const change of snapshot.docChanges()) {
-        if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
-          removedIds.add(change.doc.id);
+      const isServerBacked = !snapshot.metadata.fromCache;
+
+      if (isServerBacked) {
+        for (const change of snapshot.docChanges()) {
+          if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
+            removedIds.add(change.doc.id);
+          }
         }
       }
 
@@ -734,7 +801,8 @@ export function subscribeToNotes(
         androidMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
       }
 
-      if (!snapshot.metadata.fromCache) {
+      if (isServerBacked) {
+        markFirestoreDbHealthy('android');
         const pendingIds = getQueuedCreateOrUpdateNoteIds(uid);
         for (const prevId of androidKnownIds) {
           if (
@@ -753,9 +821,8 @@ export function subscribeToNotes(
       androidReady = true;
       androidErrored = false;
       if (
-        (snapshot.docs.length > 0 && !snapshot.metadata.fromCache) ||
-        (!snapshot.metadata.fromCache && defaultErrored) ||
-        (snapshot.docs.length > 0 && preferredDbKey === null)
+        isServerBacked &&
+        (snapshot.docs.length > 0 || defaultErrored || getFirestoreDbHealth().default.status === 'unhealthy')
       ) {
         preferredDbKey = 'android';
       }
@@ -763,14 +830,16 @@ export function subscribeToNotes(
     },
     (error) => {
       androidErrored = true;
+      markDbHealthFromError('android', error, 'db');
       if (defaultReady) {
         preferredDbKey = 'default';
+        reconcileAndEmit();
       }
-      if (defaultErrored || defaultReady) {
+      if (defaultErrored) {
         try {
           handleFirestoreError(error, OperationType.LIST, path);
         } catch (e: any) {
-          if (defaultErrored) onError?.(e);
+          onError?.(e);
         }
       }
     }
@@ -781,9 +850,13 @@ export function subscribeToNotes(
     { includeMetadataChanges: true },
     (snapshot) => {
       const removedIds = new Set<string>();
-      for (const change of snapshot.docChanges()) {
-        if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
-          removedIds.add(change.doc.id);
+      const isServerBacked = !snapshot.metadata.fromCache;
+
+      if (isServerBacked) {
+        for (const change of snapshot.docChanges()) {
+          if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
+            removedIds.add(change.doc.id);
+          }
         }
       }
 
@@ -794,7 +867,8 @@ export function subscribeToNotes(
         defaultMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
       }
 
-      if (!snapshot.metadata.fromCache) {
+      if (isServerBacked) {
+        markFirestoreDbHealthy('default');
         const pendingIds = getQueuedCreateOrUpdateNoteIds(uid);
         for (const prevId of defaultKnownIds) {
           if (
@@ -812,13 +886,20 @@ export function subscribeToNotes(
 
       defaultReady = true;
       defaultErrored = false;
-      if (androidErrored || (snapshot.docs.length > 0 && androidMap.size === 0)) {
+      const health = getFirestoreDbHealth();
+      if (
+        androidErrored ||
+        health.android.status === 'unhealthy' ||
+        (isServerBacked && snapshot.docs.length > 0 && androidMap.size === 0) ||
+        (isServerBacked && !hasConfiguredAndroidDb && preferredDbKey === null)
+      ) {
         preferredDbKey = 'default';
       }
       reconcileAndEmit(new Set(), removedIds);
     },
     (error) => {
       defaultErrored = true;
+      markDbHealthFromError('default', error, 'db');
       if (androidReady) {
         preferredDbKey = 'android';
       }
@@ -1052,14 +1133,23 @@ export function subscribeToEntitlement(
   emailVerified: boolean,
   onUpdate: (state: EntitlementState) => void
 ): () => void {
-  let adminUnlocked = false;
-  let subActive = false;
-  let subPeriodEndMs: number | null = null;
+  let adminAndroid = false;
+  let adminDefault = false;
+  let subAndroidActive = false;
+  let subDefaultActive = false;
+  let subAndroidEndMs: number | null = null;
+  let subDefaultEndMs: number | null = null;
 
   const isAdminEmail =
     Boolean(emailVerified) && (email || '').toLowerCase() === 'tonygists@gmail.com';
 
   const emit = () => {
+    const adminUnlocked = adminAndroid || adminDefault;
+    const subActive = subAndroidActive || subDefaultActive;
+    const subPeriodEndMs =
+      subAndroidEndMs && subDefaultEndMs
+        ? Math.max(subAndroidEndMs, subDefaultEndMs)
+        : subDefaultEndMs ?? subAndroidEndMs ?? null;
     if (isAdminEmail || adminUnlocked) {
       onUpdate({
         tier: 'admin',
@@ -1086,47 +1176,63 @@ export function subscribeToEntitlement(
 
   emit();
 
-  const unsubAdmin = onSnapshot(
-    doc(db, 'users', uid, 'adminAccess', 'current'),
-    (snap) => {
-      if (snap.exists()) {
-        const d = snap.data();
-        adminUnlocked = d.unlocked === true && d.revokedAtMs == null;
-      } else {
-        adminUnlocked = false;
+  const listenAdmin = (targetDb: Firestore, isDefault: boolean) =>
+    onSnapshot(
+      doc(targetDb, 'users', uid, 'adminAccess', 'current'),
+      (snap) => {
+        const unlocked = snap.exists()
+          ? snap.data().unlocked === true && snap.data().revokedAtMs == null
+          : false;
+        if (isDefault) adminDefault = unlocked;
+        else adminAndroid = unlocked;
+        emit();
+      },
+      () => {
+        if (isDefault) adminDefault = false;
+        else adminAndroid = false;
+        emit();
       }
-      emit();
-    },
-    () => {
-      adminUnlocked = false;
-      emit();
-    }
-  );
+    );
 
-  const unsubSub = onSnapshot(
-    doc(db, 'users', uid, 'subscription', 'current'),
-    (snap) => {
-      if (snap.exists()) {
-        const d = snap.data();
-        const status = String(d.status || 'inactive');
-        const endMs = typeof d.currentPeriodEndMs === 'number' ? d.currentPeriodEndMs : 0;
-        subPeriodEndMs = endMs || null;
-        subActive = ['active', 'non_renewing'].includes(status) && endMs > Date.now();
-      } else {
-        subActive = false;
-        subPeriodEndMs = null;
+  const listenSub = (targetDb: Firestore, isDefault: boolean) =>
+    onSnapshot(
+      doc(targetDb, 'users', uid, 'subscription', 'current'),
+      (snap) => {
+        let active = false;
+        let endMsVal: number | null = null;
+        if (snap.exists()) {
+          const d = snap.data();
+          const status = String(d.status || 'inactive');
+          const endMs = typeof d.currentPeriodEndMs === 'number' ? d.currentPeriodEndMs : 0;
+          endMsVal = endMs || null;
+          active = ['active', 'non_renewing'].includes(status) && endMs > Date.now();
+        }
+        if (isDefault) {
+          subDefaultActive = active;
+          subDefaultEndMs = endMsVal;
+        } else {
+          subAndroidActive = active;
+          subAndroidEndMs = endMsVal;
+        }
+        emit();
+      },
+      () => {
+        if (isDefault) subDefaultActive = false;
+        else subAndroidActive = false;
+        emit();
       }
-      emit();
-    },
-    () => {
-      subActive = false;
-      emit();
-    }
-  );
+    );
+
+  const unsubAdminAndroid = listenAdmin(androidDb, false);
+  const unsubAdminDefault = listenAdmin(defaultDb, true);
+  const unsubSubAndroid = listenSub(androidDb, false);
+  const unsubSubDefault = listenSub(defaultDb, true);
 
   return () => {
-    unsubAdmin();
-    unsubSub();
+    unsubAdminAndroid();
+    unsubAdminDefault();
+    unsubSubAndroid();
+    unsubSubDefault();
   };
 }
 
@@ -1315,7 +1421,7 @@ export async function batchUpsertNotesInFirestore(
 
     const commitToDb = async (
       targetDb: Firestore,
-      dbKey: 'android' | 'default',
+      dbKey: FirestoreDbKey,
       stripCreatedAt = false
     ) => {
       const batch = writeBatch(targetDb);
@@ -1336,9 +1442,10 @@ export async function batchUpsertNotesInFirestore(
         timeoutMs,
         `Firestore batch upsert (${chunk.length} notes)`
       );
+      markFirestoreDbHealthy(dbKey);
       preferredDbKey = dbKey;
       for (const entry of chunk) {
-        const existing = noteDbTracker.get(entry.id) || new Set<'android' | 'default'>();
+        const existing = noteDbTracker.get(entry.id) || new Set<FirestoreDbKey>();
         existing.add(dbKey);
         noteDbTracker.set(entry.id, existing);
       }
@@ -1348,6 +1455,7 @@ export async function batchUpsertNotesInFirestore(
     try {
       await commitToDb(primary.db, primary.key, false);
     } catch (primaryError: any) {
+      markDbHealthFromError(primary.key, primaryError, 'db');
       const code = String(primaryError?.code || '').toLowerCase();
       const msg = String(primaryError?.message || '').toLowerCase();
       let recovered = false;
@@ -1361,18 +1469,27 @@ export async function batchUpsertNotesInFirestore(
         try {
           await commitToDb(primary.db, primary.key, true);
           recovered = true;
-        } catch {
-          // Fall through to secondary DB
+        } catch (retryPrimaryErr) {
+          markDbHealthFromError(primary.key, retryPrimaryErr, 'db');
         }
       }
       if (!recovered) {
+        console.warn('[Firestore] Primary batch upsert failed, failing over to secondary DB:', {
+          uid,
+          path,
+          count: chunk.length,
+          primaryDb: primary.key,
+          secondaryDb: secondary.key,
+          code: code || 'unknown',
+        });
         try {
           await commitToDb(secondary.db, secondary.key, false);
-        } catch {
+        } catch (secondaryError: any) {
           try {
             await commitToDb(secondary.db, secondary.key, true);
-          } catch {
-            handleFirestoreError(primaryError, OperationType.WRITE, path);
+          } catch (finalSecondaryErr: any) {
+            markDbHealthFromError(secondary.key, finalSecondaryErr || secondaryError, 'db');
+            handleFirestoreError(finalSecondaryErr || secondaryError || primaryError, OperationType.WRITE, path);
           }
         }
       }
@@ -1397,19 +1514,23 @@ export async function createNoteInFirestore(
         timeoutMs,
         'Firestore note create'
       );
+      markFirestoreDbHealthy(primary.key);
       preferredDbKey = primary.key;
       noteDbTracker.set(noteId, new Set([primary.key]));
-    } catch (primaryError) {
+    } catch (primaryError: any) {
+      markDbHealthFromError(primary.key, primaryError, 'db');
       try {
         await withFirestoreTimeout(
           setDoc(doc(secondary.db, 'users', uid, 'notes', noteId), payload, { merge: true }),
           timeoutMs,
           'Firestore fallback note create'
         );
+        markFirestoreDbHealthy(secondary.key);
         preferredDbKey = secondary.key;
         noteDbTracker.set(noteId, new Set([secondary.key]));
-      } catch {
-        handleFirestoreError(primaryError, OperationType.CREATE, path);
+      } catch (secondaryError) {
+        markDbHealthFromError(secondary.key, secondaryError, 'db');
+        handleFirestoreError(secondaryError || primaryError, OperationType.CREATE, path);
       }
     }
   };
@@ -2158,8 +2279,29 @@ async function runResilientBulkNoteOperation(params: {
   const succeededSet = new Set<string>();
   const failedMap = new Map<string, BulkNoteFailure>();
   const deprioritizedDbs = new Set<BulkOperationDbKey>();
+  if (!opts.adapters) {
+    const health = getFirestoreDbHealth();
+    if (health.android.status === 'unhealthy' && health.default.status !== 'unhealthy') {
+      deprioritizedDbs.add('android');
+    } else if (health.default.status === 'unhealthy' && health.android.status !== 'unhealthy') {
+      deprioritizedDbs.add('default');
+    }
+  }
   let cancelled = false;
   let refreshedAuthOnce = false;
+
+  const isTransportDegradedCode = (code: string) =>
+    code === 'deadline-exceeded' ||
+    code === 'unavailable' ||
+    code === 'failed-precondition' ||
+    code === 'not-found';
+
+  const markDbDegraded = (key: BulkOperationDbKey, code: string) => {
+    deprioritizedDbs.add(key);
+    if (!opts.adapters && isTransportDegradedCode(code)) {
+      markFirestoreDbUnhealthy(key, code);
+    }
+  };
 
   const orderWithHealth = (keys: BulkOperationDbKey[]): BulkOperationDbKey[] => {
     if (deprioritizedDbs.size === 0) return keys;
@@ -2195,7 +2337,6 @@ async function runResilientBulkNoteOperation(params: {
     for (const k of [...tracked, ...allOrdered]) {
       if (!rawOrderedTargets.includes(k)) rawOrderedTargets.push(k);
     }
-    const orderedTargets = orderWithHealth(rawOrderedTargets);
 
     let lastErr: unknown = null;
 
@@ -2213,8 +2354,9 @@ async function runResilientBulkNoteOperation(params: {
         }
       }
 
+      const orderedTargets = orderWithHealth(rawOrderedTargets);
       let shouldRetryAttempt = false;
-      const failedTransportInAttempt: BulkOperationDbKey[] = [];
+      const failedInAttempt: Array<{ key: BulkOperationDbKey; code: string }> = [];
 
       for (const dbKey of orderedTargets) {
         if (signal?.aborted) {
@@ -2225,12 +2367,12 @@ async function runResilientBulkNoteOperation(params: {
         try {
           await updateSingleFn(uid, noteId, dbKey);
 
-          for (const badKey of failedTransportInAttempt) {
-            if (badKey !== dbKey) deprioritizedDbs.add(badKey);
+          for (const bad of failedInAttempt) {
+            if (bad.key !== dbKey) markDbDegraded(bad.key, bad.code);
           }
 
-          // Best-effort secondary mirror if tracked on other DBs
-          const otherTargets = tracked.filter((k) => k !== dbKey);
+          // Best-effort secondary mirror if tracked on other healthy DBs
+          const otherTargets = tracked.filter((k) => k !== dbKey && !deprioritizedDbs.has(k));
           for (const extraKey of otherTargets) {
             updateSingleFn(uid, noteId, extraKey).catch(() => {});
           }
@@ -2244,12 +2386,14 @@ async function runResilientBulkNoteOperation(params: {
           const info = formatBulkFirestoreError(err);
 
           if (info.code === 'not-found') {
+            failedInAttempt.push({ key: dbKey, code: info.code });
             // Try fallback DB target immediately
             continue;
           }
 
-          if (info.code === 'deadline-exceeded' || info.code === 'unavailable') {
-            failedTransportInAttempt.push(dbKey);
+          if (isTransportDegradedCode(info.code)) {
+            failedInAttempt.push({ key: dbKey, code: info.code });
+            markDbDegraded(dbKey, info.code);
           }
 
           if (
@@ -2319,6 +2463,8 @@ async function runResilientBulkNoteOperation(params: {
 
       let chunkCommitted = false;
       let committedDbKey: BulkOperationDbKey = primaryKey;
+      const failedChunkKeys: Array<{ key: BulkOperationDbKey; code: string }> = [];
+
       const tryCommitChunkOnKey = async (targetKey: BulkOperationDbKey): Promise<boolean> => {
         try {
           await commitChunkFn(uid, groupIds, targetKey);
@@ -2326,6 +2472,7 @@ async function runResilientBulkNoteOperation(params: {
           return true;
         } catch (chunkErr) {
           const info = formatBulkFirestoreError(chunkErr);
+          const rawCode = String((chunkErr as any)?.code || info.code || '').toLowerCase();
           if (
             (info.code === 'permission-denied' || info.code === 'unauthenticated') &&
             !refreshedAuthOnce
@@ -2338,14 +2485,16 @@ async function runResilientBulkNoteOperation(params: {
               return true;
             } catch (retryChunkErr) {
               const retryInfo = formatBulkFirestoreError(retryChunkErr);
-              if (retryInfo.code === 'deadline-exceeded' || retryInfo.code === 'unavailable') {
-                deprioritizedDbs.add(targetKey);
+              failedChunkKeys.push({ key: targetKey, code: retryInfo.code });
+              if (isTransportDegradedCode(retryInfo.code)) {
+                markDbDegraded(targetKey, retryInfo.code);
               }
               return false;
             }
           }
-          if (info.code === 'deadline-exceeded' || info.code === 'unavailable') {
-            deprioritizedDbs.add(targetKey);
+          failedChunkKeys.push({ key: targetKey, code: rawCode || info.code });
+          if (isTransportDegradedCode(rawCode || info.code)) {
+            markDbDegraded(targetKey, rawCode || info.code);
           }
           return false;
         }
@@ -2360,13 +2509,16 @@ async function runResilientBulkNoteOperation(params: {
           if (signal?.aborted) break;
           if (await tryCommitChunkOnKey(altKey)) {
             chunkCommitted = true;
+            for (const bad of failedChunkKeys) {
+              if (bad.key !== altKey) markDbDegraded(bad.key, bad.code);
+            }
             break;
           }
         }
       }
 
       if (chunkCommitted) {
-        // Best-effort sync to any secondary DB where notes also exist
+        // Best-effort sync to any healthy secondary DB where notes also exist
         const secondaryIdsByDb = new Map<BulkOperationDbKey, string[]>();
         for (const id of groupIds) {
           for (const extraKey of getTargetsForNoteFn(id)) {
@@ -2652,7 +2804,7 @@ export async function batchDeleteNotesForeverInFirestore(
     },
   };
 
-  const addForeverOpsToBatch = (
+  const addCoreForeverOpsToBatch = (
     batch: ReturnType<typeof writeBatch>,
     targetDb: Firestore,
     u: string,
@@ -2673,24 +2825,33 @@ export async function batchDeleteNotesForeverInFirestore(
       },
       { merge: true }
     );
-    if (ext) {
-      const keepDocId = computeSafeKeepTombstoneDocId(ext);
-      batch.set(
-        doc(targetDb, 'users', u, 'keepTombstones', keepDocId),
-        {
-          externalKeepId: ext,
-          noteId: id,
-          userId: u,
-          deletedAt: Timestamp.fromMillis(now),
-          deletedAtMs: now,
-        },
-        { merge: true }
-      );
-    }
+  };
+
+  const addKeepTombstoneOpToBatch = (
+    batch: ReturnType<typeof writeBatch>,
+    targetDb: Firestore,
+    u: string,
+    id: string
+  ) => {
+    const ext = extMap.get(id);
+    if (!ext) return;
+    const keepDocId = computeSafeKeepTombstoneDocId(ext);
+    batch.set(
+      doc(targetDb, 'users', u, 'keepTombstones', keepDocId),
+      {
+        externalKeepId: ext,
+        noteId: id,
+        userId: u,
+        deletedAt: Timestamp.fromMillis(now),
+        deletedAtMs: now,
+      },
+      { merge: true }
+    );
   };
 
   const commitForeverBatchToDb = async (
     targetDb: Firestore,
+    dbKey: BulkOperationDbKey,
     u: string,
     chunkIds: string[],
     timeoutMs: number,
@@ -2698,9 +2859,85 @@ export async function batchDeleteNotesForeverInFirestore(
   ) => {
     const batch = writeBatch(targetDb);
     for (const id of chunkIds) {
-      addForeverOpsToBatch(batch, targetDb, u, id);
+      addCoreForeverOpsToBatch(batch, targetDb, u, id);
+      addKeepTombstoneOpToBatch(batch, targetDb, u, id);
     }
-    await withFirestoreTimeout(batch.commit(), timeoutMs, label);
+    try {
+      await withFirestoreTimeout(batch.commit(), timeoutMs, label);
+      markFirestoreDbHealthy(dbKey);
+    } catch (err: any) {
+      const code = String(err?.code || '').toLowerCase();
+      // If DB endpoint itself is unreachable/missing/timed out, fail over immediately to sibling DB
+      if (
+        Boolean(err?.isTimeout) ||
+        code === 'deadline-exceeded' ||
+        code === 'unavailable' ||
+        code === 'not-found' ||
+        code === 'failed-precondition' ||
+        code === 'unimplemented'
+      ) {
+        markDbHealthFromError(dbKey, err, 'db');
+        throw err;
+      }
+
+      // Isolate keepTombstones rule/collision errors so note deletion is NEVER blocked by keepTombstones
+      const hasKeepMeta = chunkIds.some((id) => extMap.has(id));
+      if (hasKeepMeta) {
+        const coreBatch = writeBatch(targetDb);
+        for (const id of chunkIds) {
+          addCoreForeverOpsToBatch(coreBatch, targetDb, u, id);
+        }
+        try {
+          await withFirestoreTimeout(coreBatch.commit(), timeoutMs, `${label} (core)`);
+          markFirestoreDbHealthy(dbKey);
+          // Write keepTombstones best-effort individually so a single conflict cannot revert note deletes
+          for (const id of chunkIds) {
+            const ext = extMap.get(id);
+            if (!ext) continue;
+            const keepDocId = computeSafeKeepTombstoneDocId(ext);
+            const keepRef = doc(targetDb, 'users', u, 'keepTombstones', keepDocId);
+            setDoc(
+              keepRef,
+              {
+                externalKeepId: ext,
+                noteId: id,
+                userId: u,
+                deletedAt: Timestamp.fromMillis(now),
+                deletedAtMs: now,
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+          return;
+        } catch {
+          // Fall through to pure note-delete fallback
+        }
+      }
+
+      // Final batch safety net for permission/shape conflicts on legacy noteTombstones: delete notes first
+      const notesOnlyBatch = writeBatch(targetDb);
+      for (const id of chunkIds) {
+        notesOnlyBatch.delete(doc(targetDb, 'users', u, 'notes', id));
+      }
+      await withFirestoreTimeout(notesOnlyBatch.commit(), timeoutMs, `${label} (notes-only)`);
+      markFirestoreDbHealthy(dbKey);
+      for (const id of chunkIds) {
+        const ext = extMap.get(id);
+        setDoc(
+          doc(targetDb, 'users', u, 'noteTombstones', id),
+          {
+            noteId: id,
+            userId: u,
+            deletedAt: Timestamp.fromMillis(now),
+            deletedAtMs: now,
+            deletedByPlatform: 'web',
+            updatedAt: serverTimestamp(),
+            ...(ext ? { externalKeepId: ext } : {}),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+    }
   };
 
   const result = await runResilientBulkNoteOperation({
@@ -2711,6 +2948,7 @@ export async function batchDeleteNotesForeverInFirestore(
       const targetDb = getDbByKey(dbKey);
       await commitForeverBatchToDb(
         targetDb,
+        dbKey,
         u,
         chunkIds,
         timeoutMs,
@@ -2718,20 +2956,24 @@ export async function batchDeleteNotesForeverInFirestore(
       );
       preferredDbKey = dbKey;
 
-      // Mirror delete + tombstones to the sibling DB in background so no orphan copy survives
+      // Mirror delete + tombstones to the sibling DB in background only if it is not known dead
       const otherKey: BulkOperationDbKey = dbKey === 'android' ? 'default' : 'android';
-      commitForeverBatchToDb(
-        getDbByKey(otherKey),
-        u,
-        chunkIds,
-        timeoutMs,
-        `Mirror Delete Forever batch (${chunkIds.length} notes)`
-      ).catch(() => {});
+      if (getFirestoreDbHealth()[otherKey].status !== 'unhealthy') {
+        commitForeverBatchToDb(
+          getDbByKey(otherKey),
+          otherKey,
+          u,
+          chunkIds,
+          timeoutMs,
+          `Mirror Delete Forever batch (${chunkIds.length} notes)`
+        ).catch(() => {});
+      }
     },
     defaultUpdateSingle: async (u, noteId, dbKey, timeoutMs) => {
       const targetDb = getDbByKey(dbKey);
       await commitForeverBatchToDb(
         targetDb,
+        dbKey,
         u,
         [noteId],
         timeoutMs,
@@ -2740,13 +2982,16 @@ export async function batchDeleteNotesForeverInFirestore(
       preferredDbKey = dbKey;
 
       const otherKey: BulkOperationDbKey = dbKey === 'android' ? 'default' : 'android';
-      commitForeverBatchToDb(
-        getDbByKey(otherKey),
-        u,
-        [noteId],
-        timeoutMs,
-        `Mirror delete note ${noteId} forever`
-      ).catch(() => {});
+      if (getFirestoreDbHealth()[otherKey].status !== 'unhealthy') {
+        commitForeverBatchToDb(
+          getDbByKey(otherKey),
+          otherKey,
+          u,
+          [noteId],
+          timeoutMs,
+          `Mirror delete note ${noteId} forever`
+        ).catch(() => {});
+      }
     },
   });
 
