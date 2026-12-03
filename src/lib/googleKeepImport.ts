@@ -29,6 +29,7 @@ import {
   appendNoteAttachmentsInFirestore,
   batchDeleteNotesForeverInFirestore,
   batchUpsertNotesInFirestore,
+  clearTombstonesForNotesInFirestore,
   createNoteInFirestore,
   mergeUniqueMediaUrls,
   updateNoteInFirestore,
@@ -267,6 +268,7 @@ export interface KeepImportProgress {
     | 'interrupted';
   totalDiscovered: number;
   alreadyImportedCount: number;
+  previouslyDeletedCount: number;
   totalEligible: number;
   completedEligible: number;
   remainingEligible: number;
@@ -304,9 +306,11 @@ export interface KeepImportResult {
   /** Alias for totalDiscovered */
   totalFound: number;
   alreadyImportedCount: number;
+  previouslyDeletedCount: number;
   totalEligible: number;
   importedCount: number;
   updatedCount: number;
+  savedNotes: Note[];
   skippedDuplicates: number;
   intraBatchSkipped: number;
   invalidSkipped: number;
@@ -364,6 +368,10 @@ export interface KeepImportAdapters {
     noteId: string,
     patch: Partial<Note>,
     timeoutMs: number
+  ) => Promise<void>;
+  clearTombstones?: (
+    uid: string,
+    items: Array<{ noteId: string; externalKeepId?: string }>
   ) => Promise<void>;
   appendNoteAttachments?: (
     uid: string,
@@ -2289,6 +2297,7 @@ export async function importParsedKeepNotes(options: {
   const persistBatch = adapters?.persistBatch || batchUpsertNotesInFirestore;
   const persistSingleCreate = adapters?.persistSingleCreate || createNoteInFirestore;
   const persistSingleUpdate = adapters?.persistSingleUpdate || updateNoteInFirestore;
+  const clearTombstonesFn = adapters?.clearTombstones || clearTombstonesForNotesInFirestore;
   const appendNoteAttachmentsFn =
     adapters?.appendNoteAttachments ||
     (async (
@@ -2373,7 +2382,9 @@ export async function importParsedKeepNotes(options: {
   const totalDiscovered = parsedNotes.length;
   const seenInBatch = new Set<string>();
   const eligibleEntries: EligibleEntry[] = [];
+  const savedNotes: Note[] = [];
   let alreadyImportedCount = 0;
+  let previouslyDeletedCount = 0;
   let intraBatchSkipped = 0;
   let invalidSkipped = 0;
   let plannedAttachmentsTotal = 0;
@@ -2417,15 +2428,17 @@ export async function importParsedKeepNotes(options: {
       continue;
     }
 
-    if (respectDeletedTombstones && deletedKeepIds?.has(item.externalKeepId)) {
-      alreadyImportedCount++;
-      pushLog(
-        'info',
-        'Scanning eligible notes',
-        `Skipped previously deleted Keep note (${item.externalKeepId}) to respect user deletion tombstone.`,
-        item.externalKeepId
-      );
-      continue;
+    if (deletedKeepIds?.has(item.externalKeepId)) {
+      if (respectDeletedTombstones) {
+        previouslyDeletedCount++;
+        pushLog(
+          'info',
+          'Scanning eligible notes',
+          `Skipped previously deleted Keep note (${item.externalKeepId}) to respect user deletion tombstone.`,
+          item.externalKeepId
+        );
+        continue;
+      }
     }
 
     const existingMatch = existingImportedByExternalId.get(item.externalKeepId) || null;
@@ -2459,7 +2472,7 @@ export async function importParsedKeepNotes(options: {
   }
 
   const totalEligible = eligibleEntries.length;
-  const skippedDuplicates = alreadyImportedCount + intraBatchSkipped;
+  const skippedDuplicates = alreadyImportedCount + intraBatchSkipped + previouslyDeletedCount;
 
   let importedCount = 0;
   let updatedCount = 0;
@@ -2526,7 +2539,9 @@ export async function importParsedKeepNotes(options: {
     const remainingEligible = Math.max(0, totalEligible - completedEligible);
     const notesProgressPct =
       totalEligible === 0
-        ? 100
+        ? previouslyDeletedCount > 0
+          ? 0
+          : 100
         : phase === 'done'
           ? 100
           : Math.min(99, Math.round((completedEligible / totalEligible) * 100));
@@ -2545,13 +2560,15 @@ export async function importParsedKeepNotes(options: {
 
     // Main import bar reaches 100% as soon as all eligible notes settle; attachments run asynchronously in background
     const progressPct =
-      phase === 'done'
-        ? 100
-        : totalEligible === 0
-          ? phase === 'interrupted'
-            ? 0
-            : 100
-          : Math.min(99, Math.round((completedEligible / totalEligible) * 100));
+      totalEligible === 0 && previouslyDeletedCount > 0
+        ? 0
+        : phase === 'done'
+          ? 100
+          : totalEligible === 0
+            ? phase === 'interrupted'
+              ? 0
+              : 100
+            : Math.min(99, Math.round((completedEligible / totalEligible) * 100));
 
     const pendingCount =
       phase === 'done' || phase === 'interrupted' ? 0 : retryQueue.length;
@@ -2560,6 +2577,7 @@ export async function importParsedKeepNotes(options: {
       phase,
       totalDiscovered,
       alreadyImportedCount,
+      previouslyDeletedCount,
       totalEligible,
       completedEligible,
       remainingEligible,
@@ -2596,7 +2614,9 @@ export async function importParsedKeepNotes(options: {
     'Scanning eligible notes',
     totalEligible > 0
       ? `Queued ${totalEligible} note${totalEligible === 1 ? '' : 's'} across ${Math.min(workerConcurrency, Math.max(1, totalEligible))} workers`
-      : 'All notes already imported',
+      : previouslyDeletedCount > 0
+        ? `${previouslyDeletedCount} previously deleted note${previouslyDeletedCount === 1 ? '' : 's'} skipped (enable recovery to import)`
+        : 'All notes already in workspace',
     totalEligible > 0 ? `${totalEligible} notes queued` : '0 remaining',
     true
   );
@@ -2615,6 +2635,9 @@ export async function importParsedKeepNotes(options: {
 
     const existingImageUris = existingMatch ? [...existingMatch.imageUris] : [];
     const existingAudioUris = existingMatch ? [...existingMatch.audioUris] : [];
+    const effectiveUpdatedAt = !respectDeletedTombstones
+      ? Math.max(now, item.updatedAt)
+      : item.updatedAt;
     const noteSnapshot: Note = {
       id: targetNoteId,
       userId: uid,
@@ -2632,7 +2655,7 @@ export async function importParsedKeepNotes(options: {
       audioUris: existingAudioUris,
       reminderTime: existingMatch?.reminderTime ?? null,
       createdAt: existingMatch?.createdAt ?? item.createdAt,
-      updatedAt: item.updatedAt,
+      updatedAt: effectiveUpdatedAt,
       importSource: 'google_keep',
       externalKeepId: extId,
       importedAt: existingMatch?.importedAt ?? now,
@@ -2641,6 +2664,7 @@ export async function importParsedKeepNotes(options: {
       importedMethod: item.method,
     };
 
+    savedNotes.push(noteSnapshot);
     existingImportedByExternalId.set(extId, noteSnapshot);
     existingImportedByNoteId.set(targetNoteId, noteSnapshot);
 
@@ -2724,6 +2748,10 @@ export async function importParsedKeepNotes(options: {
       };
     }
 
+    const effectiveUpdatedAt = !respectDeletedTombstones
+      ? Math.max(now, item.updatedAt)
+      : item.updatedAt;
+
     return {
       id: targetNoteId,
       mode: 'create',
@@ -2740,7 +2768,7 @@ export async function importParsedKeepNotes(options: {
         drawingUris: [],
         audioUris: [],
         createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
+        updatedAt: effectiveUpdatedAt,
         importSource: 'google_keep',
         externalKeepId: item.externalKeepId,
         importedAt: now,
@@ -2762,6 +2790,15 @@ export async function importParsedKeepNotes(options: {
       updatedAt: Date.now(),
     });
   };
+
+  // If recovering previously deleted notes, clear their tombstones first so they are never suppressed
+  if (!respectDeletedTombstones && eligibleEntries.length > 0) {
+    const toClear = eligibleEntries.map((e) => ({
+      noteId: e.targetNoteId,
+      externalKeepId: e.item.externalKeepId,
+    }));
+    await clearTombstonesFn(uid, toClear).catch(() => {});
+  }
 
   // Phase 1: Self-recovering concurrent batch queue (NO inline retry stalls — failed/slow chunks split to retryQueue immediately)
   if (eligibleEntries.length > 0 && !signal?.aborted) {
@@ -2990,14 +3027,20 @@ export async function importParsedKeepNotes(options: {
     interrupted ? 'interrupted' : 'done',
     interrupted
       ? 'Paused'
-      : attachmentTasks.length > 0
-        ? 'Finalizing import'
-        : 'Completed',
+      : totalEligible === 0 && previouslyDeletedCount > 0
+        ? 'Completed'
+        : attachmentTasks.length > 0
+          ? 'Finalizing import'
+          : 'Completed',
     interrupted
       ? 'Import paused safely. Your imported notes have been saved.'
-      : attachmentTasks.length > 0
-        ? 'Notes imported! Processing attachments in background...'
-        : 'Google Keep Import Completed!',
+      : totalEligible === 0 && previouslyDeletedCount > 0
+        ? `All ${previouslyDeletedCount} notes from this export were previously deleted from your account. Use recovery mode to restore them.`
+        : attachmentTasks.length > 0
+          ? 'Notes imported! Processing attachments in background...'
+          : totalEligible === 0
+            ? 'All notes from this export are already in Tonygists Keep.'
+            : 'Google Keep Import Completed!',
     '',
     true
   );
@@ -3268,9 +3311,11 @@ export async function importParsedKeepNotes(options: {
     totalDiscovered,
     totalFound: totalDiscovered,
     alreadyImportedCount,
+    previouslyDeletedCount,
     totalEligible,
     importedCount,
     updatedCount,
+    savedNotes,
     skippedDuplicates,
     intraBatchSkipped,
     invalidSkipped,

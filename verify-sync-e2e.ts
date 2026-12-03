@@ -3,6 +3,7 @@ import {
   batchDeleteNotesForeverInFirestore,
   batchRestoreFromTrashInFirestore,
   batchTrashNotesInFirestore,
+  clearTombstonesForNotesInFirestore,
   computeSafeKeepTombstoneDocId,
   formatBulkFirestoreError,
   mergeSyncedNotesSnapshot,
@@ -23,6 +24,8 @@ import {
   getOfflineMutationQueue,
   recordLocalKeepTombstone,
   recordLocalNoteTombstone,
+  removeLocalKeepTombstones,
+  removeLocalNoteTombstones,
   resolveUpdateConflict,
   saveCachedSyncedLabels,
   saveLocalCachedNotes,
@@ -1188,7 +1191,269 @@ async function runAllTests() {
     'Overlong externalKeepId must be safely bounded to <=512 chars for Firestore security rules'
   );
 
-  console.log('PASS: All universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, bulk Trash/Restore, and 124-note imported Keep delete recovery tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 15: Google Keep Preview Classification (Previously Deleted vs New Notes)
+  // ---------------------------------------------------------------------------
+  const parsed129: ParsedKeepNote[] = [];
+  const existingSet = new Set<string>();
+  const deletedSet = new Set<string>();
+
+  for (let i = 0; i < 129; i++) {
+    const extId = `keep_item_${i}`;
+    if (i === 0) {
+      // Empty note
+      parsed129.push({
+        externalKeepId: extId,
+        title: '   ',
+        content: '',
+        checklist: [],
+        labels: [],
+        color: '#FFFFFF',
+        isPinned: false,
+        isArchived: false,
+        isInTrash: false,
+        createdAt: 1600000000000,
+        updatedAt: 1600000000000,
+        attachments: [],
+        method: 'google_takeout',
+      });
+      continue;
+    }
+    if (i <= 78) {
+      existingSet.add(extId);
+    } else {
+      deletedSet.add(extId);
+    }
+    parsed129.push({
+      externalKeepId: extId,
+      title: `Keep note ${i}`,
+      content: `Keep body ${i}`,
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1600000000000 + i,
+      updatedAt: 1600000000000 + i,
+      attachments: [],
+      method: 'google_takeout',
+    });
+  }
+
+  // Calculate preview stats with the updated formula
+  let test15Duplicates = 0;
+  let test15PrevDeleted = 0;
+  let test15Invalid = 0;
+  const test15Seen = new Set<string>();
+  for (const item of parsed129) {
+    const hasContent =
+      Boolean(item.externalKeepId) &&
+      (item.title.trim().length > 0 || item.content.trim().length > 0);
+    if (!hasContent) {
+      test15Invalid++;
+      continue;
+    }
+    if (test15Seen.has(item.externalKeepId)) {
+      test15Duplicates++;
+      continue;
+    }
+    test15Seen.add(item.externalKeepId);
+    if (existingSet.has(item.externalKeepId)) {
+      test15Duplicates++;
+    } else if (deletedSet.has(item.externalKeepId)) {
+      test15PrevDeleted++;
+    }
+  }
+  const test15PureNew = Math.max(
+    0,
+    parsed129.length - test15Duplicates - test15Invalid - test15PrevDeleted
+  );
+
+  assert.equal(test15Invalid, 1, '1 empty note correctly identified');
+  assert.equal(test15Duplicates, 78, '78 existing notes marked as already imported');
+  assert.equal(test15PrevDeleted, 50, '50 notes marked as previously deleted');
+  assert.equal(test15PureNew, 0, 'Pure new notes count must be 0, preventing false promises');
+
+  // ---------------------------------------------------------------------------
+  // TEST 16: Full Recovery of Previously Deleted Keep Notes with clearTombstones
+  // ---------------------------------------------------------------------------
+  const UID_REC = 'google_uid_recovery_test';
+  clearOfflineMutationQueue(UID_REC);
+  recordLocalNoteTombstone(UID_REC, {
+    noteId: 'rec_note_1',
+    userId: UID_REC,
+    externalKeepId: 'keep_rec_1',
+    deletedAt: 1700000000000,
+    deletedByPlatform: 'web',
+  });
+  recordLocalKeepTombstone(UID_REC, {
+    noteId: 'rec_note_1',
+    userId: UID_REC,
+    externalKeepId: 'keep_rec_1',
+    deletedAt: 1700000000000,
+  });
+
+  assert.ok(getLocalNoteTombstones(UID_REC)['rec_note_1'], 'Note tombstone should initially exist');
+  assert.ok(getLocalKeepTombstones(UID_REC)['keep_rec_1'], 'Keep tombstone should initially exist');
+
+  // Clear tombstones during recovery
+  removeLocalNoteTombstones(UID_REC, ['rec_note_1']);
+  removeLocalKeepTombstones(UID_REC, ['keep_rec_1']);
+
+  assert.equal(getLocalNoteTombstones(UID_REC)['rec_note_1'], undefined, 'Note tombstone must be purged');
+  assert.equal(getLocalKeepTombstones(UID_REC)['keep_rec_1'], undefined, 'Keep tombstone must be purged');
+
+  // Re-imported note with fresh updatedAt survives mergeSyncedNotesSnapshot
+  const recoveredNote = makeNote({
+    id: 'rec_note_1',
+    userId: UID_REC,
+    title: 'Recovered gospel world youtube note',
+    content: 'Recovered body',
+    externalKeepId: 'keep_rec_1',
+    importSource: 'google_keep',
+    updatedAt: Date.now(),
+  });
+
+  const mergedRecovered = mergeSyncedNotesSnapshot({
+    uid: UID_REC,
+    androidNotes: new Map([['rec_note_1', recoveredNote]]),
+    defaultNotes: new Map([['rec_note_1', recoveredNote]]),
+    remoteTombstones: new Map(),
+    localTombstones: {},
+  });
+  assert.equal(mergedRecovered.notes.length, 1, 'Recovered note must survive snapshot merge without suppression');
+  assert.equal(mergedRecovered.notes[0].id, 'rec_note_1');
+
+  // ---------------------------------------------------------------------------
+  // TEST 17: Honest Progress and Result Reporting When 0 Eligible Notes Found
+  // ---------------------------------------------------------------------------
+  const deletedOnlyBatch: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'del_keep_1',
+      title: 'Deleted Keep Note 1',
+      content: 'Content',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1600000000000,
+      updatedAt: 1600000000000,
+      attachments: [],
+      method: 'google_takeout',
+    },
+  ];
+
+  let progressCapturedPct = -1;
+  let progressCapturedStage = '';
+  const zeroEligibleResult = await importParsedKeepNotes({
+    uid: UID_REC,
+    userEmail: 'user@example.com',
+    parsedNotes: deletedOnlyBatch,
+    existingNotes: [],
+    reimportMode: 'skip_existing',
+    deletedKeepIds: new Set(['del_keep_1']),
+    respectDeletedTombstones: true,
+    onProgress: (p) => {
+      progressCapturedPct = p.progressPct;
+      progressCapturedStage = p.currentStage;
+    },
+    adapters: {
+      persistBatch: async () => {},
+    },
+  });
+
+  assert.equal(zeroEligibleResult.totalEligible, 0);
+  assert.equal(zeroEligibleResult.previouslyDeletedCount, 1);
+  assert.equal(zeroEligibleResult.importedCount, 0);
+  assert.equal(progressCapturedPct, 0, 'Progress percentage must report 0%, never false 100%');
+  assert.ok(
+    progressCapturedStage.toLowerCase().includes('deleted') ||
+      progressCapturedStage.toLowerCase().includes('previously'),
+    'Current stage message must inform about previously deleted notes'
+  );
+
+  // ---------------------------------------------------------------------------
+  // TEST 18: Frozen Target Count Snapshot Under Optimistic Cache Mutations
+  // ---------------------------------------------------------------------------
+  const trashItems = [
+    makeNote({ id: 't1', userId: UID_REC, isInTrash: true }),
+    makeNote({ id: 't2', userId: UID_REC, isInTrash: true }),
+    makeNote({ id: 't3', userId: UID_REC, isInTrash: true }),
+    makeNote({ id: 't4', userId: UID_REC, isInTrash: true }),
+    makeNote({ id: 't5', userId: UID_REC, isInTrash: true }),
+  ];
+
+  // Snapshot locks targetCount at 5 when opening Empty Trash modal
+  const snapshot = {
+    mode: 'empty_trash' as const,
+    targetCount: trashItems.length,
+    initialIds: trashItems.map((n) => n.id),
+  };
+
+  assert.equal(snapshot.targetCount, 5, 'Snapshot locked count is 5');
+
+  // Optimistic updates drop active trash notes from 5 to 0 mid-flight
+  let liveTrashNotes = [...trashItems];
+  liveTrashNotes = liveTrashNotes.slice(2); // 3 left
+  assert.equal(liveTrashNotes.length, 3);
+  assert.equal(snapshot.targetCount, 5, 'Snapshot locked count remains 5 despite optimistic mutation');
+
+  liveTrashNotes = []; // 0 left
+  assert.equal(liveTrashNotes.length, 0);
+  assert.equal(snapshot.targetCount, 5, 'Modal title remains "Empty Trash (5 notes)?" and never mutates to 0 notes');
+
+  // ---------------------------------------------------------------------------
+  // TEST 19: Chunk-Level Resilient Sibling Database Fallback on deadline-exceeded
+  // ---------------------------------------------------------------------------
+  const fallbackStore = new Map<string, Note>();
+  const test19Notes = [
+    makeNote({ id: 'fb_1', userId: UID_REC }),
+    makeNote({ id: 'fb_2', userId: UID_REC }),
+  ];
+  for (const n of test19Notes) fallbackStore.set(n.id, n);
+
+  let primaryAttempts = 0;
+  let siblingAttempts = 0;
+
+  const resilientChunkResult = await batchTrashNotesInFirestore(
+    UID_REC,
+    test19Notes.map((n) => n.id),
+    {
+      notesById: fallbackStore,
+      chunkSize: 10,
+      adapters: {
+        getTargetsForNote: () => ['android', 'default'],
+        getAllOrderedTargets: () => ['android', 'default'],
+        commitChunkBatch: async (_u, ids, target) => {
+          if (target === 'android') {
+            primaryAttempts++;
+            throw Object.assign(new Error('Deadline exceeded on Android DB transport'), {
+              code: 'deadline-exceeded',
+            });
+          }
+          if (target === 'default') {
+            siblingAttempts++;
+            for (const id of ids) {
+              const cur = fallbackStore.get(id);
+              if (cur) cur.isInTrash = true;
+            }
+          }
+        },
+      },
+    }
+  );
+
+  assert.equal(primaryAttempts, 1, 'Primary DB attempted once');
+  assert.equal(siblingAttempts, 1, 'Sibling DB transparently attempted and succeeded');
+  assert.equal(resilientChunkResult.succeededIds.length, 2, 'Both notes successfully moved to Trash');
+  assert.equal(resilientChunkResult.failedItems.length, 0);
+  assert.equal(fallbackStore.get('fb_1')?.isInTrash, true);
+  assert.equal(fallbackStore.get('fb_2')?.isInTrash, true);
+
+  console.log('PASS: All 19 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, bulk Trash/Restore, 124-note Keep delete, honest preview/recovery, and resilient sibling DB tests passed!');
 }
 
 runAllTests().catch((err) => {

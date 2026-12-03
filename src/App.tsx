@@ -62,6 +62,7 @@ import {
   removeLabelFromNotesInFirestore,
   renameLabelAcrossNotesInFirestore,
   restoreAllTrashInFirestore,
+  saveLocalCachedNotes,
   subscribeToEntitlement,
   subscribeToKeepTombstones,
   subscribeToNotes,
@@ -172,6 +173,11 @@ export default function App() {
   // Bulk deletion & selection state
   const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
   const [bulkDeleteModalMode, setBulkDeleteModalMode] = useState<BulkDeleteModalMode>('trash_selected');
+  const [bulkTargetSnapshot, setBulkTargetSnapshot] = useState<{
+    mode: BulkDeleteModalMode;
+    targetCount: number;
+    initialIds?: string[];
+  } | null>(null);
   const [isBulkProcessing, setIsBulkProcessing] = useState(false);
   const [bulkProgress, setBulkProgress] = useState<BulkNoteOperationProgress | null>(null);
   const [bulkResult, setBulkResult] = useState<BulkNoteOperationResult | null>(null);
@@ -889,36 +895,43 @@ export default function App() {
 
   const handleDeleteForever = async (note: Note) => {
     if (!fbUser) return;
-    if (!window.confirm('Permanently delete this note? This action cannot be undone.')) {
-      return;
-    }
-    try {
-      await deleteNoteForeverInFirestore(fbUser.uid, note.id);
-      await api
-        .deleteNoteFromCloud(
-          note.id,
-          [...note.imageUris, ...note.drawingUris, ...note.audioUris],
-          'note_deleted'
-        )
-        .catch(() => {});
-    } catch (err: any) {
-      showToast(err?.message || 'Failed to delete note');
-    }
+    openBulkDeleteModal('delete_forever_selected', [note.id]);
   };
 
-  const openBulkDeleteModal = useCallback((mode: BulkDeleteModalMode) => {
-    setBulkProgress(null);
-    setBulkResult(null);
-    setBulkError(null);
-    setBulkDeleteModalMode(mode);
-    setBulkDeleteModalOpen(true);
-  }, []);
+  const openBulkDeleteModal = useCallback(
+    (mode: BulkDeleteModalMode, explicitTargetIds?: string[]) => {
+      if (!fbUser) return;
+      let count = 0;
+      if (explicitTargetIds && explicitTargetIds.length > 0) {
+        count = explicitTargetIds.length;
+      } else if (mode === 'delete_all_notes') {
+        count = notesRef.current.filter((n) => n.userId === fbUser.uid).length;
+      } else if (mode === 'empty_trash') {
+        count = notesRef.current.filter((n) => n.isInTrash && n.userId === fbUser.uid).length;
+      } else {
+        count = selectedIds.size;
+      }
+
+      setBulkTargetSnapshot({
+        mode,
+        targetCount: count,
+        initialIds: explicitTargetIds,
+      });
+      setBulkProgress(null);
+      setBulkResult(null);
+      setBulkError(null);
+      setBulkDeleteModalMode(mode);
+      setBulkDeleteModalOpen(true);
+    },
+    [fbUser, selectedIds]
+  );
 
   const closeBulkDeleteModal = useCallback(() => {
     if (isBulkProcessing) {
       bulkAbortControllerRef.current?.abort();
       return;
     }
+    setBulkTargetSnapshot(null);
     setBulkProgress(null);
     setBulkResult(null);
     setBulkError(null);
@@ -1048,6 +1061,8 @@ export default function App() {
     let targetIds: string[] = [];
     if (retryIdsOverride && retryIdsOverride.length > 0) {
       targetIds = Array.from(new Set(retryIdsOverride));
+    } else if (bulkTargetSnapshot?.initialIds && bulkTargetSnapshot.initialIds.length > 0) {
+      targetIds = bulkTargetSnapshot.initialIds;
     } else if (bulkDeleteModalMode === 'delete_all_notes') {
       const userNotes = notesRef.current.filter((n) => n.userId === fbUser.uid);
       targetIds = (
@@ -1240,6 +1255,9 @@ export default function App() {
       setBulkResult(combinedResult);
 
       if (combinedResult.failedItems.length === 0 && !combinedResult.cancelled) {
+        setBulkDeleteModalOpen(false);
+        setBulkTargetSnapshot(null);
+        setSelectedIds(new Set());
         if (mutationKind === 'trash') {
           showToast(
             `${combinedSucceeded.length} ${combinedSucceeded.length === 1 ? 'note' : 'notes'} moved to Trash`
@@ -1983,6 +2001,20 @@ export default function App() {
           onImportedNotesDeleted={(deletedIds) =>
             applyLocalBulkMutation(deletedIds, 'delete_forever')
           }
+          onNotesImported={(savedNotes) => {
+            if (savedNotes.length === 0) return;
+            setNotes((prev) => {
+              const map = new Map(prev.map((n) => [n.id, n]));
+              for (const n of savedNotes) {
+                map.set(n.id, n);
+              }
+              const combined = Array.from(map.values());
+              if (fbUser) {
+                saveLocalCachedNotes(fbUser.uid, combined);
+              }
+              return combined;
+            });
+          }}
           onShowToast={showToast}
         />
       )}
@@ -2121,11 +2153,12 @@ export default function App() {
         onCancelRunning={() => bulkAbortControllerRef.current?.abort()}
         mode={bulkDeleteModalMode}
         targetCount={
-          bulkDeleteModalMode === 'delete_all_notes'
+          bulkTargetSnapshot?.targetCount ??
+          (bulkDeleteModalMode === 'delete_all_notes'
             ? notes.filter((n) => n.userId === fbUser.uid).length
             : bulkDeleteModalMode === 'empty_trash'
               ? notes.filter((n) => n.isInTrash && n.userId === fbUser.uid).length
-              : selectedIds.size
+              : selectedIds.size)
         }
         userEmail={userInfo.email}
         isProcessing={isBulkProcessing}

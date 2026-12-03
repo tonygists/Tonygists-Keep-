@@ -43,6 +43,7 @@ import {
   saveKnownDbIds,
   saveLocalCachedNotes,
 } from './offlineSyncQueue';
+export { saveLocalCachedNotes } from './offlineSyncQueue';
 
 function toEpochMs(value: unknown, fallback = Date.now()): number {
   if (value == null) return fallback;
@@ -1664,7 +1665,11 @@ export async function appendNoteAttachmentsInFirestore(
   };
 
   for (const target of candidateDbs) {
-    const attemptTargetUpdate = async (): Promise<boolean> => {
+    const attemptTargetUpdate = async (): Promise<{
+      imageUris: string[];
+      drawingUris: string[];
+      audioUris: string[];
+    } | null> => {
       const ref = doc(target.db, 'users', uid, 'notes', noteId);
       const snap = await withFirestoreTimeout(
         getDoc(ref),
@@ -1672,7 +1677,7 @@ export async function appendNoteAttachmentsInFirestore(
         'Firestore read note before attachment update'
       );
       if (!snap.exists()) {
-        return false;
+        return null;
       }
       foundAnyDoc = true;
       const existingData = snap.data();
@@ -1691,17 +1696,19 @@ export async function appendNoteAttachmentsInFirestore(
       set.add(target.key);
       noteDbTracker.set(noteId, set);
 
-      resultArrays = {
+      return {
         imageUris: mergedImages,
         drawingUris: mergedDrawings,
         audioUris: mergedAudios,
       };
-      return true;
     };
 
     try {
       const updated = await attemptTargetUpdate();
-      if (updated) break;
+      if (updated) {
+        resultArrays = updated;
+        break;
+      }
     } catch (err: any) {
       lastError = err;
       const info = formatBulkFirestoreError(err);
@@ -1713,7 +1720,10 @@ export async function appendNoteAttachmentsInFirestore(
         await getFirebaseIdToken(true).catch(() => null);
         try {
           const retried = await attemptTargetUpdate();
-          if (retried) break;
+          if (retried) {
+            resultArrays = retried;
+            break;
+          }
         } catch (retryErr) {
           lastError = retryErr;
         }
@@ -2360,7 +2370,7 @@ async function runResilientBulkNoteOperation(params: {
         const secondaryIdsByDb = new Map<BulkOperationDbKey, string[]>();
         for (const id of groupIds) {
           for (const extraKey of getTargetsForNoteFn(id)) {
-            if (extraKey !== committedDbKey) {
+            if (extraKey !== committedDbKey && !deprioritizedDbs.has(extraKey)) {
               const list = secondaryIdsByDb.get(extraKey) || [];
               list.push(id);
               secondaryIdsByDb.set(extraKey, list);

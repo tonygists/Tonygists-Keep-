@@ -129,6 +129,7 @@ export const BulkDeleteConfirmModal: React.FC<BulkDeleteConfirmModalProps> = ({
     if (!isProcessing) {
       if (isFullSuccess) return 'Completed';
       if (result?.cancelled) return 'Stopped';
+      if (failedCount > 0 && succeededCount === 0) return 'Failed';
       if (failedCount > 0 || errorMessage) return 'Completed with errors';
       return 'Ready';
     }
@@ -172,15 +173,19 @@ export const BulkDeleteConfirmModal: React.FC<BulkDeleteConfirmModalProps> = ({
               className={`w-10 h-10 rounded-xl flex items-center justify-center ${
                 isFullSuccess
                   ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400'
-                  : mode === 'restore_selected'
-                    ? 'bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-300'
-                    : mode === 'delete_all_notes' || mode === 'delete_forever_selected' || mode === 'empty_trash'
-                      ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400'
-                      : 'bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
+                  : failedCount > 0 && succeededCount === 0 && !isProcessing
+                    ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400'
+                    : mode === 'restore_selected'
+                      ? 'bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-300'
+                      : mode === 'delete_all_notes' || mode === 'delete_forever_selected' || mode === 'empty_trash'
+                        ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400'
+                        : 'bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
               }`}
             >
               {isFullSuccess ? (
                 <CheckCircle2 className="w-5 h-5" />
+              ) : failedCount > 0 && succeededCount === 0 && !isProcessing ? (
+                <AlertTriangle className="w-5 h-5" />
               ) : mode === 'restore_selected' ? (
                 <RotateCcw className="w-5 h-5" />
               ) : mode === 'delete_all_notes' ? (
@@ -394,6 +399,8 @@ export const BulkDeleteConfirmModal: React.FC<BulkDeleteConfirmModalProps> = ({
                     <Loader2 className="w-4 h-4 animate-spin text-purple-600" />
                   ) : isFullSuccess ? (
                     <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                  ) : failedCount > 0 && succeededCount === 0 ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-600" />
                   ) : (
                     <AlertTriangle className="w-4 h-4 text-amber-600" />
                   )}
@@ -409,9 +416,11 @@ export const BulkDeleteConfirmModal: React.FC<BulkDeleteConfirmModalProps> = ({
                   className={`h-full transition-all duration-200 ${
                     isFullSuccess
                       ? 'bg-emerald-500'
-                      : failedCount > 0
-                        ? 'bg-amber-500'
-                        : 'bg-gradient-to-r from-purple-600 to-rose-600'
+                      : failedCount > 0 && succeededCount === 0
+                        ? 'bg-rose-500'
+                        : failedCount > 0
+                          ? 'bg-amber-500'
+                          : 'bg-gradient-to-r from-purple-600 to-rose-600'
                   }`}
                   style={{ width: `${pct}%` }}
                 />
