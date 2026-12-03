@@ -59,6 +59,7 @@ import {
   createNoteInFirestore,
   deleteNoteForeverInFirestore,
   emptyTrashInFirestore,
+  refreshNotesForUserInFirestore,
   removeLabelFromNotesInFirestore,
   renameLabelAcrossNotesInFirestore,
   restoreAllTrashInFirestore,
@@ -2057,7 +2058,10 @@ export default function App() {
               for (const n of savedNotes) {
                 map.set(n.id, n);
               }
-              const combined = Array.from(map.values());
+              const combined = Array.from(map.values()).sort((a, b) => {
+                if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+                return b.updatedAt - a.updatedAt;
+              });
               if (fbUser) {
                 saveLocalCachedNotes(fbUser.uid, combined);
               }
@@ -2070,6 +2074,35 @@ export default function App() {
             setActiveLabel('');
             setActiveSection(targetSection);
             setGoogleKeepImportOpen(false);
+            setLoadingNotes(false);
+            if (fbUser) {
+              const targetUid = fbUser.uid;
+              refreshNotesForUserInFirestore(targetUid)
+                .then((freshNotes) => {
+                  if (freshNotes.length === 0) return;
+                  setNotes((prev) => {
+                    const freshMap = new Map(freshNotes.map((n) => [n.id, n]));
+                    const now = Date.now();
+                    for (const existing of prev) {
+                      if (
+                        !freshMap.has(existing.id) &&
+                        existing.userId === targetUid &&
+                        (existing.hasPendingWrites ||
+                          (existing.importedAt && now - existing.importedAt < 15_000))
+                      ) {
+                        freshMap.set(existing.id, existing);
+                      }
+                    }
+                    const combined = Array.from(freshMap.values()).sort((a, b) => {
+                      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+                      return b.updatedAt - a.updatedAt;
+                    });
+                    saveLocalCachedNotes(targetUid, combined);
+                    return combined;
+                  });
+                })
+                .catch(() => {});
+            }
           }}
           onShowToast={showToast}
         />

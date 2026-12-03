@@ -131,6 +131,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
   // Import execution progress & result
   const [recoverDeleted, setRecoverDeleted] = useState(false);
+  const [confirmRestoreDeleted, setConfirmRestoreDeleted] = useState<{ count: number } | null>(null);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<KeepImportProgress | null>(null);
   const [importResult, setImportResult] = useState<KeepImportResult | null>(null);
@@ -269,6 +270,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setDeleteResult(null);
     setDeleteError(null);
     setLocallyDeletedIds(new Set());
+    setConfirmRestoreDeleted(null);
     setScopeError(null);
     setCheckpointDismissed(false);
     setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
@@ -492,9 +494,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     onlyExternalIds?: Set<string>;
     skipCompletedExternalIds?: Set<string>;
     modeOverride?: 'skip_existing' | 'update_imported';
+    recoverDeletedOverride?: boolean;
   }) => {
     if (!parsedNotes || parsedNotes.length === 0 || importing) return;
     const activeMode = runOpts?.modeOverride || reimportMode;
+    const shouldRecoverDeleted = runOpts?.recoverDeletedOverride ?? recoverDeleted;
     const controller = new AbortController();
     const attController = new AbortController();
     importAbortRef.current = controller;
@@ -531,10 +535,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       current: 0,
       total: totalDiscovered,
       importedCount: 0,
+      restoredCount: 0,
       updatedCount: 0,
       skippedDuplicates: 0,
       intraBatchSkipped: 0,
       invalidSkipped: 0,
+      unrecoverableSkipped: 0,
       failedCount: 0,
       attachmentsTotal: 0,
       attachmentsCompleted: 0,
@@ -558,7 +564,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         existingNotes: notes,
         reimportMode: activeMode,
         deletedKeepIds,
-        respectDeletedTombstones: !recoverDeleted,
+        respectDeletedTombstones: !shouldRecoverDeleted,
         onlyExternalIds: runOpts?.onlyExternalIds,
         skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
         concurrency: 8,
@@ -709,17 +715,23 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         onShowToast(
           `Notes import completed (100%)! Uploading ${result.attachmentsTotal} attachment${result.attachmentsTotal === 1 ? '' : 's'}...`
         );
+      } else if (result.restoredCount > 0 && result.restoredCount === result.importedCount) {
+        onShowToast(
+          `Restored ${result.restoredCount} previously deleted Google Keep ${
+            result.restoredCount === 1 ? 'note' : 'notes'
+          }!`
+        );
       } else if (result.importedCount > 0 || result.updatedCount > 0) {
         onShowToast(
           `Imported ${result.importedCount} new${
             result.updatedCount > 0 ? ` and updated ${result.updatedCount}` : ''
-          } Google Keep notes!`
+          }${result.restoredCount > 0 ? ` (${result.restoredCount} restored)` : ''} Google Keep notes!`
         );
       } else if ((result.previouslyDeletedCount ?? 0) > 0 && result.importedCount === 0) {
         onShowToast(
           `${result.previouslyDeletedCount} note${
             result.previouslyDeletedCount === 1 ? '' : 's'
-          } were previously deleted in Tonygists Keep. Check "Re-import previously deleted notes" to restore them.`
+          } were previously deleted in Tonygists Keep. Click "Restore Deleted Notes" to recover them.`
         );
       } else if (result.skippedDuplicates + result.invalidSkipped > 0) {
         onShowToast('All notes from this export are already in Tonygists Keep.');
@@ -1674,16 +1686,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           importing ||
                           (reimportMode === 'skip_existing' &&
                             (previewStats?.newCount ?? 0) === 0 &&
-                            (!recoverDeleted || (previewStats?.previouslyDeletedCount ?? 0) === 0))
+                            (previewStats?.previouslyDeletedCount ?? 0) === 0)
                         }
                         onClick={() => {
-                          if (
-                            reimportMode === 'skip_existing' &&
-                            (previewStats?.newCount ?? 0) === 0 &&
-                            (previewStats?.previouslyDeletedCount ?? 0) > 0 &&
-                            !recoverDeleted
-                          ) {
-                            setRecoverDeleted(true);
+                          const prevDel = previewStats?.previouslyDeletedCount ?? 0;
+                          if (prevDel > 0 && (recoverDeleted || (previewStats?.newCount ?? 0) === 0)) {
+                            setConfirmRestoreDeleted({ count: prevDel });
                             return;
                           }
                           executeImportRun();
@@ -1695,10 +1703,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           {reimportMode === 'update_imported'
                             ? `Import & Sync (${previewStats?.total ?? displayPreviewStats.total})`
                             : recoverDeleted && (previewStats?.previouslyDeletedCount ?? 0) > 0
-                              ? `Import ${(previewStats?.newCount ?? 0) + (previewStats?.previouslyDeletedCount ?? 0)} Notes (With Deleted)`
+                              ? `Restore & Import ${(previewStats?.newCount ?? 0) + (previewStats?.previouslyDeletedCount ?? 0)} Notes`
                               : (previewStats?.newCount ?? 0) === 0
                                 ? (previewStats?.previouslyDeletedCount ?? 0) > 0
-                                  ? `Recover & Import ${previewStats?.previouslyDeletedCount} Notes`
+                                  ? `Restore ${previewStats?.previouslyDeletedCount} Deleted Notes`
                                   : 'All Notes Already Imported'
                                 : `Import ${previewStats?.newCount ?? displayPreviewStats.newCount} New Notes`}
                         </span>
@@ -1812,13 +1820,16 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           disabled={importing}
                           className="mt-0.5 rounded text-amber-600 focus:ring-amber-500"
                         />
-                        <div>
-                          <span>
-                            Re-import {displayPreviewStats.previouslyDeletedCount} previously deleted{' '}
-                            {displayPreviewStats.previouslyDeletedCount === 1 ? 'note' : 'notes'}
-                          </span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>Re-import previously deleted notes</span>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 text-[10px] font-bold tabular-nums">
+                              {displayPreviewStats.previouslyDeletedCount} found
+                            </span>
+                          </div>
                           <p className="font-normal text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 leading-relaxed">
-                            These notes were deleted in Tonygists Keep. Check this box to restore them back to your workspace and synchronize with your Android app.
+                            {displayPreviewStats.previouslyDeletedCount}{' '}
+                            {displayPreviewStats.previouslyDeletedCount === 1 ? 'note was' : 'notes were'} previously deleted in Tonygists Keep. Enable this option to restore them back to your workspace and synchronize with your Android app.
                           </p>
                         </div>
                       </label>
@@ -2043,12 +2054,21 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           : Math.round((completedAtt / totalAtt) * 100);
                     const hasNoteFailures = importResult.failedCount > 0;
                     const hasAttachmentFailures = failedAtt > 0;
+                    const hasUnrecoverable = (importResult.unrecoverableSkipped ?? 0) > 0;
                     const prevDeletedCount = importResult.previouslyDeletedCount ?? 0;
+                    const restoredTotal = importResult.restoredCount ?? 0;
+                    const newlyImportedTotal = Math.max(
+                      0,
+                      importResult.importedCount - restoredTotal
+                    );
                     const isZeroImportedWithDeleted =
                       importResult.importedCount + importResult.updatedCount === 0 &&
                       prevDeletedCount > 0;
                     const hasWarnings =
-                      hasNoteFailures || hasAttachmentFailures || isZeroImportedWithDeleted;
+                      hasNoteFailures ||
+                      hasAttachmentFailures ||
+                      hasUnrecoverable ||
+                      isZeroImportedWithDeleted;
                     const isFullyCompleted =
                       !importResult.interrupted &&
                       !attRunning &&
@@ -2095,7 +2115,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                                       ? 'NOTES PREVIOUSLY DELETED FROM TONYGISTS KEEP'
                                       : hasWarnings
                                         ? 'IMPORT COMPLETED WITH WARNINGS'
-                                        : 'GOOGLE KEEP IMPORT COMPLETED'}
+                                        : restoredTotal > 0 && newlyImportedTotal === 0
+                                          ? 'GOOGLE KEEP NOTES RESTORED'
+                                          : 'GOOGLE KEEP IMPORT COMPLETED'}
                               </h4>
                               <p className="text-[11px] text-slate-600 dark:text-slate-300">
                                 {importResult.interrupted
@@ -2103,10 +2125,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                                   : attRunning
                                     ? `Notes finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · Saving ${totalAtt} attachment${totalAtt === 1 ? '' : 's'}...`
                                     : isZeroImportedWithDeleted
-                                      ? `${prevDeletedCount} note${prevDeletedCount === 1 ? '' : 's'} were previously deleted in Tonygists Keep. Check "Re-import previously deleted notes" above to restore them.`
+                                      ? `${prevDeletedCount} previously deleted Google Keep ${prevDeletedCount === 1 ? 'note was' : 'notes were'} skipped. Click "Restore Deleted Notes" below or check "Re-import previously deleted notes" above to restore them.`
                                       : hasWarnings
-                                        ? `Finished notes in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · ${failedAtt > 0 ? `${failedAtt} attachment${failedAtt === 1 ? '' : 's'} failed` : ''}${hasNoteFailures && failedAtt > 0 ? ' · ' : ''}${hasNoteFailures ? `${importResult.failedCount} note${importResult.failedCount === 1 ? '' : 's'} failed` : ''}`
-                                        : `Finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · 100% completed`}
+                                        ? `Finished notes in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · ${failedAtt > 0 ? `${failedAtt} attachment${failedAtt === 1 ? '' : 's'} failed` : ''}${hasNoteFailures && failedAtt > 0 ? ' · ' : ''}${hasNoteFailures ? `${importResult.failedCount} note${importResult.failedCount === 1 ? '' : 's'} failed` : ''}${hasUnrecoverable ? ` · ${importResult.unrecoverableSkipped} empty/unrecoverable skipped` : ''}`
+                                        : restoredTotal > 0
+                                          ? `Finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · ${restoredTotal} restored${newlyImportedTotal > 0 ? `, ${newlyImportedTotal} imported` : ''} · 100% verified`
+                                          : `Finished in ${(Math.max(100, importResult.durationMs) / 1000).toFixed(1)}s · 100% completed`}
                                 {importResult.stalledRecoveries > 0
                                   ? ` · ${importResult.stalledRecoveries} stalled task${importResult.stalledRecoveries === 1 ? '' : 's'} auto-recovered`
                                   : ''}
@@ -2147,7 +2171,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                 )}
                                 <span>
-                                  Notes Import: {importResult.importedCount} imported
+                                  {restoredTotal > 0 && newlyImportedTotal === 0
+                                    ? `Notes Restored: ${restoredTotal} restored`
+                                    : `Notes Import: ${newlyImportedTotal} imported${restoredTotal > 0 ? `, ${restoredTotal} restored` : ''}`}
                                   {importResult.updatedCount > 0 ? `, ${importResult.updatedCount} updated` : ''}
                                   {hasNoteFailures ? `, ${importResult.failedCount} failed` : ''}
                                   {isZeroImportedWithDeleted ? ` (${prevDeletedCount} previously deleted skipped)` : ''}
@@ -2239,18 +2265,30 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             <div className="text-[11px] text-slate-500">Already imported</div>
                             <div className="font-bold text-sm">{importResult.alreadyImportedCount}</div>
                           </div>
-                          {prevDeletedCount > 0 && (
+                          {(prevDeletedCount > 0 || restoredTotal > 0) && (
                             <div className="rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-3 py-2">
                               <div className="text-[11px] text-amber-700 dark:text-amber-400">Previously deleted</div>
-                              <div className="font-bold text-sm text-amber-700 dark:text-amber-300">{prevDeletedCount}</div>
+                              <div className="font-bold text-sm text-amber-700 dark:text-amber-300">
+                                {prevDeletedCount > 0 ? prevDeletedCount : restoredTotal}
+                              </div>
+                            </div>
+                          )}
+                          {restoredTotal > 0 && (
+                            <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3 py-2">
+                              <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                Restored
+                              </div>
+                              <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
+                                {restoredTotal}
+                              </div>
                             </div>
                           )}
                           <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 px-3 py-2">
                             <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                              Successfully imported
+                              Imported
                             </div>
                             <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
-                              {importResult.importedCount}
+                              {newlyImportedTotal}
                               {importResult.updatedCount > 0
                                 ? ` (+${importResult.updatedCount} upd)`
                                 : ''}
@@ -2304,35 +2342,50 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           )}
 
                         <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                          {(() => {
-                            const targetSection: NavSection =
-                              importResult.activeImportedCount > 0 ||
-                              (importResult.archivedImportedCount === 0 &&
-                                importResult.trashedImportedCount === 0)
-                                ? 'notes'
-                                : importResult.archivedImportedCount > 0
-                                  ? 'archive'
-                                  : 'trash';
-                            const btnLabel =
-                              targetSection === 'archive'
-                                ? 'View in Archive'
-                                : targetSection === 'trash'
-                                  ? 'View in Trash'
-                                  : 'View My Notes';
-                            return (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onViewImportedNotes
-                                    ? onViewImportedNotes(targetSection)
-                                    : onClose()
-                                }
-                                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-                              >
-                                {btnLabel}
-                              </button>
-                            );
-                          })()}
+                          {isZeroImportedWithDeleted ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRestoreDeleted({ count: prevDeletedCount })}
+                              className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>
+                                Restore {prevDeletedCount} Deleted{' '}
+                                {prevDeletedCount === 1 ? 'Note' : 'Notes'}
+                              </span>
+                            </button>
+                          ) : (
+                            importResult.importedCount + importResult.updatedCount > 0 &&
+                            (() => {
+                              const targetSection: NavSection =
+                                importResult.activeImportedCount > 0 ||
+                                (importResult.archivedImportedCount === 0 &&
+                                  importResult.trashedImportedCount === 0)
+                                  ? 'notes'
+                                  : importResult.archivedImportedCount > 0
+                                    ? 'archive'
+                                    : 'trash';
+                              const btnLabel =
+                                targetSection === 'archive'
+                                  ? 'View in Archive'
+                                  : targetSection === 'trash'
+                                    ? 'View in Trash'
+                                    : 'View My Notes';
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onViewImportedNotes
+                                      ? onViewImportedNotes(targetSection)
+                                      : onClose()
+                                  }
+                                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                                >
+                                  {btnLabel}
+                                </button>
+                              );
+                            })()
+                          )}
                           {(failedRepairRecords.length > 0 || failedAtt > 0) && !attRunning && (
                             <button
                               type="button"
@@ -2975,6 +3028,57 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
             </div>
           );
         })()}
+
+        {/* Explicit Confirmation Prompt for Restoring Previously Deleted Google Keep Notes */}
+        {confirmRestoreDeleted && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">
+            <div
+              role="alertdialog"
+              aria-modal="true"
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-[#1C1E26] border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <RefreshCw className="w-4 h-4" />
+                </div>
+                <div className="space-y-1.5 min-w-0">
+                  <h3 className="font-display font-bold text-sm sm:text-base">
+                    Restore previously deleted Google Keep notes?
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {confirmRestoreDeleted.count} previously deleted Google Keep{' '}
+                    {confirmRestoreDeleted.count === 1 ? 'note was' : 'notes were'} found. Do you want to restore{' '}
+                    {confirmRestoreDeleted.count === 1 ? 'this note' : 'these notes'} to your Tonygists Keep account?
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfirmRestoreDeleted(null)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmRestoreDeleted(null);
+                    setRecoverDeleted(true);
+                    executeImportRun({ recoverDeletedOverride: true });
+                  }}
+                  className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>
+                    Restore {confirmRestoreDeleted.count}{' '}
+                    {confirmRestoreDeleted.count === 1 ? 'Note' : 'Notes'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

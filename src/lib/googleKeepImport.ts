@@ -34,12 +34,14 @@ import {
   getPreferredFirestoreDbKey,
   mergeUniqueMediaUrls,
   updateNoteInFirestore,
+  verifyNotesExistInFirestore,
   type BatchUpsertNoteItem,
   type BulkNoteOperationOptions,
   type BulkNoteOperationProgress,
   type BulkNoteOperationResult,
   type NoteAttachmentAddition,
 } from './firestoreNotes';
+import { getLocalKeepTombstones, getLocalNoteTombstones } from './offlineSyncQueue';
 import { safeRandomId } from './id';
 import { cacheMediaDataUrl } from './mediaCache';
 import {
@@ -282,10 +284,12 @@ export interface KeepImportProgress {
   /** Alias for totalEligible */
   total: number;
   importedCount: number;
+  restoredCount: number;
   updatedCount: number;
   skippedDuplicates: number;
   intraBatchSkipped: number;
   invalidSkipped: number;
+  unrecoverableSkipped: number;
   failedCount: number;
   attachmentsTotal: number;
   attachmentsCompleted: number;
@@ -310,6 +314,7 @@ export interface KeepImportResult {
   previouslyDeletedCount: number;
   totalEligible: number;
   importedCount: number;
+  restoredCount: number;
   updatedCount: number;
   activeImportedCount: number;
   archivedImportedCount: number;
@@ -318,6 +323,7 @@ export interface KeepImportResult {
   skippedDuplicates: number;
   intraBatchSkipped: number;
   invalidSkipped: number;
+  unrecoverableSkipped: number;
   failedCount: number;
   stalledRecoveries: number;
   attachmentsTotal: number;
@@ -377,6 +383,10 @@ export interface KeepImportAdapters {
     uid: string,
     items: Array<{ noteId: string; externalKeepId?: string }>
   ) => Promise<void>;
+  verifyPersistedNotes?: (
+    uid: string,
+    noteIds: string[]
+  ) => Promise<{ verifiedIds: Set<string>; missingIds: string[] }>;
   appendNoteAttachments?: (
     uid: string,
     noteId: string,
@@ -2323,6 +2333,9 @@ export async function importParsedKeepNotes(options: {
   const persistSingleCreate = adapters?.persistSingleCreate || createNoteInFirestore;
   const persistSingleUpdate = adapters?.persistSingleUpdate || updateNoteInFirestore;
   const clearTombstonesFn = adapters?.clearTombstones || clearTombstonesForNotesInFirestore;
+  const verifyPersistedNotesFn =
+    adapters?.verifyPersistedNotes ??
+    (!adapters?.persistBatch ? verifyNotesExistInFirestore : undefined);
   const appendNoteAttachmentsFn =
     adapters?.appendNoteAttachments ||
     (async (
@@ -2376,6 +2389,7 @@ export async function importParsedKeepNotes(options: {
     targetNoteId: string;
     displayTitle: string;
     willQueueAttachments: boolean;
+    wasPreviouslyDeleted: boolean;
   }
 
   const importLogs: KeepImportLogEntry[] = [];
@@ -2408,10 +2422,12 @@ export async function importParsedKeepNotes(options: {
   const seenInBatch = new Set<string>();
   const eligibleEntries: EligibleEntry[] = [];
   const savedNotes: Note[] = [];
+  const errors: string[] = [];
   let alreadyImportedCount = 0;
   let previouslyDeletedCount = 0;
   let intraBatchSkipped = 0;
   let invalidSkipped = 0;
+  let unrecoverableSkipped = 0;
   let plannedAttachmentsTotal = 0;
 
   for (let i = 0; i < totalDiscovered; i++) {
@@ -2427,14 +2443,23 @@ export async function importParsedKeepNotes(options: {
       item.content.trim().length > 0 ||
       item.checklist.length > 0 ||
       item.attachments.length > 0;
+    const isPreviouslyDeleted = Boolean(deletedKeepIds?.has(item.externalKeepId));
+
     if (!hasContent) {
       invalidSkipped++;
-      pushLog(
-        'info',
-        'Scanning eligible notes',
-        `Skipped empty Keep note (${item.externalKeepId}).`,
-        item.externalKeepId
-      );
+      if (isPreviouslyDeleted && !respectDeletedTombstones) {
+        unrecoverableSkipped++;
+        const warnMsg = `Skipped "${item.externalKeepId}" — this previously deleted record has no recoverable text, checklist, or attachments in the Google Keep source.`;
+        errors.push(warnMsg);
+        pushLog('warning', 'Scanning eligible notes', warnMsg, item.externalKeepId);
+      } else {
+        pushLog(
+          'info',
+          'Scanning eligible notes',
+          `Skipped empty Keep note (${item.externalKeepId}).`,
+          item.externalKeepId
+        );
+      }
       continue;
     }
 
@@ -2453,17 +2478,15 @@ export async function importParsedKeepNotes(options: {
       continue;
     }
 
-    if (deletedKeepIds?.has(item.externalKeepId)) {
-      if (respectDeletedTombstones) {
-        previouslyDeletedCount++;
-        pushLog(
-          'info',
-          'Scanning eligible notes',
-          `Skipped previously deleted Keep note (${item.externalKeepId}) to respect user deletion tombstone.`,
-          item.externalKeepId
-        );
-        continue;
-      }
+    if (isPreviouslyDeleted && respectDeletedTombstones) {
+      previouslyDeletedCount++;
+      pushLog(
+        'info',
+        'Scanning eligible notes',
+        `Skipped previously deleted Keep note (${item.externalKeepId}) to respect user deletion tombstone.`,
+        item.externalKeepId
+      );
+      continue;
     }
 
     const existingMatch = existingImportedByExternalId.get(item.externalKeepId) || null;
@@ -2490,6 +2513,7 @@ export async function importParsedKeepNotes(options: {
       targetNoteId,
       displayTitle,
       willQueueAttachments,
+      wasPreviouslyDeleted: isPreviouslyDeleted,
     });
     if (willQueueAttachments) {
       plannedAttachmentsTotal += item.attachments.length;
@@ -2500,6 +2524,7 @@ export async function importParsedKeepNotes(options: {
   const skippedDuplicates = alreadyImportedCount + intraBatchSkipped + previouslyDeletedCount;
 
   let importedCount = 0;
+  let restoredCount = 0;
   let updatedCount = 0;
   let failedCount = 0;
   let stalledRecoveries = 0;
@@ -2514,7 +2539,6 @@ export async function importParsedKeepNotes(options: {
   );
   const failedExternalIdsSet = new Set<string>();
   const discoveredLabelsSet = new Set<string>();
-  const errors: string[] = [];
   const methodForCheckpoint: 'google_keep_api' | 'google_takeout' =
     parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
 
@@ -2613,10 +2637,12 @@ export async function importParsedKeepNotes(options: {
       current: completedEligible,
       total: totalEligible,
       importedCount,
+      restoredCount,
       updatedCount,
       skippedDuplicates,
       intraBatchSkipped,
       invalidSkipped,
+      unrecoverableSkipped,
       failedCount,
       attachmentsTotal,
       attachmentsCompleted,
@@ -2709,6 +2735,9 @@ export async function importParsedKeepNotes(options: {
       updatedCount++;
     } else {
       importedCount++;
+      if (entry.wasPreviouslyDeleted) {
+        restoredCount++;
+      }
     }
 
     // Queue attachments separately so they NEVER block note completion
@@ -2828,13 +2857,28 @@ export async function importParsedKeepNotes(options: {
     });
   };
 
-  // If recovering previously deleted notes, clear their tombstones first so they are never suppressed
+  // If recovering previously deleted notes, clear ALL matching tombstones (including legacy IDs) first so they are never suppressed
   if (!respectDeletedTombstones && eligibleEntries.length > 0) {
-    const toClear = eligibleEntries.map((e) => ({
-      noteId: e.targetNoteId,
-      externalKeepId: e.item.externalKeepId,
-    }));
-    await clearTombstonesFn(uid, toClear).catch(() => {});
+    const localKeepTombs = getLocalKeepTombstones(uid);
+    const localNoteTombs = getLocalNoteTombstones(uid);
+    const toClearMap = new Map<string, { noteId: string; externalKeepId?: string }>();
+    const recoveryExtSet = new Set<string>();
+
+    for (const e of eligibleEntries) {
+      const extId = e.item.externalKeepId;
+      recoveryExtSet.add(extId);
+      toClearMap.set(e.targetNoteId, { noteId: e.targetNoteId, externalKeepId: extId });
+      const kTomb = localKeepTombs[extId];
+      if (kTomb?.noteId) {
+        toClearMap.set(kTomb.noteId, { noteId: kTomb.noteId, externalKeepId: extId });
+      }
+    }
+    for (const [nId, tomb] of Object.entries(localNoteTombs)) {
+      if (tomb?.externalKeepId && recoveryExtSet.has(tomb.externalKeepId)) {
+        toClearMap.set(nId, { noteId: nId, externalKeepId: tomb.externalKeepId });
+      }
+    }
+    await clearTombstonesFn(uid, Array.from(toClearMap.values())).catch(() => {});
   }
 
   // Phase 1: Self-recovering concurrent batch queue (NO inline retry stalls — failed/slow chunks split to retryQueue immediately)
@@ -3046,6 +3090,98 @@ export async function importParsedKeepNotes(options: {
 
   // Reconcile any leftover un-settled items if aborted cleanly
   const interrupted = Boolean(signal?.aborted);
+
+  // Verify persisted documents against Firestore before claiming completion
+  if (!interrupted && savedNotes.length > 0 && verifyPersistedNotesFn) {
+    emitProgress(
+      'importing_notes',
+      'Finalizing import',
+      `Verifying ${savedNotes.length} saved notes in Firestore...`,
+      '',
+      true
+    );
+    try {
+      let verification = await verifyPersistedNotesFn(
+        uid,
+        savedNotes.map((n) => n.id)
+      );
+
+      if (verification.missingIds.length > 0) {
+        const entryByTargetId = new Map(eligibleEntries.map((e) => [e.targetNoteId, e]));
+        pushLog(
+          'warning',
+          'Finalizing import',
+          `${verification.missingIds.length} note${verification.missingIds.length === 1 ? '' : 's'} not confirmed on read-back; retrying write...`
+        );
+        for (const missingId of verification.missingIds) {
+          const entry = entryByTargetId.get(missingId);
+          if (!entry) continue;
+          const retryNow = Date.now();
+          const singleItem = toBatchItem(entry, retryNow);
+          try {
+            if (singleItem.mode === 'create') {
+              await persistSingleCreate(
+                uid,
+                { ...singleItem.data, id: singleItem.id },
+                innerNoteTimeoutMs
+              );
+            } else {
+              await persistSingleUpdate(uid, singleItem.id, singleItem.data, innerNoteTimeoutMs);
+            }
+          } catch {
+            // Re-verification will accurately demote unverified docs
+          }
+        }
+        verification = await verifyPersistedNotesFn(uid, verification.missingIds);
+      }
+
+      if (verification.missingIds.length > 0) {
+        const missingSet = new Set(verification.missingIds);
+        const entryByTargetId = new Map(eligibleEntries.map((e) => [e.targetNoteId, e]));
+        for (let idx = savedNotes.length - 1; idx >= 0; idx--) {
+          const sn = savedNotes[idx];
+          if (!missingSet.has(sn.id)) continue;
+          savedNotes.splice(idx, 1);
+          const entry = entryByTargetId.get(sn.id);
+          const extId = entry?.item.externalKeepId || sn.externalKeepId || sn.id;
+          completedExternalIds.delete(extId);
+          existingImportedByExternalId.delete(extId);
+          existingImportedByNoteId.delete(sn.id);
+          if (entry?.existingMatch) {
+            updatedCount = Math.max(0, updatedCount - 1);
+          } else {
+            importedCount = Math.max(0, importedCount - 1);
+            if (entry?.wasPreviouslyDeleted) {
+              restoredCount = Math.max(0, restoredCount - 1);
+            }
+          }
+          if (!failedExternalIdsSet.has(extId)) {
+            failedCount++;
+            failedExternalIdsSet.add(extId);
+            const reason = `Firestore verification failed for users/${uid}/notes/${sn.id}`;
+            errors.push(`"${entry?.displayTitle || sn.title || sn.id}": ${reason}`);
+            pushLog('error', 'Finalizing import', reason, extId);
+          }
+        }
+        // Drop queued attachment tasks targeting unverified notes
+        for (let aIdx = attachmentTasks.length - 1; aIdx >= 0; aIdx--) {
+          const task = attachmentTasks[aIdx];
+          if (missingSet.has(task.noteId)) {
+            attachmentItemMap.delete(task.attachmentId);
+            attachmentTasks.splice(aIdx, 1);
+            attachmentsTotal = Math.max(0, attachmentsTotal - 1);
+          }
+        }
+      }
+    } catch (verifyErr: any) {
+      pushLog(
+        'warning',
+        'Finalizing import',
+        `Post-write verification skipped (${verifyErr?.message || 'network unavailable'}).`
+      );
+    }
+  }
+
   const remainingExternalIds = eligibleEntries
     .filter(
       (e) =>
@@ -3077,7 +3213,9 @@ export async function importParsedKeepNotes(options: {
           ? 'Notes imported! Processing attachments in background...'
           : totalEligible === 0
             ? 'All notes from this export are already in Tonygists Keep.'
-            : 'Google Keep Import Completed!',
+            : restoredCount > 0 && restoredCount === importedCount
+              ? `Restored ${restoredCount} Google Keep notes!`
+              : 'Google Keep Import Completed!',
     '',
     true
   );
@@ -3086,7 +3224,7 @@ export async function importParsedKeepNotes(options: {
     pushLog(
       'success',
       'Completed',
-      `Main notes queue finished: ${importedCount} imported, ${updatedCount} updated, ${skippedDuplicates} skipped, ${failedCount} failed, 0 remaining.`
+      `Main notes queue finished: ${importedCount} imported${restoredCount > 0 ? ` (${restoredCount} restored)` : ''}, ${updatedCount} updated, ${skippedDuplicates} skipped, ${failedCount} failed, 0 remaining.`
     );
     onNotesPhaseComplete?.({
       totalDiscovered,
@@ -3371,6 +3509,7 @@ export async function importParsedKeepNotes(options: {
     previouslyDeletedCount,
     totalEligible,
     importedCount,
+    restoredCount,
     updatedCount,
     activeImportedCount,
     archivedImportedCount,
@@ -3379,6 +3518,7 @@ export async function importParsedKeepNotes(options: {
     skippedDuplicates,
     intraBatchSkipped,
     invalidSkipped,
+    unrecoverableSkipped,
     failedCount,
     stalledRecoveries,
     attachmentsTotal,

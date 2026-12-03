@@ -3,6 +3,7 @@ import {
   batchDeleteNotesForeverInFirestore,
   batchRestoreFromTrashInFirestore,
   batchTrashNotesInFirestore,
+  buildCreateNotePayload,
   clearTombstonesForNotesInFirestore,
   computeSafeKeepTombstoneDocId,
   formatBulkFirestoreError,
@@ -1752,7 +1753,361 @@ async function runAllTests() {
   assert.ok(parsedTakeout[0].checklist[2].text.includes('↳ Deep Subtask'));
   assert.ok(parsedTakeout[0].externalKeepId.length <= 512);
 
-  console.log('PASS: All 24 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note Keep import, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 25: Exact 120 Previously Deleted Keep Notes Restoration, Legacy Tombstone
+  //          Purge, Full Payload Fidelity, Verification & Re-Import Prevention
+  // ---------------------------------------------------------------------------
+  const UID_120 = 'google_uid_restore_120';
+  clearOfflineMutationQueue(UID_120);
+  clearFailedKeepAttachments(UID_120);
+
+  const cloud120Store = new Map<string, Note>();
+  const native120Safe = makeNote({
+    id: 'native_keep_120_safe',
+    userId: UID_120,
+    title: 'My Personal Native Note',
+    content: 'Must stay untouched during Keep restoration',
+    labels: ['Personal'],
+    importSource: undefined,
+  });
+  cloud120Store.set(native120Safe.id, native120Safe);
+
+  const parsed120: ParsedKeepNote[] = [];
+  const deleted120Ids = new Set<string>();
+  const legacyNoteTombIds = new Set<string>();
+
+  for (let i = 0; i < 120; i++) {
+    const extId = `notes/keep_restore_${i}`;
+    const legacyNoteId = `legacy_random_note_${i}`;
+    legacyNoteTombIds.add(legacyNoteId);
+    deleted120Ids.add(extId);
+
+    recordLocalNoteTombstone(UID_120, {
+      noteId: legacyNoteId,
+      userId: UID_120,
+      externalKeepId: extId,
+      deletedAt: 1715000000000 + i,
+      deletedByPlatform: 'web',
+    });
+    recordLocalKeepTombstone(UID_120, {
+      externalKeepId: extId,
+      noteId: legacyNoteId,
+      userId: UID_120,
+      deletedAt: 1715000000000 + i,
+    });
+
+    parsed120.push({
+      externalKeepId: extId,
+      title: `Restored Keep Note #${i + 1}`,
+      content: i % 3 === 0 ? '' : `Body content for restored note ${i + 1}`,
+      checklist:
+        i % 3 === 0
+          ? [
+              { id: `chk_${i}_1`, text: `Checklist Item A ${i}`, isChecked: false },
+              { id: `chk_${i}_2`, text: `Checklist Item B ${i}`, isChecked: true },
+            ]
+          : [],
+      labels: i % 4 === 0 ? ['KeepArchive', 'Work'] : ['KeepNotes'],
+      color: i % 2 === 0 ? '#FFF475' : '#AECBFA',
+      isPinned: i < 5,
+      isArchived: i >= 100 && i < 115,
+      isInTrash: i >= 115,
+      createdAt: 1710000000000 + i * 1000,
+      updatedAt: 1711000000000 + i * 1000,
+      attachments: [],
+      method: 'google_keep_api',
+    });
+  }
+
+  // Run 1: Default respectDeletedTombstones=true reproduces 0 imported / 120 skipped
+  let run1Pct = -1;
+  const run1Res = await importParsedKeepNotes({
+    uid: UID_120,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsed120,
+    existingNotes: [native120Safe],
+    reimportMode: 'skip_existing',
+    deletedKeepIds: deleted120Ids,
+    respectDeletedTombstones: true,
+    onProgress: (p) => {
+      run1Pct = p.progressPct;
+    },
+    adapters: {
+      persistBatch: async () => {
+        throw new Error('Should not write notes while tombstones are respected');
+      },
+    },
+  });
+
+  assert.equal(run1Res.totalDiscovered, 120);
+  assert.equal(run1Res.alreadyImportedCount, 0);
+  assert.equal(run1Res.previouslyDeletedCount, 120);
+  assert.equal(run1Res.importedCount, 0);
+  assert.equal(run1Res.restoredCount, 0);
+  assert.equal(run1Res.skippedDuplicates, 120);
+  assert.equal(run1Res.failedCount, 0);
+  assert.equal(run1Res.remainingExternalIds.length, 0);
+  assert.equal(run1Pct, 0);
+
+  // Run 2: User confirms restoration (respectDeletedTombstones=false)
+  const clearedNoteTombIds: string[] = [];
+  const clearedKeepExts: string[] = [];
+  let run2FinalProgress: any = null;
+
+  const run2Res = await importParsedKeepNotes({
+    uid: UID_120,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsed120,
+    existingNotes: [native120Safe],
+    reimportMode: 'skip_existing',
+    deletedKeepIds: deleted120Ids,
+    respectDeletedTombstones: false,
+    onProgress: (p) => {
+      run2FinalProgress = p;
+    },
+    adapters: {
+      clearTombstones: async (u, items) => {
+        for (const it of items) {
+          clearedNoteTombIds.push(it.noteId);
+          if (it.externalKeepId) clearedKeepExts.push(it.externalKeepId);
+        }
+        removeLocalNoteTombstones(u, items.map((x) => x.noteId));
+        removeLocalKeepTombstones(
+          u,
+          items.map((x) => x.externalKeepId).filter((x): x is string => Boolean(x))
+        );
+      },
+      persistBatch: async (u, items) => {
+        for (const item of items) {
+          const payload = buildCreateNotePayload(u, { ...item.data, id: item.id });
+          // Verify legacy permanent deletion flags are explicitly cleared
+          assert.equal(payload.isDeleted, false);
+          assert.equal(payload.deleted, false);
+          assert.equal(payload.permanentlyDeleted, false);
+          assert.equal(payload.isPermanentlyDeleted, false);
+          assert.equal(payload.deletedForever, false);
+          const parsedBack = parseDocToNote(item.id, payload as any, false);
+          assert.equal(parsedBack.isPermanentlyDeleted, false);
+          cloud120Store.set(item.id, parsedBack);
+        }
+      },
+      verifyPersistedNotes: async (_u, noteIds) => {
+        const verifiedIds = new Set(noteIds.filter((id) => cloud120Store.has(id)));
+        const missingIds = noteIds.filter((id) => !cloud120Store.has(id));
+        return { verifiedIds, missingIds };
+      },
+    },
+  });
+
+  // Verify legacy random noteId tombstones + new deterministic noteIds + keepTombstones were all purged
+  for (const legacyId of legacyNoteTombIds) {
+    assert.ok(
+      clearedNoteTombIds.includes(legacyId),
+      `Legacy tombstone ${legacyId} must be cleared during restoration`
+    );
+  }
+  assert.equal(Object.keys(getLocalNoteTombstones(UID_120)).length, 0);
+  assert.equal(Object.keys(getLocalKeepTombstones(UID_120)).length, 0);
+  assert.equal(new Set(clearedKeepExts).size, 120);
+
+  assert.equal(run2Res.totalDiscovered, 120);
+  assert.equal(run2Res.previouslyDeletedCount, 0);
+  assert.equal(run2Res.importedCount, 120);
+  assert.equal(run2Res.restoredCount, 120);
+  assert.equal(run2Res.skippedDuplicates, 0);
+  assert.equal(run2Res.failedCount, 0);
+  assert.equal(run2Res.remainingExternalIds.length, 0);
+  assert.equal(run2Res.savedNotes.length, 120);
+  assert.equal(run2Res.activeImportedCount, 100);
+  assert.equal(run2Res.archivedImportedCount, 15);
+  assert.equal(run2Res.trashedImportedCount, 5);
+  assert.equal(run2FinalProgress?.progressPct, 100);
+  assert.equal(run2FinalProgress?.restoredCount, 120);
+
+  // Hydrate dashboard via snapshot merge + cache + search + reload + duplicate prevention
+  const hydrated120 = mergeSyncedNotesSnapshot({
+    uid: UID_120,
+    androidNotes: new Map(),
+    defaultNotes: cloud120Store,
+    remoteTombstones: new Map(),
+    localTombstones: getLocalNoteTombstones(UID_120),
+  });
+  assert.equal(hydrated120.notes.length, 121, '120 restored Keep notes + 1 native note must appear');
+  assert.ok(cloud120Store.has(native120Safe.id), 'Native note must remain untouched');
+  assert.equal(cloud120Store.get(native120Safe.id)?.title, 'My Personal Native Note');
+
+  saveLocalCachedNotes(UID_120, hydrated120.notes);
+  assert.equal(getLocalCachedNotes(UID_120).length, 121, 'Notes must persist across reload');
+
+  // Verify dashboard search & label filtering works on restored notes
+  const checklistSearchHits = hydrated120.notes.filter((n) =>
+    n.checklist.some((c) => c.text.includes('Checklist Item A 0'))
+  );
+  assert.equal(checklistSearchHits.length, 1);
+  assert.equal(checklistSearchHits[0].isPinned, true);
+  assert.equal(checklistSearchHits[0].color, '#FFF475');
+
+  // Re-running import in skip_existing mode skips all 120 cleanly (no duplicates)
+  const reimport120Check = await importParsedKeepNotes({
+    uid: UID_120,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsed120,
+    existingNotes: hydrated120.notes,
+    reimportMode: 'skip_existing',
+    deletedKeepIds: new Set(),
+    respectDeletedTombstones: true,
+    adapters: {
+      persistBatch: async () => {
+        throw new Error('Must not re-write already restored notes');
+      },
+    },
+  });
+  assert.equal(reimport120Check.alreadyImportedCount, 120);
+  assert.equal(reimport120Check.importedCount, 0);
+  assert.equal(reimport120Check.restoredCount, 0);
+
+  // ---------------------------------------------------------------------------
+  // TEST 26: Unrecoverable Empty Deleted Keep Entry Reports Warning Without Fabrication
+  // ---------------------------------------------------------------------------
+  const UID_UNREC = 'google_uid_unrecoverable_1';
+  const unrecParsed: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'keep_empty_unrecoverable',
+      title: '   ',
+      content: '',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000000000,
+      updatedAt: 1710000000000,
+      attachments: [],
+      method: 'google_takeout',
+    },
+    {
+      externalKeepId: 'keep_valid_recoverable',
+      title: 'Valid Recoverable',
+      content: 'Actual original text',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000001000,
+      updatedAt: 1710000001000,
+      attachments: [],
+      method: 'google_takeout',
+    },
+  ];
+  const unrecResult = await importParsedKeepNotes({
+    uid: UID_UNREC,
+    userEmail: 'user@example.com',
+    parsedNotes: unrecParsed,
+    existingNotes: [],
+    deletedKeepIds: new Set(['keep_empty_unrecoverable', 'keep_valid_recoverable']),
+    respectDeletedTombstones: false,
+    adapters: {
+      clearTombstones: async () => {},
+      persistBatch: async () => {},
+    },
+  });
+  assert.equal(unrecResult.unrecoverableSkipped, 1);
+  assert.equal(unrecResult.importedCount, 1);
+  assert.equal(unrecResult.restoredCount, 1);
+  assert.ok(
+    unrecResult.errors.some((e) => e.includes('no recoverable text')),
+    'Must report clear non-fabricated warning for unrecoverable empty records'
+  );
+
+  // ---------------------------------------------------------------------------
+  // TEST 27: Firestore Verification Read-Back Retry & Honest Failure Demotion
+  // ---------------------------------------------------------------------------
+  const UID_VERIFY = 'google_uid_verify_readback';
+  const verifiedStore = new Map<string, Note>();
+  const verifyNotesInput: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'verify_ok',
+      title: 'Persisted OK',
+      content: 'Saved properly',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000000000,
+      updatedAt: 1710000000000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+    {
+      externalKeepId: 'verify_retry_recovers',
+      title: 'Recovered On Verify Retry',
+      content: 'Recovers via single create',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000001000,
+      updatedAt: 1710000001000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+    {
+      externalKeepId: 'verify_permanently_missing',
+      title: 'Never Persisted',
+      content: 'Missing in DB',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1710000002000,
+      updatedAt: 1710000002000,
+      attachments: [],
+      method: 'google_keep_api',
+    },
+  ];
+  const verifyRes = await importParsedKeepNotes({
+    uid: UID_VERIFY,
+    userEmail: 'user@example.com',
+    parsedNotes: verifyNotesInput,
+    existingNotes: [],
+    deletedKeepIds: new Set(['verify_ok', 'verify_retry_recovers', 'verify_permanently_missing']),
+    respectDeletedTombstones: false,
+    adapters: {
+      clearTombstones: async () => {},
+      persistBatch: async (u, items) => {
+        for (const it of items) {
+          if (it.data.externalKeepId === 'verify_ok') {
+            verifiedStore.set(it.id, makeNote({ id: it.id, userId: u, ...(it.data as Partial<Note>) }));
+          }
+        }
+      },
+      persistSingleCreate: async (u, initial) => {
+        if (initial.externalKeepId === 'verify_retry_recovers') {
+          verifiedStore.set(initial.id!, makeNote({ id: initial.id!, userId: u, ...initial }));
+        }
+        return initial.id!;
+      },
+      verifyPersistedNotes: async (_u, noteIds) => ({
+        verifiedIds: new Set(noteIds.filter((id) => verifiedStore.has(id))),
+        missingIds: noteIds.filter((id) => !verifiedStore.has(id)),
+      }),
+    },
+  });
+  assert.equal(verifyRes.importedCount, 2, 'Only the 2 verified docs should count as imported');
+  assert.equal(verifyRes.restoredCount, 2, 'Only the 2 verified docs should count as restored');
+  assert.equal(verifyRes.failedCount, 1, 'Unverified missing doc must be demoted to failed');
+  assert.deepEqual(verifyRes.failedExternalIds, ['verify_permanently_missing']);
+
+  console.log('PASS: All 27 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note & 120-note restoration, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, verification read-back, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
 }
 
 runAllTests().catch((err) => {
