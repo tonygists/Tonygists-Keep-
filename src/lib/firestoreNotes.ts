@@ -279,6 +279,10 @@ export function setPreferredFirestoreDbKey(key: FirestoreDbKey | null): void {
 }
 
 function getOrderedDbTargets(): Array<{ key: FirestoreDbKey; db: Firestore }> {
+  if (!hasConfiguredAndroidDb) {
+    return [{ key: 'default', db: defaultDb }];
+  }
+
   const health = getFirestoreDbHealth();
   const androidUnhealthy = health.android.status === 'unhealthy';
   const defaultUnhealthy = health.default.status === 'unhealthy';
@@ -295,27 +299,15 @@ function getOrderedDbTargets(): Array<{ key: FirestoreDbKey; db: Firestore }> {
       { key: 'default', db: defaultDb },
     ];
   }
-  if (preferredDbKey === 'default') {
-    return [
-      { key: 'default', db: defaultDb },
-      { key: 'android', db: androidDb },
-    ];
-  }
   if (preferredDbKey === 'android') {
     return [
       { key: 'android', db: androidDb },
       { key: 'default', db: defaultDb },
     ];
   }
-  if (!hasConfiguredAndroidDb && health.default.status === 'healthy') {
-    return [
-      { key: 'default', db: defaultDb },
-      { key: 'android', db: androidDb },
-    ];
-  }
   return [
-    { key: 'android', db: androidDb },
     { key: 'default', db: defaultDb },
+    { key: 'android', db: androidDb },
   ];
 }
 
@@ -1782,6 +1774,10 @@ export async function batchUpsertNotesInFirestore(
         }
       }
       if (!recovered) {
+        if (!secondary) {
+          handleFirestoreError(primaryError, OperationType.WRITE, path);
+          return;
+        }
         const skipDeadAndroidSecondary =
           secondary.key === 'android' &&
           !hasConfiguredAndroidDb &&
@@ -1857,6 +1853,11 @@ export async function createNoteInFirestore(
         } catch (retryPrimaryErr) {
           markDbHealthFromError(primary.key, retryPrimaryErr, 'db');
         }
+      }
+
+      if (!secondary) {
+        handleFirestoreError(primaryError, OperationType.CREATE, path);
+        return;
       }
 
       const skipDeadAndroidSecondary =
