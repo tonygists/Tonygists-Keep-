@@ -45,6 +45,7 @@ import {
 import {
   clearFailedKeepAttachments,
   computeDeterministicKeepAttachmentId,
+  computeKeepImportPreviewStats,
   deleteImportedKeepNotes,
   formatKeepAttachmentErrorMessage,
   importParsedKeepNotes,
@@ -2219,10 +2220,359 @@ async function runAllTests() {
   assert.equal(lastAttStatus.failed, 1);
   assert.equal(lastAttStatus.progressPct, 100);
 
-  console.log('PASS: All 28 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note & 120-note restoration, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, verification read-back, timeout promotion/attachment settlement, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
+  // ---------------------------------------------------------------------------
+  // TEST 29: Part A Master Fix — Takeout 120 Import -> Delete 120 -> Re-upload Auto-Restore
+  //          -> 3rd Upload 0 Duplicates -> +10 Notes (130) -> Edit 1 In Place -> Att Repair
+  // ---------------------------------------------------------------------------
+  const UID_TAKEOUT_MASTER = 'google_uid_takeout_master_120';
+  clearOfflineMutationQueue(UID_TAKEOUT_MASTER);
+  clearFailedKeepAttachments(UID_TAKEOUT_MASTER);
+
+  const takeoutFiles120: File[] = Array.from({ length: 120 }, (_, i) => {
+    const payload = {
+      title: `Takeout Note ${i + 1}`,
+      textContent: i % 4 === 0 ? '' : `Body text for Takeout note #${i + 1}`,
+      listContent:
+        i % 4 === 0
+          ? [
+              { text: `Task A ${i}`, isChecked: false },
+              { text: `Task B ${i}`, isChecked: true },
+            ]
+          : [],
+      labels: [{ name: i % 2 === 0 ? 'TakeoutEven' : 'TakeoutOdd' }],
+      color: i % 2 === 0 ? 'YELLOW' : 'BLUE',
+      isPinned: i < 3,
+      isArchived: i >= 110 && i < 118,
+      isTrashed: i >= 118,
+      createdTimestampUsec: (1720000000000 + i * 1000) * 1000,
+      userEditedTimestampUsec: (1720000500000 + i * 1000) * 1000,
+    };
+    return new File([JSON.stringify(payload)], `takeout_note_${i + 1}.json`, {
+      type: 'application/json',
+    });
+  });
+
+  const parsedTakeout120 = await parseGoogleKeepTakeoutFiles(takeoutFiles120);
+  assert.equal(parsedTakeout120.length, 120, 'All 120 Takeout JSON notes must parse cleanly');
+
+  const cloudTakeoutStore = new Map<string, Note>();
+  const deletedTakeoutExtIds = new Set<string>();
+
+  // 29.1 First upload of 120 Takeout notes
+  const previewFirst = computeKeepImportPreviewStats({
+    uid: UID_TAKEOUT_MASTER,
+    parsedNotes: parsedTakeout120,
+    existingNotes: [],
+    deletedKeepIds: deletedTakeoutExtIds,
+  });
+  assert.equal(previewFirst.newCount, 120);
+  assert.equal(previewFirst.previouslyDeletedCount, 0);
+
+  const impFirst = await importParsedKeepNotes({
+    uid: UID_TAKEOUT_MASTER,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsedTakeout120,
+    existingNotes: [],
+    deletedKeepIds: deletedTakeoutExtIds,
+    respectDeletedTombstones: false,
+    adapters: {
+      clearTombstones: async () => {},
+      persistBatch: async (u, items) => {
+        for (const it of items) {
+          cloudTakeoutStore.set(it.id, parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false));
+        }
+      },
+    },
+  });
+  assert.equal(impFirst.importedCount, 120);
+  assert.equal(cloudTakeoutStore.size, 120);
+
+  // 29.2 Delete all 120 imported notes -> writes Keep + Note tombstones & clears store
+  const delAll120 = await deleteImportedKeepNotes(
+    UID_TAKEOUT_MASTER,
+    Array.from(cloudTakeoutStore.values()),
+    {
+      chunkSize: 25,
+      adapters: {
+        getTargetsForNote: () => ['default'],
+        getAllOrderedTargets: () => ['default'],
+        commitChunkBatch: async (_u, ids) => {
+          for (const id of ids) {
+            const n = cloudTakeoutStore.get(id);
+            if (n?.externalKeepId) deletedTakeoutExtIds.add(n.externalKeepId);
+            cloudTakeoutStore.delete(id);
+          }
+        },
+      },
+    }
+  );
+  assert.equal(delAll120.succeededIds.length, 120);
+  assert.equal(cloudTakeoutStore.size, 0);
+  assert.equal(deletedTakeoutExtIds.size, 120);
+
+  // 29.3 Re-upload the SAME 120 Takeout export -> preview shows 120 restorable notes, default recover=true restores ALL 120!
+  const previewAfterDelete = computeKeepImportPreviewStats({
+    uid: UID_TAKEOUT_MASTER,
+    parsedNotes: parsedTakeout120,
+    existingNotes: [],
+    deletedKeepIds: deletedTakeoutExtIds,
+  });
+  assert.equal(previewAfterDelete.newCount, 0);
+  assert.equal(previewAfterDelete.previouslyDeletedCount, 120);
+  // Button enabled when newCount + modifiedCount + (recoverDeleted ? previouslyDeletedCount : 0) > 0
+  assert.ok(previewAfterDelete.previouslyDeletedCount > 0, 'Import button must be clickable for 120 restorable notes');
+
+  const reimportAutoRestore = await importParsedKeepNotes({
+    uid: UID_TAKEOUT_MASTER,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsedTakeout120,
+    existingNotes: [],
+    deletedKeepIds: deletedTakeoutExtIds,
+    respectDeletedTombstones: false, // modal default when recoverDeleted=true
+    adapters: {
+      clearTombstones: async (u, items) => {
+        for (const it of items) {
+          if (it.externalKeepId) deletedTakeoutExtIds.delete(it.externalKeepId);
+        }
+        removeLocalNoteTombstones(u, items.map((x) => x.noteId));
+        removeLocalKeepTombstones(
+          u,
+          items.map((x) => x.externalKeepId).filter((x): x is string => Boolean(x))
+        );
+      },
+      persistBatch: async (u, items) => {
+        for (const it of items) {
+          cloudTakeoutStore.set(it.id, parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false));
+        }
+      },
+    },
+  });
+  assert.equal(reimportAutoRestore.importedCount, 120);
+  assert.equal(reimportAutoRestore.restoredCount, 120);
+  assert.equal(cloudTakeoutStore.size, 120);
+  assert.equal(deletedTakeoutExtIds.size, 0);
+  assert.equal(Object.keys(getLocalKeepTombstones(UID_TAKEOUT_MASTER)).length, 0);
+
+  // 29.4 Upload same 120 Takeout export a 3rd time -> 0 duplicates, 0 writes
+  const previewThird = computeKeepImportPreviewStats({
+    uid: UID_TAKEOUT_MASTER,
+    parsedNotes: parsedTakeout120,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+    deletedKeepIds: deletedTakeoutExtIds,
+  });
+  assert.equal(previewThird.newCount, 0);
+  assert.equal(previewThird.modifiedCount, 0);
+  assert.equal(previewThird.duplicates, 120);
+
+  const reimportThird = await importParsedKeepNotes({
+    uid: UID_TAKEOUT_MASTER,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsedTakeout120,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+    reimportMode: 'skip_existing',
+    respectDeletedTombstones: false,
+    adapters: {
+      persistBatch: async () => {
+        throw new Error('3rd upload of unchanged 120 notes must perform 0 writes');
+      },
+    },
+  });
+  assert.equal(reimportThird.alreadyImportedCount, 120);
+  assert.equal(reimportThird.importedCount, 0);
+  assert.equal(reimportThird.updatedCount, 0);
+  assert.equal(cloudTakeoutStore.size, 120);
+
+  // 29.5 Add 10 new notes (total 130) -> only the 10 new notes are imported (0 duplicates)
+  const extra10Files: File[] = Array.from({ length: 10 }, (_, idx) => {
+    const num = 120 + idx;
+    return new File(
+      [
+        JSON.stringify({
+          title: `New Addition ${num + 1}`,
+          textContent: `Newly added note #${num + 1}`,
+          createdTimestampUsec: (1720000000000 + num * 1000) * 1000,
+          userEditedTimestampUsec: (1720000500000 + num * 1000) * 1000,
+        }),
+      ],
+      `takeout_note_${num + 1}.json`,
+      { type: 'application/json' }
+    );
+  });
+  const parsed130 = await parseGoogleKeepTakeoutFiles([...takeoutFiles120, ...extra10Files]);
+  assert.equal(parsed130.length, 130);
+
+  const preview130 = computeKeepImportPreviewStats({
+    uid: UID_TAKEOUT_MASTER,
+    parsedNotes: parsed130,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+  });
+  assert.equal(preview130.newCount, 10);
+  assert.equal(preview130.duplicates, 120);
+
+  const impExtra10 = await importParsedKeepNotes({
+    uid: UID_TAKEOUT_MASTER,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsed130,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+    reimportMode: 'skip_existing',
+    respectDeletedTombstones: false,
+    adapters: {
+      persistBatch: async (u, items) => {
+        assert.equal(items.length, 10, 'Only the 10 new notes should persist');
+        for (const it of items) {
+          cloudTakeoutStore.set(it.id, parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false));
+        }
+      },
+    },
+  });
+  assert.equal(impExtra10.importedCount, 10);
+  assert.equal(impExtra10.alreadyImportedCount, 120);
+  assert.equal(cloudTakeoutStore.size, 130);
+
+  // 29.6 Edit 1 note in Takeout (title + body + label changed -> externalKeepId hash changes!) -> updates in place with 0 duplicates!
+  const editedNote1File = new File(
+    [
+      JSON.stringify({
+        title: 'Takeout Note 2 (Edited in Keep)',
+        textContent: 'Edited body text synced in place without duplication',
+        labels: [{ name: 'EditedLabel' }],
+        color: 'TEAL',
+        isPinned: true,
+        isArchived: false,
+        isTrashed: false,
+        createdTimestampUsec: (1720000000000 + 1 * 1000) * 1000, // Note #2 anchor
+        userEditedTimestampUsec: (1720009999000 + 1 * 1000) * 1000,
+      }),
+    ],
+    'takeout_note_2.json',
+    { type: 'application/json' }
+  );
+  const editedTakeout130Files = [...takeoutFiles120];
+  editedTakeout130Files[1] = editedNote1File;
+  const parsedEdited130 = await parseGoogleKeepTakeoutFiles([...editedTakeout130Files, ...extra10Files]);
+
+  const previewEdited = computeKeepImportPreviewStats({
+    uid: UID_TAKEOUT_MASTER,
+    parsedNotes: parsedEdited130,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+  });
+  assert.equal(previewEdited.newCount, 0);
+  assert.equal(previewEdited.modifiedCount, 1, 'Edited note must be detected via stable Takeout anchor');
+  assert.equal(previewEdited.duplicates, 129);
+
+  const editSyncRes = await importParsedKeepNotes({
+    uid: UID_TAKEOUT_MASTER,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: parsedEdited130,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+    reimportMode: 'skip_existing',
+    respectDeletedTombstones: false,
+    adapters: {
+      persistBatch: async (_u, items) => {
+        assert.equal(items.length, 1);
+        assert.equal(items[0].mode, 'update', 'Modified note must update existing doc in place');
+        const cur = cloudTakeoutStore.get(items[0].id)!;
+        cloudTakeoutStore.set(items[0].id, {
+          ...cur,
+          ...(items[0].data as Partial<Note>),
+          updatedAt: Date.now(),
+        });
+      },
+    },
+  });
+  assert.equal(editSyncRes.updatedCount, 1);
+  assert.equal(editSyncRes.importedCount, 0);
+  assert.equal(editSyncRes.alreadyImportedCount, 129);
+  assert.equal(cloudTakeoutStore.size, 130, 'Total note count must remain 130 with 0 duplicates');
+  const updatedDoc2 = Array.from(cloudTakeoutStore.values()).find((n) =>
+    n.title.includes('Takeout Note 2 (Edited in Keep)')
+  );
+  assert.ok(updatedDoc2, 'Updated note title must appear in store');
+  assert.deepEqual(updatedDoc2?.labels, ['EditedLabel']);
+
+  // 29.7 Takeout attachment failure + manual Retry Failed Attachments repair without duplicates
+  const attRepairTakeoutNote: ParsedKeepNote = {
+    externalKeepId: 'takeout_att_repair_1',
+    title: 'Takeout Photo Note',
+    content: 'With attachment',
+    checklist: [],
+    labels: [],
+    color: '#FFFFFF',
+    isPinned: false,
+    isArchived: false,
+    isInTrash: false,
+    createdAt: 1720500000000,
+    updatedAt: 1720500000000,
+    method: 'google_takeout',
+    attachments: [
+      {
+        kind: 'image',
+        filename: 'keep_photo.jpg',
+        mimeType: 'image/jpeg',
+        loadBlob: async () => new Blob(['photo-bytes'], { type: 'image/jpeg' }),
+      },
+    ],
+  };
+  let allowAttPersist = false;
+  const attFailRun = await importParsedKeepNotes({
+    uid: UID_TAKEOUT_MASTER,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: [attRepairTakeoutNote],
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+    respectDeletedTombstones: false,
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (u, items) => {
+        for (const it of items) {
+          cloudTakeoutStore.set(it.id, parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false));
+        }
+      },
+      uploadAttachment: async ({ attachmentId }) => ({
+        kind: 'image',
+        url: `https://cdn.example.com/${attachmentId}/keep_photo.jpg`,
+      }),
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        if (!allowAttPersist) throw new Error('Transient attachment metadata error');
+        const cur = cloudTakeoutStore.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return { imageUris: cur.imageUris, drawingUris: [], audioUris: [] };
+      },
+    },
+  });
+  const bgAttFail = await attFailRun.attachmentsPromise!;
+  assert.equal(bgAttFail.failed, 1);
+  assert.equal(cloudTakeoutStore.size, 131);
+
+  allowAttPersist = true;
+  const repairAfterAttFail = await retryFailedKeepAttachments({
+    uid: UID_TAKEOUT_MASTER,
+    existingNotes: Array.from(cloudTakeoutStore.values()),
+    parsedNotes: [attRepairTakeoutNote],
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        const cur = cloudTakeoutStore.get(noteId)!;
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return { imageUris: cur.imageUris, drawingUris: [], audioUris: [] };
+      },
+    },
+  });
+  assert.equal(repairAfterAttFail.recovered, 1);
+  assert.equal(repairAfterAttFail.failed, 0);
+  assert.equal(cloudTakeoutStore.size, 131, 'Attachment repair must not create duplicate notes');
+  const photoNote = Array.from(cloudTakeoutStore.values()).find(
+    (n) => n.externalKeepId === 'takeout_att_repair_1'
+  )!;
+  assert.equal(photoNote.imageUris.length, 1);
+
+  console.log('PASS: All 29 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note & 120-note restoration, Part A 7-step Takeout lifecycle, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, verification read-back, timeout promotion/attachment settlement, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
 }
 
-runAllTests().catch((err) => {
-  console.error('TEST FAILURE:', err);
-  process.exit(1);
-});
+runAllTests()
+  .then(() => {
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error('TEST FAILURE:', err);
+    process.exit(1);
+  });

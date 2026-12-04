@@ -1559,12 +1559,19 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
     payload.trashed = trashed;
     if (trashed) {
       payload.trashDeletedAt = Timestamp.now();
+      payload.status = 'trashed';
       payload.isPinned = false;
       payload.pinned = false;
     } else {
       payload.isDeleted = false;
       payload.deleted = false;
+      payload.permanentlyDeleted = false;
+      payload.isPermanentlyDeleted = false;
+      payload.deletedForever = false;
+      payload.status = 'active';
+      payload.deletedAt = null;
       payload.trashDeletedAt = deleteField();
+      payload.trashedAt = deleteField();
     }
   }
   if (patch.labels !== undefined) {
@@ -3694,3 +3701,109 @@ export async function refreshNotesForUserInFirestore(
   saveLocalCachedNotes(uid, result.notes);
   return applyOfflineQueueToNotes(uid, result.notes, result.mergedTombstones);
 }
+
+export async function writeGlobalLogoutMarkerInFirestore(
+  uid: string,
+  payload: {
+    sessionVersion: number;
+    revokedAtMs: number;
+    reason?: string;
+  }
+): Promise<void> {
+  if (!uid) return;
+  const targets = getOrderedDbTargets();
+  const health = getFirestoreDbHealth();
+  const healthyTargets = targets.filter((t) => health[t.key].status !== 'unhealthy');
+  const writeTargets = healthyTargets.length > 0 ? healthyTargets : targets.slice(0, 1);
+
+  const markerDoc = {
+    uid,
+    sessionVersion: Math.max(1, Math.floor(Number(payload.sessionVersion) || 1)),
+    revokedAtMs: Math.max(0, Math.floor(Number(payload.revokedAtMs) || Date.now())),
+    revokedByPlatform: 'web',
+    reason: String(payload.reason || 'user_signout').slice(0, 120),
+    updatedAt: serverTimestamp(),
+  };
+
+  await Promise.allSettled(
+    writeTargets.map(async ({ key, db: targetDb }) => {
+      try {
+        await withFirestoreTimeout(
+          setDoc(doc(targetDb, 'users', uid, 'sessionState', 'current'), markerDoc, {
+            merge: true,
+          }),
+          3_000,
+          `Write session revocation marker (${key})`
+        );
+        markFirestoreDbHealthy(key);
+      } catch (err) {
+        markDbHealthFromError(key, err, 'db');
+      }
+    })
+  );
+}
+
+export function subscribeToFirestoreSessionState(
+  uid: string,
+  baseline: {
+    sessionCreatedAtMs: number;
+    sessionVersion: number;
+  },
+  onRevoked: (info: {
+    revokedAtMs: number;
+    sessionVersion: number;
+    reason: string;
+  }) => void
+): () => void {
+  if (!uid) return () => {};
+  const targets = getOrderedDbTargets();
+  const health = getFirestoreDbHealth();
+  const activeTargets = targets.filter((t) => health[t.key].status !== 'unhealthy');
+  const listenTargets = activeTargets.length > 0 ? activeTargets : targets.slice(0, 1);
+
+  let notified = false;
+  const unsubs: Array<() => void> = [];
+
+  for (const { key, db: targetDb } of listenTargets) {
+    try {
+      const unsub = onSnapshot(
+        doc(targetDb, 'users', uid, 'sessionState', 'current'),
+        (snap) => {
+          markFirestoreDbHealthy(key);
+          if (notified || !snap.exists() || snap.metadata.hasPendingWrites) return;
+          const data = snap.data();
+          const remoteVersion = Number(data?.sessionVersion || 0);
+          const remoteRevokedAtMs = Number(data?.revokedAtMs || 0);
+          const versionBumped =
+            Number.isFinite(remoteVersion) && remoteVersion > baseline.sessionVersion;
+          const revokedAfterStart =
+            Number.isFinite(remoteRevokedAtMs) &&
+            remoteRevokedAtMs > baseline.sessionCreatedAtMs + 500;
+          if (versionBumped || revokedAfterStart) {
+            notified = true;
+            onRevoked({
+              revokedAtMs: remoteRevokedAtMs,
+              sessionVersion: remoteVersion,
+              reason: String(data?.reason || 'SESSION_REVOKED'),
+            });
+          }
+        },
+        (err) => {
+          markDbHealthFromError(key, err, 'db');
+        }
+      );
+      unsubs.push(unsub);
+    } catch {
+      // Ignore individual DB listener errors
+    }
+  }
+
+  return () => {
+    for (const unsub of unsubs) {
+      try {
+        unsub();
+      } catch {}
+    }
+  };
+}
+

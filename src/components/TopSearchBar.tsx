@@ -50,6 +50,7 @@ interface TopSearchBarProps {
   onOpenSettings: () => void;
   onOpenAbout?: () => void;
   onSignOut: () => void;
+  isSigningOut?: boolean;
   selectedCount: number;
   onClearSelection: () => void;
   onBatchPin: () => void;
@@ -86,6 +87,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
   onOpenSettings,
   onOpenAbout,
   onSignOut,
+  isSigningOut = false,
   selectedCount,
   onClearSelection,
   onBatchPin,
@@ -578,14 +580,15 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
 
                 <button
                   type="button"
+                  disabled={isSigningOut}
                   onClick={() => {
                     setAccountOpen(false);
                     onSignOut();
                   }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400 border-t border-slate-100 dark:border-slate-800 pt-2.5"
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400 border-t border-slate-100 dark:border-slate-800 pt-2.5 disabled:opacity-60"
                 >
                   <LogOut className="w-4 h-4" />
-                  Sign out
+                  {isSigningOut ? 'Signing out...' : 'Sign out'}
                 </button>
               </div>
             )}

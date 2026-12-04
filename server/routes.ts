@@ -3,11 +3,26 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import {
+  extractBearerToken,
+  extractKeepSessionHeader,
   optionalFirebaseAuth,
   rateLimit,
   requireFirebaseAuth,
+  verifyAuthTokenAndSession,
+  verifyFirebaseIdTokenRaw,
   type FirebaseAuthedRequest,
 } from './auth';
+import {
+  createOrResumeSessionForUser,
+  getOrCreateUserSessionState,
+  isServerSessionJwt,
+  refreshServerSession,
+  registerSessionSseClient,
+  revokeAllSessionsForUid,
+  SESSION_REVOKED_CODE,
+  SessionRevokedError,
+  verifyServerSessionSignatureOnly,
+} from './sessionManager';
 import { generateToken, signMediaKey, verifyMediaSignature } from './crypto';
 import { db, getOrCreateUserPreferences, UPLOADS_DIR, PROMOS_DIR } from './db';
 import {
@@ -44,6 +59,214 @@ export function createApiRouter() {
 
   router.get('/health', (_req, res) => {
     res.json({ ok: true, timestamp: Date.now() });
+  });
+
+  // ==========================================
+  // AUTHORITATIVE SESSION & GLOBAL SIGN-OUT ENDPOINTS
+  // ==========================================
+  router.post(
+    '/auth/session',
+    rateLimit(30, 60_000),
+    async (req: express.Request, res: express.Response) => {
+      const bearer = extractBearerToken(req);
+      if (!bearer) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+
+      const mode = req.body?.mode === 'login' ? 'login' : 'resume';
+      const existingSessionToken =
+        extractKeepSessionHeader(req) ||
+        (typeof req.body?.existingSessionToken === 'string'
+          ? req.body.existingSessionToken.trim()
+          : '');
+      const deviceLabel = String(req.body?.deviceLabel || 'web').slice(0, 80);
+
+      try {
+        const rawFb = await verifyFirebaseIdTokenRaw(bearer);
+        const issued = await createOrResumeSessionForUser({
+          user: rawFb.identity,
+          firebasePayload: rawFb.payload,
+          mode,
+          existingSessionToken: existingSessionToken || undefined,
+          deviceLabel,
+          ipAddress: req.ip || '',
+          userAgent: String(req.headers['user-agent'] || '').slice(0, 300),
+        });
+        res.json({
+          ok: true,
+          ...issued,
+          user: rawFb.identity,
+        });
+      } catch (err: any) {
+        if (err instanceof SessionRevokedError || err?.code === SESSION_REVOKED_CODE) {
+          res.status(401).json({
+            error: err?.message || 'Your session has been signed out across all devices.',
+            code: SESSION_REVOKED_CODE,
+          });
+          return;
+        }
+        res.status(401).json({ error: err?.message || 'Unable to establish session' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/refresh',
+    rateLimit(30, 60_000),
+    async (req: express.Request, res: express.Response) => {
+      const refreshToken = String(req.body?.refreshToken || '').trim();
+      const bearer = extractBearerToken(req);
+      let userFallback:
+        | { email?: string; emailVerified?: boolean; name?: string; avatarUrl?: string }
+        | undefined;
+      if (bearer && !isServerSessionJwt(bearer)) {
+        try {
+          const rawFb = await verifyFirebaseIdTokenRaw(bearer);
+          userFallback = {
+            email: rawFb.identity.email,
+            emailVerified: rawFb.identity.emailVerified,
+            name: rawFb.identity.name,
+            avatarUrl: rawFb.identity.avatarUrl,
+          };
+        } catch {
+          // Ignore optional fallback metadata
+        }
+      }
+
+      try {
+        const rotated = await refreshServerSession({ refreshToken, userFallback });
+        res.json({ ok: true, ...rotated });
+      } catch (err: any) {
+        if (err instanceof SessionRevokedError || err?.code === SESSION_REVOKED_CODE) {
+          res.status(401).json({
+            error: err?.message || 'Your session has been revoked across all devices.',
+            code: SESSION_REVOKED_CODE,
+          });
+          return;
+        }
+        res.status(401).json({ error: err?.message || 'Unable to refresh session' });
+      }
+    }
+  );
+
+  router.get('/auth/session-status', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const state = getOrCreateUserSessionState(user.uid);
+    res.json({
+      ok: true,
+      uid: user.uid,
+      sessionId: req.authSession?.sessionId || null,
+      sessionVersion: state.session_version,
+      revokedBeforeMs: state.revoked_before_ms,
+    });
+  });
+
+  router.post('/auth/logout-all', async (req: express.Request, res: express.Response) => {
+    const bearer = extractBearerToken(req);
+    const keepSess = extractKeepSessionHeader(req);
+    if (!bearer && !keepSess) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    let uid = '';
+    let sessionId: string | undefined;
+
+    for (const candidate of [keepSess, bearer]) {
+      if (!candidate) continue;
+      try {
+        if (isServerSessionJwt(candidate)) {
+          const verified = await verifyServerSessionSignatureOnly(candidate);
+          uid = verified.uid;
+          sessionId = verified.sessionId;
+          break;
+        } else {
+          const rawFb = await verifyFirebaseIdTokenRaw(candidate);
+          uid = rawFb.identity.uid;
+          break;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+
+    if (!uid) {
+      res.status(401).json({ error: 'Invalid authentication token' });
+      return;
+    }
+
+    const reason = String(req.body?.reason || 'user_sign_out').slice(0, 120);
+    const result = revokeAllSessionsForUid({
+      uid,
+      reason,
+      initiatorSessionId: sessionId,
+    });
+
+    res.json({
+      ok: true,
+      revoked: true,
+      ...result,
+    });
+  });
+
+  router.get('/auth/session-stream', async (req: express.Request, res: express.Response) => {
+    const querySessionToken =
+      typeof req.query?.sessionToken === 'string' ? req.query.sessionToken.trim() : '';
+    const queryToken = typeof req.query?.token === 'string' ? req.query.token.trim() : '';
+    const queryFirebaseToken =
+      typeof req.query?.firebaseToken === 'string' ? req.query.firebaseToken.trim() : '';
+
+    const primaryToken =
+      extractBearerToken(req) || queryFirebaseToken || queryToken || querySessionToken;
+    const secondarySession =
+      extractKeepSessionHeader(req) || (queryFirebaseToken ? querySessionToken : querySessionToken && queryToken ? querySessionToken : undefined);
+
+    if (!primaryToken) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    let ctx;
+    try {
+      ctx = await verifyAuthTokenAndSession(primaryToken, secondarySession);
+    } catch (err: any) {
+      if (err instanceof SessionRevokedError || err?.code === SESSION_REVOKED_CODE) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+        res.write(
+          `event: session_revoked\ndata: ${JSON.stringify({
+            type: 'GLOBAL_LOGOUT',
+            reason: SESSION_REVOKED_CODE,
+          })}\n\n`
+        );
+        res.end();
+        return;
+      }
+      res.status(401).json({ error: err?.message || 'Invalid session token' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    res.write(
+      `event: session_active\ndata: ${JSON.stringify({
+        type: 'SESSION_ACTIVE',
+        uid: ctx.identity.uid,
+        sessionId: ctx.sessionId || null,
+        sessionVersion: ctx.sessionVersion,
+      })}\n\n`
+    );
+
+    const unregister = registerSessionSseClient(ctx.identity.uid, res, ctx.sessionId);
+    req.on('close', unregister);
+    req.on('aborted', unregister);
   });
 
   // ==========================================

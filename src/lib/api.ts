@@ -12,9 +12,82 @@ import type {
   ShareInfo,
   UserPreferences,
 } from '../types';
+import {
+  getActiveSessionToken,
+  getStoredAuthSession,
+  setStoredAuthSession,
+} from './authSession';
 import { getFirebaseIdToken } from './firebase';
 
 const ADMIN_SESSION_STORAGE_KEY = 'tgk_admin_session_token';
+
+type SessionRevokedHandler = (info: { uid?: string; reason?: string; code?: string }) => void;
+let globalSessionRevokedHandler: SessionRevokedHandler | null = null;
+
+export function setGlobalSessionRevokedHandler(handler: SessionRevokedHandler | null): void {
+  globalSessionRevokedHandler = handler;
+}
+
+function notifyGlobalSessionRevoked(data: any): void {
+  try {
+    globalSessionRevokedHandler?.({
+      uid: typeof data?.uid === 'string' ? data.uid : undefined,
+      reason: typeof data?.error === 'string' ? data.error : typeof data?.reason === 'string' ? data.reason : 'SESSION_REVOKED',
+      code: typeof data?.code === 'string' ? data.code : 'SESSION_REVOKED',
+    });
+  } catch {
+    // Ignore callback errors
+  }
+}
+
+let inFlightRefreshPromise: Promise<boolean> | null = null;
+
+async function tryRefreshStoredSessionToken(): Promise<boolean> {
+  const stored = getStoredAuthSession();
+  if (!stored?.refreshToken) return false;
+  if (inFlightRefreshPromise) return inFlightRefreshPromise;
+
+  inFlightRefreshPromise = (async () => {
+    try {
+      const fbToken = await getFirebaseIdToken(false).catch(() => null);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (fbToken) {
+        headers['Authorization'] = `Bearer ${fbToken}`;
+      }
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ refreshToken: stored.refreshToken }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && data?.code === 'SESSION_REVOKED') {
+        notifyGlobalSessionRevoked({ ...data, uid: stored.uid });
+        return false;
+      }
+      if (!res.ok || !data?.sessionToken) {
+        return false;
+      }
+      setStoredAuthSession({
+        uid: stored.uid,
+        sessionToken: String(data.sessionToken),
+        refreshToken: String(data.refreshToken || stored.refreshToken),
+        sessionId: String(data.sessionId || stored.sessionId),
+        sessionVersion: Number(data.sessionVersion || stored.sessionVersion),
+        revokedBeforeMs: Number(data.revokedBeforeMs || stored.revokedBeforeMs || 0),
+        establishedAtMs: stored.establishedAtMs || Date.now(),
+      });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightRefreshPromise = null;
+    }
+  })();
+
+  return inFlightRefreshPromise;
+}
 
 export function getAdminSessionToken(): string {
   try {
@@ -42,9 +115,29 @@ export function setAdminSessionToken(token: string | null) {
   }
 }
 
+async function parseApiFetchResponse(res: Response) {
+  const contentType = res.headers.get('content-type') || '';
+  const rawText = await res.text().catch(() => '');
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    rawText.trim().toLowerCase().startsWith('<!doctype') ||
+    rawText.trim().startsWith('<');
+
+  let data: any = {};
+  if (rawText && !looksLikeHtml) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
+  return { contentType, rawText, looksLikeHtml, data };
+}
+
 async function apiFetch<T>(path: string, options: RequestInit = {}, timeoutMs = 30_000): Promise<T> {
   const execute = async (forceRefresh: boolean) => {
     const token = await getFirebaseIdToken(forceRefresh);
+    const keepSession = getActiveSessionToken();
     const adminSession = getAdminSessionToken();
     const headers: Record<string, string> = {
       ...(options.headers as Record<string, string>),
@@ -54,6 +147,9 @@ async function apiFetch<T>(path: string, options: RequestInit = {}, timeoutMs = 
     }
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
+    }
+    if (keepSession && !headers['X-Keep-Session']) {
+      headers['X-Keep-Session'] = keepSession;
     }
     if (adminSession) {
       headers['X-Admin-Session'] = adminSession;
@@ -90,26 +186,25 @@ async function apiFetch<T>(path: string, options: RequestInit = {}, timeoutMs = 
   };
 
   let res = await execute(false);
+  let parsed = await parseApiFetchResponse(res);
+
   if (res.status === 401) {
-    const refreshedToken = await getFirebaseIdToken(true);
-    if (refreshedToken) {
-      res = await execute(true);
+    if (parsed.data?.code === 'SESSION_REVOKED') {
+      notifyGlobalSessionRevoked(parsed.data);
+    } else {
+      await tryRefreshStoredSessionToken();
+      const refreshedToken = await getFirebaseIdToken(true);
+      if (refreshedToken || getActiveSessionToken()) {
+        res = await execute(true);
+        parsed = await parseApiFetchResponse(res);
+        if (res.status === 401 && parsed.data?.code === 'SESSION_REVOKED') {
+          notifyGlobalSessionRevoked(parsed.data);
+        }
+      }
     }
   }
 
-  const contentType = res.headers.get('content-type') || '';
-  const rawText = await res.text().catch(() => '');
-  const looksLikeHtml =
-    contentType.includes('text/html') || rawText.trim().toLowerCase().startsWith('<!doctype') || rawText.trim().startsWith('<');
-
-  let data: any = {};
-  if (rawText && !looksLikeHtml) {
-    try {
-      data = JSON.parse(rawText);
-    } catch {
-      data = {};
-    }
-  }
+  const { rawText, looksLikeHtml, data } = parsed;
 
   if (!res.ok || looksLikeHtml) {
     const fallbackText = looksLikeHtml
@@ -208,6 +303,111 @@ function mapServerApkToAdmin(release: any): {
 }
 
 export const api = {
+  establishSession(
+    mode: 'login' | 'resume',
+    existingSessionToken?: string | null,
+    deviceLabel?: string
+  ) {
+    return apiFetch<{
+      ok: boolean;
+      sessionToken: string;
+      refreshToken: string;
+      sessionId: string;
+      sessionVersion: number;
+      revokedBeforeMs: number;
+      expiresInSec: number;
+    }>('/api/auth/session', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode,
+        existingSessionToken: existingSessionToken || undefined,
+        deviceLabel:
+          deviceLabel ||
+          (typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'web'),
+      }),
+    });
+  },
+
+  async refreshAuthSession(refreshToken: string) {
+    const fbToken = await getFirebaseIdToken(false).catch(() => null);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (fbToken) headers['Authorization'] = `Bearer ${fbToken}`;
+    const res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ refreshToken }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401 && data?.code === 'SESSION_REVOKED') {
+        notifyGlobalSessionRevoked(data);
+      }
+      const err: any = new Error(data?.error || `Session refresh failed (${res.status})`);
+      err.status = res.status;
+      err.code = data?.code;
+      err.data = data;
+      throw err;
+    }
+    return data as {
+      ok: boolean;
+      sessionToken: string;
+      refreshToken: string;
+      sessionId: string;
+      sessionVersion: number;
+      revokedBeforeMs: number;
+      expiresInSec: number;
+    };
+  },
+
+  getSessionStatus() {
+    return apiFetch<{
+      ok: boolean;
+      uid: string;
+      sessionId: string;
+      sessionVersion: number;
+      revokedBeforeMs: number;
+    }>('/api/auth/session-status', { cache: 'no-store' }, 8_000);
+  },
+
+  async logoutAllSessions(opts?: {
+    sessionToken?: string | null;
+    firebaseToken?: string | null;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    revoked: boolean;
+    uid?: string;
+    sessionVersion?: number;
+    revokedAtMs?: number;
+    revokedCount?: number;
+  } | null> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5_000);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const fbToken =
+        opts?.firebaseToken !== undefined
+          ? opts.firebaseToken
+          : await getFirebaseIdToken(false).catch(() => null);
+      const keepSession =
+        opts?.sessionToken !== undefined ? opts.sessionToken : getActiveSessionToken();
+      if (fbToken) headers['Authorization'] = `Bearer ${fbToken}`;
+      if (keepSession) headers['X-Keep-Session'] = keepSession;
+      const res = await fetch('/api/auth/logout-all', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ reason: opts?.reason || 'user_signout' }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      return await res.json().catch(() => null);
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+
   getPreferences() {
     return apiFetch<{ preferences: UserPreferences; storageBytes: number }>('/api/preferences');
   },
@@ -327,6 +527,7 @@ export const api = {
 
     const sendXhr = async (forceRefresh: boolean): Promise<UploadResult> => {
       const token = await getFirebaseIdToken(forceRefresh);
+      const keepSession = getActiveSessionToken();
       const adminSession = getAdminSessionToken();
       return new Promise<UploadResult>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
@@ -334,6 +535,7 @@ export const api = {
         xhr.timeout = 60_000;
         xhr.setRequestHeader('Content-Type', 'application/json');
         if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        if (keepSession) xhr.setRequestHeader('X-Keep-Session', keepSession);
         if (adminSession) xhr.setRequestHeader('X-Admin-Session', adminSession);
 
         xhr.upload.onprogress = (ev) => {
@@ -403,8 +605,13 @@ export const api = {
         return await sendXhr(false);
       } catch (err: any) {
         if (err?.status === 401) {
+          if (err?.code === 'SESSION_REVOKED') {
+            notifyGlobalSessionRevoked(err?.data);
+            throw err;
+          }
+          await tryRefreshStoredSessionToken();
           const refreshed = await getFirebaseIdToken(true);
-          if (refreshed) {
+          if (refreshed || getActiveSessionToken()) {
             return await sendXhr(true);
           }
         }
@@ -733,6 +940,8 @@ export const api = {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/admin/apk/upload', true);
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      const keepSession = getActiveSessionToken();
+      if (keepSession) xhr.setRequestHeader('X-Keep-Session', keepSession);
       const adminSession = getAdminSessionToken();
       if (adminSession) xhr.setRequestHeader('X-Admin-Session', adminSession);
       xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');

@@ -44,6 +44,17 @@ function writeSyncStorage(key: string, value: string): void {
   } catch {}
 }
 
+function removeSyncStorage(key: string): void {
+  try {
+    if (activeStorageAdapter) {
+      activeStorageAdapter.removeItem(key);
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    }
+  } catch {}
+}
+
 export function saveLocalCachedNotes(uid: string, notes: Note[]): void {
   memoryNotesCache.set(uid, notes);
   writeSyncStorage(`tgk_notes_${uid}`, JSON.stringify(notes.slice(0, 500)));
@@ -296,3 +307,26 @@ export function applyOfflineQueueToNotes(
   const tombs = { ...getLocalNoteTombstones(uid), ...tombstones };
   return notes.filter((n) => !tombs[n.id]);
 }
+
+export function clearUserOfflineMemoryState(uid: string): void {
+  if (!uid) return;
+  memoryNotesCache.delete(uid);
+  memoryNoteTombstones.delete(uid);
+  memoryKeepTombstones.delete(uid);
+  memoryKnownIds.delete(`${uid}:android`);
+  memoryKnownIds.delete(`${uid}:default`);
+  memoryQueuedMutations.delete(uid);
+  memorySyncedLabels.delete(uid);
+  for (const prefix of [
+    'tgk_notes_',
+    'tgk_note_tombs_',
+    'tgk_keep_tombs_',
+    'tgk_sync_queue_',
+    'tgk_labels_',
+    'tgk_keep_ckpt_',
+    'tgk_keep_failed_att_',
+  ]) {
+    removeSyncStorage(`${prefix}${uid}`);
+  }
+}
+

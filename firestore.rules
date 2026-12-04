@@ -303,6 +303,30 @@ service cloud.firestore {
       );
     }
 
+    function isValidSessionState(data, userId) {
+      return (
+        data is map &&
+        data.keys().hasAll(['uid', 'sessionVersion']) &&
+        data.keys().hasOnly([
+          'uid',
+          'sessionVersion',
+          'revokedAtMs',
+          'revokedByPlatform',
+          'reason',
+          'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid.size() <= 128 &&
+        data.uid == userId &&
+        (data.sessionVersion is int || data.sessionVersion is float) &&
+        data.sessionVersion >= 1 &&
+        (!('revokedAtMs' in data) || data.revokedAtMs == null || ((data.revokedAtMs is int || data.revokedAtMs is float) && data.revokedAtMs >= 0)) &&
+        (!('revokedByPlatform' in data) || data.revokedByPlatform == null || (data.revokedByPlatform is string && data.revokedByPlatform.size() <= 32 && (data.revokedByPlatform == 'web' || data.revokedByPlatform == 'android'))) &&
+        isOptionalBoundedString(data, 'reason', 120) &&
+        isOptionalNullableTimestampOrEpoch(data, 'updatedAt')
+      );
+    }
+
     function isValidSyncMeta(data, userId) {
       return (
         data is map &&
@@ -504,6 +528,19 @@ service cloud.firestore {
       allow list: if false;
       allow create, update: if isValidId(userId) && isValidId(docId) && isAdmin() && isValidAdminAccess(incoming(), userId);
       allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+    }
+
+    match /users/{userId}/sessionState/{stateId} {
+      allow get: if isValidId(userId) && isValidId(stateId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId) && isValidId(stateId) &&
+        isVerifiedOwner(userId) &&
+        isValidSessionState(incoming(), userId);
+      allow update: if isValidId(userId) && isValidId(stateId) &&
+        isVerifiedOwner(userId) &&
+        isValidSessionState(incoming(), userId) &&
+        incoming().uid == existing().uid;
+      allow delete: if isValidId(userId) && isValidId(stateId) && isAdmin();
     }
   }
 }

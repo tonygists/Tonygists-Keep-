@@ -33,7 +33,22 @@ import { SharedNoteView } from './components/SharedNoteView';
 import { SideDrawer } from './components/SideDrawer';
 import { SignInView } from './components/SignInView';
 import { TopSearchBar } from './components/TopSearchBar';
-import { api, isCloudHttpUri, isLocalDeviceUri } from './lib/api';
+import {
+  api,
+  isCloudHttpUri,
+  isLocalDeviceUri,
+  setAdminSessionToken,
+  setGlobalSessionRevokedHandler,
+} from './lib/api';
+import {
+  broadcastGlobalLogout,
+  clearAllUserCaches,
+  getStoredAuthSession,
+  setActiveAuthSessionUid,
+  setStoredAuthSession,
+  subscribeGlobalLogoutEvents,
+  type StoredAuthSession,
+} from './lib/authSession';
 import { copyTextToClipboard } from './lib/clipboard';
 import { safeRandomId } from './lib/id';
 import { cacheMediaDataUrl } from './lib/mediaCache';
@@ -46,6 +61,7 @@ import {
 } from './lib/offlineAttachments';
 import {
   firebaseAuth,
+  getFirebaseIdToken,
   signInWithGoogleIdentity,
   signOutGoogleIdentity,
 } from './lib/firebase';
@@ -65,9 +81,11 @@ import {
   restoreAllTrashInFirestore,
   saveLocalCachedNotes,
   subscribeToEntitlement,
+  subscribeToFirestoreSessionState,
   subscribeToKeepTombstones,
   subscribeToNotes,
   updateNoteInFirestore,
+  writeGlobalLogoutMarkerInFirestore,
   type BulkNoteOperationProgress,
   type BulkNoteOperationResult,
 } from './lib/firestoreNotes';
@@ -111,8 +129,14 @@ export default function App() {
 
   const [authLoading, setAuthLoading] = useState(true);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [logoutNotice, setLogoutNotice] = useState<{
+    kind: 'info' | 'warning';
+    message: string;
+  } | null>(null);
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [activeSessionState, setActiveSessionState] = useState<StoredAuthSession | null>(null);
 
   const [preferences, setPreferences] = useState<UserPreferences | null>(null);
   const [storageBytes, setStorageBytes] = useState(0);
@@ -248,6 +272,12 @@ export default function App() {
   entitlementRef.current = entitlement;
   const syncOfflineQueueRef = useRef<(() => Promise<void>) | null>(null);
   const syncedBootQueueForUidRef = useRef<string | null>(null);
+  const signingOutRef = useRef(false);
+  const interactiveLoginPendingRef = useRef(false);
+  const activeUidRef = useRef<string | null>(null);
+  const activeSessionRef = useRef<StoredAuthSession | null>(null);
+  activeUidRef.current = fbUser?.uid || null;
+  activeSessionRef.current = activeSessionState;
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -316,7 +346,79 @@ export default function App() {
     };
   }, []);
 
-  // Firebase Auth listener with timeout and error fallback so loading never hangs indefinitely
+  const forceLocalSignOut = useCallback(
+    async (opts: {
+      uid?: string | null;
+      source?: 'local' | 'remote';
+      message?: string;
+    }) => {
+      const targetUid = opts.uid || activeUidRef.current;
+
+      for (const timer of debounceTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      debounceTimersRef.current.clear();
+      pendingPatchesRef.current.clear();
+
+      if (bulkAbortControllerRef.current) {
+        try {
+          bulkAbortControllerRef.current.abort();
+        } catch {}
+        bulkAbortControllerRef.current = null;
+      }
+
+      clearGoogleKeepAuthCache();
+      setAdminSessionToken(null);
+      setActiveAuthSessionUid(null);
+      setActiveSessionState(null);
+      if (targetUid) {
+        clearAllUserCaches(targetUid);
+      }
+
+      setEditingNoteId(null);
+      setSettingsOpen(false);
+      setGoogleKeepImportOpen(false);
+      setPremiumModalOpen(false);
+      setBulkDeleteModalOpen(false);
+      setEditLabelsOpen(false);
+      setAdminApkOpen(false);
+      setAdminPromoOpen(false);
+
+      setFbUser(null);
+      setNotes([]);
+      setPreferences(null);
+      setSharesMap({});
+      setBackendAccess(null);
+      setFirestoreEntitlement({
+        tier: 'free',
+        hasPremiumAccess: false,
+        label: 'Standard Plan',
+        currentPeriodEndMs: null,
+      });
+      setAttachmentFallbacks({});
+      setDeletedKeepIds(new Set());
+      setSelectedIds(new Set());
+      cleanedTrashOnBootRef.current = false;
+      reconciledNotesRef.current.clear();
+      syncedBootQueueForUidRef.current = null;
+
+      if (opts.message) {
+        setLogoutNotice({
+          kind: opts.source === 'remote' ? 'warning' : 'info',
+          message: opts.message,
+        });
+      }
+
+      try {
+        await signOutGoogleIdentity();
+      } catch {
+        // Ignore Google Identity sign-out errors during cleanup
+      }
+    },
+    []
+  );
+
+  // Firebase Auth listener with authoritative session verification & timeout fallback
   useEffect(() => {
     if (!firebaseAuth) {
       setAuthError('Authentication service could not initialize in this browser. Please refresh or try another browser.');
@@ -325,6 +427,7 @@ export default function App() {
     }
 
     let resolved = false;
+    let unmounted = false;
     const timeoutId = window.setTimeout(() => {
       if (!resolved) {
         resolved = true;
@@ -337,20 +440,86 @@ export default function App() {
       (user) => {
         resolved = true;
         window.clearTimeout(timeoutId);
-        setFbUser(user);
-        setAuthLoading(false);
         if (!user) {
+          setFbUser(null);
+          setActiveSessionState(null);
+          setActiveAuthSessionUid(null);
+          setAuthLoading(false);
           clearGoogleKeepAuthCache();
+          setAdminSessionToken(null);
           setNotes([]);
           setPreferences(null);
           setSharesMap({});
           setBackendAccess(null);
           setAttachmentFallbacks({});
+          setDeletedKeepIds(new Set());
           setEditingNoteId(null);
           cleanedTrashOnBootRef.current = false;
           reconciledNotesRef.current.clear();
           syncedBootQueueForUidRef.current = null;
+          return;
         }
+
+        if (signingOutRef.current) {
+          return;
+        }
+
+        const mode: 'login' | 'resume' = interactiveLoginPendingRef.current ? 'login' : 'resume';
+        interactiveLoginPendingRef.current = false;
+        if (mode === 'login') {
+          setLogoutNotice(null);
+        }
+
+        // Skip redundant resume handshake if the exact same UID session is already active
+        if (
+          mode === 'resume' &&
+          activeSessionRef.current?.uid === user.uid &&
+          activeSessionRef.current?.sessionToken
+        ) {
+          setFbUser(user);
+          setAuthLoading(false);
+          return;
+        }
+
+        const stored = getStoredAuthSession(user.uid);
+        setActiveAuthSessionUid(user.uid);
+
+        void (async () => {
+          try {
+            const issued = await api.establishSession(mode, stored?.sessionToken);
+            if (unmounted || signingOutRef.current) return;
+            const nextSession: StoredAuthSession = {
+              uid: user.uid,
+              sessionToken: issued.sessionToken,
+              refreshToken: issued.refreshToken,
+              sessionId: issued.sessionId,
+              sessionVersion: issued.sessionVersion,
+              revokedBeforeMs: issued.revokedBeforeMs,
+              establishedAtMs: Date.now(),
+            };
+            setStoredAuthSession(nextSession);
+            setActiveSessionState(nextSession);
+            setFbUser(user);
+            setAuthLoading(false);
+          } catch (err: any) {
+            if (unmounted || signingOutRef.current) return;
+            if (err?.code === 'SESSION_REVOKED') {
+              await forceLocalSignOut({
+                uid: user.uid,
+                source: 'remote',
+                message:
+                  'Your session was signed out from another tab or device. Please sign in again.',
+              });
+              setAuthLoading(false);
+              return;
+            }
+            if (stored?.sessionToken) {
+              setActiveSessionState(stored);
+            }
+            setFbUser(user);
+            setAuthLoading(false);
+          }
+        })();
       },
       (err) => {
         resolved = true;
@@ -362,10 +531,85 @@ export default function App() {
     );
 
     return () => {
+      unmounted = true;
       window.clearTimeout(timeoutId);
       unsub();
     };
-  }, []);
+  }, [forceLocalSignOut]);
+
+  // Multi-channel live global sign-out watchers (BroadcastChannel, storage, SSE, WebSocket, Firestore, API 401)
+  useEffect(() => {
+    const uid = fbUser?.uid;
+    if (!uid) {
+      setGlobalSessionRevokedHandler(null);
+      return;
+    }
+
+    let cancelled = false;
+    let cleanupEvents: (() => void) | null = null;
+
+    const handleRemoteRevocation = () => {
+      if (cancelled || signingOutRef.current) return;
+      void forceLocalSignOut({
+        uid,
+        source: 'remote',
+        message: 'Your session was signed out from another tab or device. Please sign in again.',
+      });
+    };
+
+    setGlobalSessionRevokedHandler((info) => {
+      if (info.uid && info.uid !== uid) return;
+      handleRemoteRevocation();
+    });
+
+    const unsubFirestoreSession = subscribeToFirestoreSessionState(
+      uid,
+      {
+        sessionCreatedAtMs: activeSessionState?.establishedAtMs || Date.now(),
+        sessionVersion: activeSessionState?.sessionVersion || 1,
+      },
+      () => {
+        handleRemoteRevocation();
+      }
+    );
+
+    void getFirebaseIdToken(false)
+      .catch(() => '')
+      .then((firebaseToken) => {
+        if (cancelled) return;
+        cleanupEvents = subscribeGlobalLogoutEvents(uid, {
+          sessionToken: activeSessionState?.sessionToken,
+          firebaseToken: firebaseToken || undefined,
+          checkStatusFn: async () => {
+            try {
+              await api.getSessionStatus();
+              return { revoked: false };
+            } catch (err: any) {
+              if (err?.code === 'SESSION_REVOKED' || err?.status === 401) {
+                return { revoked: true, reason: err?.code || 'SESSION_REVOKED' };
+              }
+              return { revoked: false };
+            }
+          },
+          onRevoked: () => {
+            handleRemoteRevocation();
+          },
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      setGlobalSessionRevokedHandler(null);
+      unsubFirestoreSession();
+      cleanupEvents?.();
+    };
+  }, [
+    fbUser?.uid,
+    activeSessionState?.sessionToken,
+    activeSessionState?.sessionVersion,
+    activeSessionState?.establishedAtMs,
+    forceLocalSignOut,
+  ]);
 
   // Real-time Firestore notes & entitlement subscriptions + companion preferences/shares/billing
   useEffect(() => {
@@ -651,10 +895,13 @@ export default function App() {
   const handleSignIn = async () => {
     setIsSigningIn(true);
     setAuthError(null);
+    setLogoutNotice(null);
+    interactiveLoginPendingRef.current = true;
     try {
       await signInWithGoogleIdentity();
       setSharingOverride(null);
     } catch (err: any) {
+      interactiveLoginPendingRef.current = false;
       setAuthError(err?.message || 'Google Sign-In failed or was cancelled.');
     } finally {
       setIsSigningIn(false);
@@ -662,8 +909,46 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    clearGoogleKeepAuthCache();
-    await signOutGoogleIdentity();
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
+    setIsSigningOut(true);
+
+    const targetUid = fbUser?.uid || activeUidRef.current;
+    const currentSession =
+      activeSessionRef.current || (targetUid ? getStoredAuthSession(targetUid) : null);
+    const firebaseToken = await getFirebaseIdToken(false).catch(() => null);
+
+    try {
+      if (targetUid) {
+        const nextVersion = (currentSession?.sessionVersion || 1) + 1;
+        broadcastGlobalLogout(targetUid, {
+          reason: 'user_signout',
+          sessionVersion: nextVersion,
+          revokedAtMs: Date.now(),
+        });
+
+        const serverRes = await api.logoutAllSessions({
+          sessionToken: currentSession?.sessionToken || null,
+          firebaseToken,
+          reason: 'user_signout',
+        });
+
+        await writeGlobalLogoutMarkerInFirestore(targetUid, {
+          sessionVersion: serverRes?.sessionVersion || nextVersion,
+          revokedAtMs: serverRes?.revokedAtMs || Date.now(),
+          reason: 'user_signout',
+        }).catch(() => {});
+      }
+
+      await forceLocalSignOut({
+        uid: targetUid,
+        source: 'local',
+        message: 'You have been signed out from all Tonygists Keep tabs and devices.',
+      });
+    } finally {
+      signingOutRef.current = false;
+      setIsSigningOut(false);
+    }
   };
 
   const handleUpdatePreferences = async (
@@ -1435,6 +1720,7 @@ export default function App() {
         onSignIn={handleSignIn}
         isSigningIn={isSigningIn}
         error={authError}
+        logoutNotice={logoutNotice}
       />
     );
   }
@@ -1657,6 +1943,7 @@ export default function App() {
           }}
           onOpenSettings={() => setSettingsOpen(true)}
           onSignOut={handleSignOut}
+          isSigningOut={isSigningOut}
           selectedCount={selectedIds.size}
           onClearSelection={() => setSelectedIds(new Set())}
           onBatchPin={handleBatchPin}
@@ -2019,6 +2306,7 @@ export default function App() {
           historyRefreshKey={keepHistoryRefreshKey}
           onUpdatePreferences={handleUpdatePreferences}
           onSignOut={handleSignOut}
+          isSigningOut={isSigningOut}
           onOpenDeleteAllNotes={() => openBulkDeleteModal('delete_all_notes')}
         />
       )}

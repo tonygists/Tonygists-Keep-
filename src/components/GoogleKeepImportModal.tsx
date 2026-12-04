@@ -26,11 +26,13 @@ import { api } from '../lib/api';
 import { normalizeHexColor } from '../lib/colors';
 import {
   authorizeGoogleKeepForUser,
+  computeKeepImportPreviewStats,
   deleteImportedKeepNotes,
   fetchAllGoogleKeepApiNotes,
   getCachedGoogleKeepAuth,
   importParsedKeepNotes,
   isConsumerGmailAddress,
+  isKeepNotePreviouslyDeleted,
   loadFailedKeepAttachments,
   loadKeepImportCheckpoint,
   parseGoogleKeepTakeoutFiles,
@@ -131,7 +133,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [selectedTakeoutLabel, setSelectedTakeoutLabel] = useState<string | null>(null);
 
   // Import execution progress & result
-  const [recoverDeleted, setRecoverDeleted] = useState(false);
+  const [recoverDeleted, setRecoverDeleted] = useState(true);
   const [confirmRestoreDeleted, setConfirmRestoreDeleted] = useState<{ count: number } | null>(null);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<KeepImportProgress | null>(null);
@@ -139,6 +141,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [sessionBaseline, setSessionBaseline] = useState<{
     total: number;
     newCount: number;
+    modifiedCount?: number;
     previouslyDeletedCount: number;
     duplicates: number;
     invalidOrEmpty: number;
@@ -201,51 +204,17 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
 
   const previewStats = useMemo(() => {
     if (!parsedNotes) return null;
-    let duplicates = 0;
-    let previouslyDeletedCount = 0;
-    let invalidOrEmpty = 0;
-    let checklists = 0;
-    let attachments = 0;
-    const seen = new Set<string>();
-    for (const item of parsedNotes) {
-      const hasContent =
-        Boolean(item?.externalKeepId) &&
-        (item.title.trim().length > 0 ||
-          item.content.trim().length > 0 ||
-          item.checklist.length > 0 ||
-          item.attachments.length > 0);
-      if (!hasContent) {
-        invalidOrEmpty++;
-        continue;
-      }
-      if (seen.has(item.externalKeepId)) {
-        duplicates++;
-        continue;
-      }
-      seen.add(item.externalKeepId);
-
-      if (existingKeepIds.has(item.externalKeepId)) {
-        duplicates++;
-      } else if (deletedKeepIds?.has(item.externalKeepId)) {
-        previouslyDeletedCount++;
-      }
-      if (item.checklist.length > 0) checklists++;
-      attachments += item.attachments.length;
-    }
-    const pureNewCount = Math.max(
-      0,
-      parsedNotes.length - duplicates - invalidOrEmpty - previouslyDeletedCount
-    );
-    return {
-      total: parsedNotes.length,
-      newCount: pureNewCount,
-      previouslyDeletedCount,
-      duplicates,
-      invalidOrEmpty,
-      checklists,
-      attachments,
-    };
-  }, [parsedNotes, existingKeepIds, deletedKeepIds]);
+    const activeExisting =
+      locallyDeletedIds.size > 0
+        ? notes.filter((n) => !locallyDeletedIds.has(n.id))
+        : notes;
+    return computeKeepImportPreviewStats({
+      uid: user.uid,
+      parsedNotes,
+      existingNotes: activeExisting,
+      deletedKeepIds,
+    });
+  }, [parsedNotes, notes, locallyDeletedIds, user.uid, deletedKeepIds]);
 
   const displayPreviewStats = sessionBaseline || previewStats;
 
@@ -271,7 +240,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setDeleteResult(null);
     setDeleteError(null);
     setLocallyDeletedIds(new Set());
-    setRecoverDeleted(false);
+    setRecoverDeleted(true);
     setConfirmRestoreDeleted(null);
     setScopeError(null);
     setCheckpointDismissed(false);
@@ -421,7 +390,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setParseError(null);
     setImportResult(null);
     setSessionBaseline(null);
-    setRecoverDeleted(false);
+    setRecoverDeleted(true);
     setBackgroundAttachmentStatus(null);
     try {
       const list = await fetchAllGoogleKeepApiNotes(
@@ -473,7 +442,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setParseError(null);
     setImportResult(null);
     setSessionBaseline(null);
-    setRecoverDeleted(false);
+    setRecoverDeleted(true);
     setBackgroundAttachmentStatus(null);
     setSelectedTakeoutLabel(
       files.length === 1 ? files[0].name : `${files.length} files selected`
@@ -1730,39 +1699,47 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       </p>
                     </div>
                     {!importing ? (
-                      <button
-                        type="button"
-                        disabled={
-                          importing ||
-                          (reimportMode === 'skip_existing' &&
-                            (previewStats?.newCount ?? 0) === 0 &&
-                            !(recoverDeleted && (previewStats?.previouslyDeletedCount ?? 0) > 0))
-                        }
-                        onClick={() => {
-                          const prevDel = previewStats?.previouslyDeletedCount ?? 0;
-                          if (prevDel > 0 && recoverDeleted) {
-                            setConfirmRestoreDeleted({ count: prevDel });
-                            return;
+                      (() => {
+                        const prevDel = previewStats?.previouslyDeletedCount ?? 0;
+                        const newCnt = previewStats?.newCount ?? 0;
+                        const modCnt = previewStats?.modifiedCount ?? 0;
+                        const recoverableDel = recoverDeleted ? prevDel : 0;
+                        const actionableCount =
+                          reimportMode === 'update_imported'
+                            ? previewStats?.total ?? displayPreviewStats.total
+                            : newCnt + modCnt + recoverableDel;
+                        const isButtonDisabled =
+                          importing || (reimportMode === 'skip_existing' && actionableCount === 0);
+
+                        let buttonLabel = 'All Notes Already Imported';
+                        if (reimportMode === 'update_imported') {
+                          buttonLabel = `Import & Sync (${previewStats?.total ?? displayPreviewStats.total})`;
+                        } else if (actionableCount > 0) {
+                          if (newCnt === 0 && modCnt === 0 && recoverableDel > 0) {
+                            buttonLabel = `Import & Restore ${recoverableDel} ${recoverableDel === 1 ? 'Note' : 'Notes'}`;
+                          } else if (newCnt === 0 && recoverableDel === 0 && modCnt > 0) {
+                            buttonLabel = `Sync ${modCnt} Updated ${modCnt === 1 ? 'Note' : 'Notes'}`;
+                          } else if (recoverableDel > 0 && newCnt > 0) {
+                            buttonLabel = `Import & Restore ${actionableCount} Notes`;
+                          } else {
+                            buttonLabel = `Import ${newCnt} New ${newCnt === 1 ? 'Note' : 'Notes'}`;
                           }
-                          executeImportRun();
-                        }}
-                        className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
-                      >
-                        <DownloadCloud className="w-4 h-4" />
-                        <span>
-                          {reimportMode === 'update_imported'
-                            ? `Import & Sync (${previewStats?.total ?? displayPreviewStats.total})`
-                            : recoverDeleted && (previewStats?.previouslyDeletedCount ?? 0) > 0
-                              ? (previewStats?.newCount ?? 0) > 0
-                                ? `Import & Re-import ${(previewStats?.newCount ?? 0) + (previewStats?.previouslyDeletedCount ?? 0)} Notes`
-                                : `Re-import ${previewStats?.previouslyDeletedCount} from Google Keep`
-                              : (previewStats?.newCount ?? 0) === 0
-                                ? (previewStats?.previouslyDeletedCount ?? 0) > 0
-                                  ? '0 New Notes (Deleted Excluded)'
-                                  : 'All Notes Already Imported'
-                                : `Import ${previewStats?.newCount ?? displayPreviewStats.newCount} New Notes`}
-                        </span>
-                      </button>
+                        } else if (prevDel > 0 && !recoverDeleted) {
+                          buttonLabel = '0 New Notes (Recovery Unchecked)';
+                        }
+
+                        return (
+                          <button
+                            type="button"
+                            disabled={isButtonDisabled}
+                            onClick={() => executeImportRun()}
+                            className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                          >
+                            <DownloadCloud className="w-4 h-4" />
+                            <span>{buttonLabel}</span>
+                          </button>
+                        );
+                      })()
                     ) : (
                       <button
                         type="button"
@@ -1836,19 +1813,24 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     </div>
                     <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 p-2.5">
                       <div className="text-base font-bold tabular-nums text-emerald-700 dark:text-emerald-300">
-                        {displayPreviewStats.newCount}
+                        {displayPreviewStats.newCount +
+                          ((displayPreviewStats.modifiedCount ?? 0) > 0
+                            ? displayPreviewStats.modifiedCount!
+                            : 0)}
                       </div>
                       <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
-                        New Notes
+                        {(displayPreviewStats.modifiedCount ?? 0) > 0 && displayPreviewStats.newCount === 0
+                          ? 'Updated Notes'
+                          : 'New Notes'}
                       </div>
                     </div>
                     {(displayPreviewStats.previouslyDeletedCount ?? 0) > 0 && (
-                      <div className="rounded-lg bg-slate-100 dark:bg-slate-800/70 p-2.5">
-                        <div className="text-base font-bold tabular-nums text-slate-700 dark:text-slate-200">
+                      <div className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-2.5">
+                        <div className="text-base font-bold tabular-nums text-amber-700 dark:text-amber-300">
                           {displayPreviewStats.previouslyDeletedCount}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Deleted Here (Skipped)
+                        <div className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                          {recoverDeleted ? 'Restorable Notes' : 'Deleted Here (Skipped)'}
                         </div>
                       </div>
                     )}
@@ -1863,20 +1845,22 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   </div>
 
                   {(displayPreviewStats.previouslyDeletedCount ?? 0) > 0 && !importing && (
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-900/50 p-3.5 space-y-2 text-xs text-slate-700 dark:text-slate-200">
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/20 p-3.5 space-y-2 text-xs text-slate-700 dark:text-slate-200">
                       <div className="flex items-start gap-2">
                         <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                         <div className="space-y-1">
                           <div className="font-semibold text-slate-900 dark:text-slate-100">
                             {displayPreviewStats.previouslyDeletedCount}{' '}
-                            {displayPreviewStats.previouslyDeletedCount === 1 ? 'note is' : 'notes are'} permanently deleted from Tonygists Keep
+                            {displayPreviewStats.previouslyDeletedCount === 1
+                              ? 'previously deleted note ready to restore'
+                              : 'previously deleted notes ready to restore'}
                           </div>
                           <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                            These notes are gone from your Tonygists Keep workspace and Trash. They appear in this scan only because copies still exist inside your external Google Keep account ({connectedEmail || 'keep.google.com'}), and they are skipped automatically so they do not come back. To stop them from appearing in Google Keep scans, delete them inside Google Keep.
+                            These notes were previously deleted from Tonygists Keep, and fresh copies exist in your Google Keep export ({connectedEmail || 'Google Keep'}). They will be restored cleanly without duplicates when you click Import.
                           </p>
                         </div>
                       </div>
-                      <label className="flex items-center gap-2.5 pt-1 border-t border-slate-200/80 dark:border-slate-800 cursor-pointer font-medium text-[11px] text-slate-700 dark:text-slate-300">
+                      <label className="flex items-center gap-2.5 pt-1 border-t border-amber-200/70 dark:border-amber-800/40 cursor-pointer font-medium text-[11px] text-slate-700 dark:text-slate-300">
                         <input
                           type="checkbox"
                           checked={recoverDeleted}
@@ -1885,7 +1869,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           className="rounded text-orange-500 focus:ring-orange-500"
                         />
                         <span>
-                          Re-import copies of these permanently deleted notes from Google Keep ({displayPreviewStats.previouslyDeletedCount} found)
+                          Restore and re-import previously deleted Google Keep notes automatically ({displayPreviewStats.previouslyDeletedCount} found)
                         </span>
                       </label>
                     </div>
@@ -1897,7 +1881,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       (note) =>
                         recoverDeleted ||
                         reimportMode === 'update_imported' ||
-                        !deletedKeepIds?.has(note.externalKeepId)
+                        !isKeepNotePreviouslyDeleted(note, deletedKeepIds)
                     );
                     if (visiblePreviewNotes.length === 0) {
                       return (
@@ -2416,12 +2400,15 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           {isZeroImportedWithDeleted ? (
                             <button
                               type="button"
-                              onClick={() => setConfirmRestoreDeleted({ count: prevDeletedCount })}
-                              className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5"
+                              onClick={() => {
+                                setRecoverDeleted(true);
+                                executeImportRun({ recoverDeletedOverride: true });
+                              }}
+                              className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                             >
                               <RefreshCw className="w-3.5 h-3.5" />
                               <span>
-                                Re-import {prevDeletedCount} from Google Keep
+                                Restore &amp; Re-import {prevDeletedCount} Notes
                               </span>
                             </button>
                           ) : (

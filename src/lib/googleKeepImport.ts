@@ -188,6 +188,8 @@ export interface ParsedKeepAttachment {
 
 export interface ParsedKeepNote {
   externalKeepId: string;
+  alternateKeepIds?: string[];
+  sourceAnchorKey?: string;
   title: string;
   content: string;
   checklist: ChecklistItem[];
@@ -1503,6 +1505,18 @@ export async function parseGoogleKeepTakeoutFiles(
       createdTimestampUsec: raw.createdTimestampUsec || createdAt,
     });
     const externalKeepId = await computeFingerprintId(fingerprintInput);
+    const alternateKeepIds: string[] = [];
+    let sourceAnchorKey: string | undefined;
+    if (raw.createdTimestampUsec && Number(raw.createdTimestampUsec) > 0) {
+      sourceAnchorKey = `takeout_ts:${String(raw.createdTimestampUsec)}`;
+      alternateKeepIds.push(sourceAnchorKey);
+    } else if (createdAt > 0) {
+      sourceAnchorKey = `takeout_ms:${String(createdAt)}`;
+      alternateKeepIds.push(sourceAnchorKey);
+    }
+    if (item.stemKey) {
+      alternateKeepIds.push(`takeout_stem:${item.stemKey.slice(0, 180)}`);
+    }
 
     const attachments: ParsedKeepAttachment[] = [];
     if (Array.isArray(raw.attachments) && item.resolveAttachmentBlob) {
@@ -1531,6 +1545,8 @@ export async function parseGoogleKeepTakeoutFiles(
 
     parsed.push({
       externalKeepId,
+      alternateKeepIds,
+      sourceAnchorKey,
       title,
       content,
       checklist,
@@ -1560,6 +1576,15 @@ export async function parseGoogleKeepTakeoutFiles(
       createdAt: extracted.createdAt,
     });
     const externalKeepId = await computeFingerprintId(fingerprintInput);
+    const alternateKeepIds: string[] = [];
+    let sourceAnchorKey: string | undefined;
+    if (extracted.createdAt > 0) {
+      sourceAnchorKey = `takeout_ms:${String(extracted.createdAt)}`;
+      alternateKeepIds.push(sourceAnchorKey);
+    }
+    if (htmlItem.stemKey) {
+      alternateKeepIds.push(`takeout_stem:${htmlItem.stemKey.slice(0, 180)}`);
+    }
 
     const attachments: ParsedKeepAttachment[] = [];
     if (htmlItem.resolveAttachmentBlob) {
@@ -1586,6 +1611,8 @@ export async function parseGoogleKeepTakeoutFiles(
 
     parsed.push({
       externalKeepId,
+      alternateKeepIds,
+      sourceAnchorKey,
       title: extracted.title,
       content: extracted.content,
       checklist: extracted.checklist,
@@ -2257,6 +2284,210 @@ async function defaultUploadKeepAttachment(params: {
   return uploadPreparedPayload(payloadRecord);
 }
 
+export function isKeepNotePreviouslyDeleted(
+  item: ParsedKeepNote,
+  deletedKeepIds?: Set<string>
+): boolean {
+  if (!deletedKeepIds || deletedKeepIds.size === 0 || !item) return false;
+  if (item.externalKeepId && deletedKeepIds.has(item.externalKeepId)) return true;
+  if (item.sourceAnchorKey && deletedKeepIds.has(item.sourceAnchorKey)) return true;
+  if (Array.isArray(item.alternateKeepIds)) {
+    for (const alt of item.alternateKeepIds) {
+      if (alt && deletedKeepIds.has(alt)) return true;
+    }
+  }
+  return false;
+}
+
+export function hasParsedKeepNoteChanged(item: ParsedKeepNote, existing: Note): boolean {
+  if ((item.title || '').trim() !== (existing.title || '').trim()) return true;
+  if ((item.content || '').trim() !== (existing.content || '').trim()) return true;
+  if (normalizeHexColor(item.color) !== normalizeHexColor(existing.color)) return true;
+  const itemTrashed = Boolean(item.isInTrash);
+  const existingTrashed = Boolean(existing.isInTrash);
+  if (itemTrashed !== existingTrashed) return true;
+  if (!itemTrashed) {
+    if (Boolean(item.isPinned) !== Boolean(existing.isPinned)) return true;
+    if (Boolean(item.isArchived) !== Boolean(existing.isArchived)) return true;
+  }
+
+  const normLabels = (arr?: string[]) =>
+    Array.from(new Set((arr || []).map((l) => String(l).trim()).filter(Boolean))).sort();
+  const aLabels = normLabels(item.labels);
+  const bLabels = normLabels(existing.labels);
+  if (aLabels.length !== bLabels.length || aLabels.some((l, i) => l !== bLabels[i])) {
+    return true;
+  }
+
+  const aChk = item.checklist || [];
+  const bChk = existing.checklist || [];
+  if (
+    aChk.length !== bChk.length ||
+    aChk.some(
+      (c, i) =>
+        c.text.trim() !== (bChk[i]?.text || '').trim() ||
+        Boolean(c.isChecked) !== Boolean(bChk[i]?.isChecked)
+    )
+  ) {
+    return true;
+  }
+
+  const existingMediaCount =
+    (existing.imageUris?.length || 0) +
+    (existing.drawingUris?.length || 0) +
+    (existing.audioUris?.length || 0);
+  if (item.attachments.length > existingMediaCount) {
+    return true;
+  }
+
+  return false;
+}
+
+export function buildExistingKeepNoteLookup(
+  uid: string,
+  existingNotes: Note[],
+  parsedNotes: ParsedKeepNote[] = []
+) {
+  const byExternalId = new Map<string, Note>();
+  const byNoteId = new Map<string, Note>();
+  const byCreatedAt = new Map<number, Note[]>();
+  const parsedCreatedAtCounts = new Map<number, number>();
+
+  for (const item of parsedNotes) {
+    if (item && typeof item.createdAt === 'number' && item.createdAt > 0) {
+      parsedCreatedAtCounts.set(
+        item.createdAt,
+        (parsedCreatedAtCounts.get(item.createdAt) || 0) + 1
+      );
+    }
+  }
+
+  for (const note of existingNotes) {
+    if (note.userId !== uid) continue;
+    byNoteId.set(note.id, note);
+    if (note.importSource === 'google_keep' || note.importedMethod === 'google_takeout') {
+      if (note.externalKeepId) {
+        byExternalId.set(note.externalKeepId, note);
+      }
+      if (typeof note.createdAt === 'number' && note.createdAt > 0) {
+        const list = byCreatedAt.get(note.createdAt) || [];
+        list.push(note);
+        byCreatedAt.set(note.createdAt, list);
+      }
+    }
+  }
+
+  const findMatch = (item: ParsedKeepNote): Note | null => {
+    if (item.externalKeepId) {
+      const exact = byExternalId.get(item.externalKeepId);
+      if (exact) return exact;
+    }
+    if (item.sourceAnchorKey) {
+      const byAnchor = byExternalId.get(item.sourceAnchorKey);
+      if (byAnchor) return byAnchor;
+    }
+    if (Array.isArray(item.alternateKeepIds)) {
+      for (const alt of item.alternateKeepIds) {
+        const altMatch = byExternalId.get(alt);
+        if (altMatch) return altMatch;
+      }
+    }
+    if (
+      typeof item.createdAt === 'number' &&
+      item.createdAt > 0 &&
+      parsedCreatedAtCounts.get(item.createdAt) === 1
+    ) {
+      const bucket = byCreatedAt.get(item.createdAt);
+      if (bucket && bucket.length === 1) {
+        return bucket[0];
+      }
+    }
+    return null;
+  };
+
+  return { byExternalId, byNoteId, findMatch };
+}
+
+export interface KeepImportPreviewStats {
+  total: number;
+  newCount: number;
+  modifiedCount: number;
+  previouslyDeletedCount: number;
+  duplicates: number;
+  invalidOrEmpty: number;
+  checklists: number;
+  attachments: number;
+}
+
+export function computeKeepImportPreviewStats(options: {
+  uid: string;
+  parsedNotes: ParsedKeepNote[];
+  existingNotes: Note[];
+  deletedKeepIds?: Set<string>;
+}): KeepImportPreviewStats {
+  const { uid, parsedNotes, existingNotes, deletedKeepIds } = options;
+  const lookup = buildExistingKeepNoteLookup(uid, existingNotes, parsedNotes);
+  let newCount = 0;
+  let modifiedCount = 0;
+  let previouslyDeletedCount = 0;
+  let duplicates = 0;
+  let invalidOrEmpty = 0;
+  let checklists = 0;
+  let attachments = 0;
+  const seenExtIds = new Set<string>();
+  const seenNoteIds = new Set<string>();
+
+  for (const item of parsedNotes) {
+    const hasContent =
+      Boolean(item?.externalKeepId) &&
+      (item.title.trim().length > 0 ||
+        item.content.trim().length > 0 ||
+        item.checklist.length > 0 ||
+        item.attachments.length > 0);
+    if (!hasContent) {
+      invalidOrEmpty++;
+      continue;
+    }
+    if (seenExtIds.has(item.externalKeepId)) {
+      duplicates++;
+      continue;
+    }
+    seenExtIds.add(item.externalKeepId);
+
+    const existingMatch = lookup.findMatch(item);
+    if (existingMatch) {
+      if (seenNoteIds.has(existingMatch.id)) {
+        duplicates++;
+        continue;
+      }
+      seenNoteIds.add(existingMatch.id);
+      if (hasParsedKeepNoteChanged(item, existingMatch)) {
+        modifiedCount++;
+      } else {
+        duplicates++;
+      }
+    } else if (isKeepNotePreviouslyDeleted(item, deletedKeepIds)) {
+      previouslyDeletedCount++;
+    } else {
+      newCount++;
+    }
+
+    if (item.checklist.length > 0) checklists++;
+    attachments += item.attachments.length;
+  }
+
+  return {
+    total: parsedNotes.length,
+    newCount,
+    modifiedCount,
+    previouslyDeletedCount,
+    duplicates,
+    invalidOrEmpty,
+    checklists,
+    attachments,
+  };
+}
+
 export async function importParsedKeepNotes(options: {
   uid: string;
   userEmail: string;
@@ -2372,16 +2603,9 @@ export async function importParsedKeepNotes(options: {
   const uploadAttachmentFn = adapters?.uploadAttachment || defaultUploadKeepAttachment;
 
   // Preload ONLY imported Google Keep notes belonging to uid (manual user notes are never touched)
-  const existingImportedByExternalId = new Map<string, Note>();
-  const existingImportedByNoteId = new Map<string, Note>();
-  for (const note of existingNotes) {
-    if (note.userId === uid) {
-      existingImportedByNoteId.set(note.id, note);
-      if (note.importSource === 'google_keep' && note.externalKeepId) {
-        existingImportedByExternalId.set(note.externalKeepId, note);
-      }
-    }
-  }
+  const existingLookup = buildExistingKeepNoteLookup(uid, existingNotes, parsedNotes);
+  const existingImportedByExternalId = existingLookup.byExternalId;
+  const existingImportedByNoteId = existingLookup.byNoteId;
 
   interface EligibleEntry {
     item: ParsedKeepNote;
@@ -2420,6 +2644,7 @@ export async function importParsedKeepNotes(options: {
   // Step 1: Pre-classify every discovered note upfront for mathematically accurate counters
   const totalDiscovered = parsedNotes.length;
   const seenInBatch = new Set<string>();
+  const seenMatchedNoteIds = new Set<string>();
   const eligibleEntries: EligibleEntry[] = [];
   const savedNotes: Note[] = [];
   const errors: string[] = [];
@@ -2444,7 +2669,8 @@ export async function importParsedKeepNotes(options: {
       item.content.trim().length > 0 ||
       item.checklist.length > 0 ||
       item.attachments.length > 0;
-    const isPreviouslyDeleted = Boolean(deletedKeepIds?.has(item.externalKeepId));
+    const existingMatch = existingLookup.findMatch(item);
+    const isPreviouslyDeleted = !existingMatch && isKeepNotePreviouslyDeleted(item, deletedKeepIds);
 
     if (!hasContent) {
       invalidSkipped++;
@@ -2479,7 +2705,18 @@ export async function importParsedKeepNotes(options: {
       continue;
     }
 
-    if (isPreviouslyDeleted && respectDeletedTombstones) {
+    if (existingMatch) {
+      if (seenMatchedNoteIds.has(existingMatch.id)) {
+        intraBatchSkipped++;
+        continue;
+      }
+      seenMatchedNoteIds.add(existingMatch.id);
+      const isModified = hasParsedKeepNoteChanged(item, existingMatch);
+      if (reimportMode === 'skip_existing' && !isModified) {
+        alreadyImportedCount++;
+        continue;
+      }
+    } else if (isPreviouslyDeleted && respectDeletedTombstones) {
       previouslyDeletedCount++;
       pushLog(
         'info',
@@ -2487,12 +2724,6 @@ export async function importParsedKeepNotes(options: {
         `Skipped previously deleted Keep note (${item.externalKeepId}) to respect user deletion tombstone.`,
         item.externalKeepId
       );
-      continue;
-    }
-
-    const existingMatch = existingImportedByExternalId.get(item.externalKeepId) || null;
-    if (existingMatch && reimportMode === 'skip_existing') {
-      alreadyImportedCount++;
       continue;
     }
 
@@ -2833,6 +3064,7 @@ export async function importParsedKeepNotes(options: {
           isInTrash: item.isInTrash,
           labels: item.labels,
           checklist: item.checklist,
+          externalKeepId: item.externalKeepId,
           lastSyncedAt: now,
           importedFromEmail: userEmail,
           importedMethod: item.method,
@@ -2883,7 +3115,7 @@ export async function importParsedKeepNotes(options: {
     });
   };
 
-  // If recovering previously deleted notes, clear ALL matching tombstones (including legacy IDs) first so they are never suppressed
+  // If recovering previously deleted notes, clear ALL matching tombstones (including legacy IDs & alternate anchors) first so they are never suppressed
   if (!respectDeletedTombstones && eligibleEntries.length > 0) {
     const localKeepTombs = getLocalKeepTombstones(uid);
     const localNoteTombs = getLocalNoteTombstones(uid);
@@ -2891,17 +3123,33 @@ export async function importParsedKeepNotes(options: {
     const recoveryExtSet = new Set<string>();
 
     for (const e of eligibleEntries) {
-      const extId = e.item.externalKeepId;
-      recoveryExtSet.add(extId);
-      toClearMap.set(e.targetNoteId, { noteId: e.targetNoteId, externalKeepId: extId });
-      const kTomb = localKeepTombs[extId];
-      if (kTomb?.noteId) {
-        toClearMap.set(kTomb.noteId, { noteId: kTomb.noteId, externalKeepId: extId });
+      const extIdsForEntry = [
+        e.item.externalKeepId,
+        ...(e.item.sourceAnchorKey ? [e.item.sourceAnchorKey] : []),
+        ...(e.item.alternateKeepIds || []),
+      ].filter(Boolean);
+
+      for (const extId of extIdsForEntry) {
+        recoveryExtSet.add(extId);
+        toClearMap.set(`${e.targetNoteId}::${extId}`, {
+          noteId: e.targetNoteId,
+          externalKeepId: extId,
+        });
+        const kTomb = localKeepTombs[extId];
+        if (kTomb?.noteId) {
+          toClearMap.set(`${kTomb.noteId}::${extId}`, {
+            noteId: kTomb.noteId,
+            externalKeepId: extId,
+          });
+        }
       }
     }
     for (const [nId, tomb] of Object.entries(localNoteTombs)) {
       if (tomb?.externalKeepId && recoveryExtSet.has(tomb.externalKeepId)) {
-        toClearMap.set(nId, { noteId: nId, externalKeepId: tomb.externalKeepId });
+        toClearMap.set(`${nId}::${tomb.externalKeepId}`, {
+          noteId: nId,
+          externalKeepId: tomb.externalKeepId,
+        });
       }
     }
     await clearTombstonesFn(uid, Array.from(toClearMap.values())).catch(() => {});

@@ -68,6 +68,7 @@ interface SettingsModalProps {
     >
   ) => Promise<void>;
   onSignOut: () => void;
+  isSigningOut?: boolean;
   onOpenDeleteAllNotes?: () => void;
   historyRefreshKey?: number;
 }
@@ -95,6 +96,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenGoogleKeepImport,
   onUpdatePreferences,
   onSignOut,
+  isSigningOut = false,
   onOpenDeleteAllNotes,
   historyRefreshKey = 0,
 }) => {
@@ -258,11 +260,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <button
                 type="button"
+                disabled={isSigningOut}
                 onClick={onSignOut}
-                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                Sign out
+                {isSigningOut ? 'Signing out...' : 'Sign out'}
               </button>
             </div>
           </section>

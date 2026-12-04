@@ -10,6 +10,7 @@ interface SignInViewProps {
   androidRefreshKey?: number;
   onOpenAbout?: () => void;
   pendingRouteNotice?: string | null;
+  logoutNotice?: { kind: 'info' | 'warning'; message: string } | null;
 }
 
 export const SignInView: React.FC<SignInViewProps> = ({
@@ -19,6 +20,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
   androidRefreshKey = 0,
   onOpenAbout,
   pendingRouteNotice = null,
+  logoutNotice = null,
 }) => {
   return (
     <div className="min-h-screen flex flex-col justify-between bg-[#F8F9FA] dark:bg-[#121318] text-slate-900 dark:text-slate-100 px-4 py-6 sm:px-8 sm:py-8">
@@ -58,6 +60,19 @@ export const SignInView: React.FC<SignInViewProps> = ({
       <main className="max-w-5xl w-full mx-auto my-8 sm:my-10 space-y-8 sm:space-y-10">
         {/* Main Hero / Sign-In Banner */}
         <section className="space-y-5 max-w-3xl">
+          {logoutNotice && (
+            <div
+              role="status"
+              className={`rounded-xl border px-4 py-3 text-xs sm:text-sm font-medium ${
+                logoutNotice.kind === 'warning'
+                  ? 'border-amber-300/80 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+                  : 'border-emerald-300/80 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+              }`}
+            >
+              {logoutNotice.message}
+            </div>
+          )}
+
           {pendingRouteNotice && (
             <div className="rounded-xl border border-amber-300/80 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 font-medium">
               {pendingRouteNotice}

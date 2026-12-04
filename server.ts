@@ -11,7 +11,9 @@ if (fs.existsSync(envLocalPath)) {
 }
 dotenv.config();
 import { createServer as createViteServer } from 'vite';
+import { verifyAuthTokenAndSession } from './server/auth';
 import { createApiRouter } from './server/routes';
+import { attachSessionWebSocketServer } from './server/sessionManager';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -38,7 +40,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Admin-Session, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active'
+      'Content-Type, Authorization, X-Keep-Session, X-Admin-Session, X-APK-Filename, X-App-Name, X-App-Version, X-Version-Code, X-Release-Date, X-Release-Notes, X-Button-Text, X-Is-Active'
     );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -94,6 +96,7 @@ async function startServer() {
     next();
   });
   app.use('/api', createApiRouter());
+  attachSessionWebSocketServer(httpServer, verifyAuthTokenAndSession);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

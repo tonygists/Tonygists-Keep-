@@ -301,6 +301,41 @@ function evaluateRule(params: {
     return isAdmin;
   }
 
+  // /users/{userId}/sessionState/{stateId}
+  if (parts[0] === 'users' && parts[2] === 'sessionState') {
+    const userId = parts[1];
+    const stateId = parts[3] || '';
+    if (op === 'list') return false;
+    if (!isValidId(userId) || !isValidId(stateId)) return false;
+    if (op === 'get') return isOwner(userId) || isAdmin;
+    if (op === 'delete') return isAdmin;
+    if ((op === 'create' || op === 'update') && incoming) {
+      const allowedKeys = new Set([
+        'uid',
+        'sessionVersion',
+        'revokedAtMs',
+        'revokedByPlatform',
+        'reason',
+        'updatedAt',
+      ]);
+      const valid =
+        Object.keys(incoming).every((k) => allowedKeys.has(k)) &&
+        incoming.uid === userId &&
+        typeof incoming.sessionVersion === 'number' &&
+        incoming.sessionVersion >= 1 &&
+        (incoming.revokedAtMs === undefined ||
+          incoming.revokedAtMs === null ||
+          (typeof incoming.revokedAtMs === 'number' && incoming.revokedAtMs >= 0)) &&
+        (incoming.revokedByPlatform === undefined ||
+          incoming.revokedByPlatform === null ||
+          incoming.revokedByPlatform === 'web' ||
+          incoming.revokedByPlatform === 'android') &&
+        (op === 'create' || Boolean(existing && incoming.uid === existing.uid));
+      return isVerifiedOwner(userId) && valid;
+    }
+    return false;
+  }
+
   return false;
 }
 
@@ -648,7 +683,55 @@ export function runSecurityRulesTestSuite(): void {
       },
     })
   );
+
+  // Global Sign-Out SessionState Rules Tests
+  assertAllowed(
+    'Verified owner can write own sessionState global sign-out marker',
+    evaluateRule({
+      path: '/users/userA_google_uid/sessionState/current',
+      op: 'create',
+      auth: userA,
+      incoming: {
+        uid: 'userA_google_uid',
+        sessionVersion: 2,
+        revokedAtMs: 1700000900000,
+        revokedByPlatform: 'web',
+        reason: 'user_sign_out',
+        updatedAt: 1700000900000,
+      },
+    })
+  );
+  assertDenied(
+    'Cross-UID sessionState write (Account B trying to log out Account A) must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/sessionState/current',
+      op: 'create',
+      auth: userB,
+      incoming: {
+        uid: 'userA_google_uid',
+        sessionVersion: 99,
+        revokedAtMs: 1700000900000,
+        revokedByPlatform: 'web',
+      },
+    })
+  );
+  assertDenied(
+    'Unauthenticated sessionState read must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/sessionState/current',
+      op: 'get',
+      auth: null,
+    })
+  );
+  assertDenied(
+    'Listing sessionState collection must fail',
+    evaluateRule({
+      path: '/users/userA_google_uid/sessionState',
+      op: 'list',
+      auth: userA,
+    })
+  );
 }
 
 runSecurityRulesTestSuite();
-console.log('PASS: All 12 Dirty Dozen security rule tests + universal Web/Android sync tests passed.');
+console.log('PASS: All 12 Dirty Dozen security rule tests + universal Web/Android/SessionState sync tests passed.');

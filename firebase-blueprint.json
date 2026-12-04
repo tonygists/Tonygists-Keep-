@@ -339,6 +339,20 @@
         "revokedAtMs": { "type": "number" }
       },
       "required": ["uid", "unlocked"]
+    },
+    "SessionState": {
+      "title": "SessionState",
+      "description": "Per-user real-time global sign-out state synchronized across browsers and Android devices.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "sessionVersion": { "type": "number" },
+        "revokedAtMs": { "type": "number" },
+        "revokedByPlatform": { "type": "string", "enum": ["web", "android"], "maxLength": 32 },
+        "reason": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "sessionVersion"]
     }
   },
   "firestore": {
@@ -365,6 +379,10 @@
     "/users/{userId}/adminAccess/{docId}": {
       "schema": { "$ref": "#/entities/AdminAccess" },
       "description": "Admin access state document ('current')."
+    },
+    "/users/{userId}/sessionState/{stateId}": {
+      "schema": { "$ref": "#/entities/SessionState" },
+      "description": "Global sign-out session state document ('current')."
     }
   }
 }
