@@ -246,17 +246,6 @@ export interface KeepBackgroundAttachmentsResult {
   failedRecords: FailedKeepAttachmentRepairRecord[];
 }
 
-export interface FailedNoteDiagnosticRecord {
-  externalKeepId: string;
-  noteId: string;
-  title: string;
-  failureReason: string;
-  errorCode?: string;
-  attemptCount: number;
-  lastAttemptedAt: number;
-  canRetry: boolean;
-}
-
 export interface KeepImportTimeoutConfig {
   /** Hard per-batch timeout in ms (default 18000ms) */
   batchTaskTimeoutMs?: number;
@@ -285,7 +274,6 @@ export interface KeepImportProgress {
   totalDiscovered: number;
   alreadyImportedCount: number;
   previouslyDeletedCount: number;
-  newCount?: number;
   totalEligible: number;
   completedEligible: number;
   remainingEligible: number;
@@ -318,7 +306,6 @@ export interface KeepImportProgress {
   currentStage: string;
   currentTitle: string;
   attachmentItems?: KeepAttachmentProgressItem[];
-  failedNoteRecords?: FailedNoteDiagnosticRecord[];
 }
 
 export interface KeepImportResult {
@@ -355,7 +342,6 @@ export interface KeepImportResult {
   importLogs: KeepImportLogEntry[];
   attachmentItems: KeepAttachmentProgressItem[];
   failedAttachmentRecords: FailedKeepAttachmentRepairRecord[];
-  failedNoteRecords: FailedNoteDiagnosticRecord[];
   durationMs: number;
   /** Resolves when detached background attachment uploads settle */
   attachmentsPromise?: Promise<KeepBackgroundAttachmentsResult>;
@@ -379,7 +365,6 @@ export interface KeepImportCheckpoint {
   totalDiscovered: number;
   completedExternalIds: string[];
   failedExternalIds: string[];
-  failedNoteRecords?: FailedNoteDiagnosticRecord[];
   updatedAt: number;
 }
 

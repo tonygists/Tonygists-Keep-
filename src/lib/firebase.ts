@@ -35,21 +35,15 @@ export interface FirestoreDbHealth {
   checkedAt: number;
 }
 
-export const hasConfiguredAndroidDb = Boolean(
-  (firebaseConfig as any).firestoreDatabaseId &&
-    typeof (firebaseConfig as any).firestoreDatabaseId === 'string' &&
-    (firebaseConfig as any).firestoreDatabaseId.trim().length > 0
-);
+export const ANDROID_FIRESTORE_DB_ID =
+  (firebaseConfig as any).firestoreDatabaseId ||
+  'ai-studio-android-keep-88f411c5-3b2b-4137-98b5-d4096028e306';
 
-export const ANDROID_FIRESTORE_DB_ID = hasConfiguredAndroidDb
-  ? String((firebaseConfig as any).firestoreDatabaseId).trim()
-  : '';
+export const hasConfiguredAndroidDb = Boolean((firebaseConfig as any).firestoreDatabaseId);
 
 const dbHealth: Record<FirestoreDbKey, FirestoreDbHealth> = {
-  android: hasConfiguredAndroidDb
-    ? { status: 'unknown', checkedAt: 0 }
-    : { status: 'unhealthy', code: 'not-configured', checkedAt: Date.now() },
-  default: { status: 'healthy', checkedAt: Date.now() },
+  android: { status: 'unknown', checkedAt: 0 },
+  default: { status: 'unknown', checkedAt: 0 },
 };
 
 export function markFirestoreDbHealthy(key: FirestoreDbKey): void {
@@ -68,10 +62,8 @@ export function getFirestoreDbHealth(): Record<FirestoreDbKey, FirestoreDbHealth
 }
 
 export function resetFirestoreDbHealth(): void {
-  dbHealth.android = hasConfiguredAndroidDb
-    ? { status: 'unknown', checkedAt: 0 }
-    : { status: 'unhealthy', code: 'not-configured', checkedAt: Date.now() };
-  dbHealth.default = { status: 'healthy', checkedAt: Date.now() };
+  dbHealth.android = { status: 'unknown', checkedAt: 0 };
+  dbHealth.default = { status: 'unknown', checkedAt: 0 };
 }
 
 function initFirestoreDb(databaseId?: string): Firestore {
@@ -91,12 +83,10 @@ function initFirestoreDb(databaseId?: string): Firestore {
   }
 }
 
-// Connect to the (default) Firestore database, and only instantiate named androidDb if configured in project
+// Connect to both the Android Keep named Firestore database and the (default) Firestore database
+export const androidDb = initFirestoreDb(ANDROID_FIRESTORE_DB_ID);
 export const defaultDb = initFirestoreDb(undefined);
-export const androidDb = hasConfiguredAndroidDb
-  ? initFirestoreDb(ANDROID_FIRESTORE_DB_ID)
-  : defaultDb;
-export const db = defaultDb;
+export const db = androidDb;
 
 // Validate Firestore connectivity on boot (non-blocking) and record DB health for fast failover
 async function testFirestoreConnection() {
@@ -106,7 +96,6 @@ async function testFirestoreConnection() {
       markFirestoreDbHealthy(key);
     } catch (err: any) {
       const code = String(err?.code || '').toLowerCase();
-      const msg = String(err?.message || '').toLowerCase();
       // permission-denied proves the Firestore database endpoint exists and enforced security rules
       if (code === 'permission-denied' || code === 'unauthenticated') {
         markFirestoreDbHealthy(key);
@@ -115,21 +104,18 @@ async function testFirestoreConnection() {
         code === 'failed-precondition' ||
         code === 'unimplemented' ||
         code === 'deadline-exceeded' ||
-        code === 'unavailable' ||
-        msg.includes('not_found') ||
-        msg.includes('database')
+        code === 'unavailable'
       ) {
-        markFirestoreDbUnhealthy(key, code || 'not-found');
+        markFirestoreDbUnhealthy(key, code);
       }
     }
   };
 
   try {
-    const probes = [probeTarget('default', defaultDb)];
-    if (hasConfiguredAndroidDb && androidDb !== defaultDb) {
-      probes.push(probeTarget('android', androidDb));
-    }
-    await Promise.allSettled(probes);
+    await Promise.allSettled([
+      probeTarget('android', androidDb),
+      probeTarget('default', defaultDb),
+    ]);
     console.info('[Firestore] Connectivity probe:', getFirestoreDbHealth());
   } catch {
     // Non-blocking connectivity check

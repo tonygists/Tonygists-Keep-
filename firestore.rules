@@ -241,7 +241,7 @@ service cloud.firestore {
       return (
         (!('userId' in existing()) || existing().userId == null || existing().userId == '' || ('userId' in incoming() && incoming().userId == existing().userId)) &&
         (!('uid' in existing()) || existing().uid == null || existing().uid == '' || ('uid' in incoming() && incoming().uid == existing().uid)) &&
-        (!('createdAt' in existing()) || existing().createdAt == null || !('createdAt' in incoming()) || incoming().createdAt == existing().createdAt)
+        (!('createdAt' in existing()) || existing().createdAt == null || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
       );
     }
 
@@ -449,8 +449,6 @@ service cloud.firestore {
              'syncVersion',
              'version',
              'syncStatus',
-             'createdAt',
-             'createdAtMs',
              'updatedAtMs',
              'updatedAt'
            ])) ||
