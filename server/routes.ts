@@ -2297,5 +2297,401 @@ export function createApiRouter() {
     });
   });
 
+  // ==========================================
+  // DURABLE GOOGLE KEEP IMPORT JOBS & DIAGNOSTICS
+  // ==========================================
+  const VALID_IMPORT_JOB_STATUSES = new Set([
+    'running',
+    'paused_offline',
+    'interrupted',
+    'completed',
+    'partial',
+    'failed',
+    'cancelled',
+  ]);
+
+  const safeParseJsonArray = <T>(raw: unknown): T[] => {
+    if (Array.isArray(raw)) return raw as T[];
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as T[]) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const formatKeepImportJobRow = (row: any) => {
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      source: String(row.source || 'google_takeout'),
+      method: row.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout',
+      accountEmail: String(row.account_email || ''),
+      filename: String(row.filename || ''),
+      reimportMode: row.reimport_mode === 'update_imported' ? 'update_imported' : 'skip_existing',
+      status: VALID_IMPORT_JOB_STATUSES.has(row.status) ? row.status : 'interrupted',
+      totalDiscovered: Number(row.total_discovered) || 0,
+      totalEligible: Number(row.total_eligible) || 0,
+      importedCount: Number(row.imported_count) || 0,
+      updatedCount: Number(row.updated_count) || 0,
+      skippedCount: Number(row.skipped_count) || 0,
+      failedCount: Number(row.failed_count) || 0,
+      attachmentsTotal: Number(row.attachments_total) || 0,
+      attachmentsCompleted: Number(row.attachments_completed) || 0,
+      attachmentsFailed: Number(row.attachments_failed) || 0,
+      processedKeepIds: safeParseJsonArray<string>(row.processed_keep_ids_json),
+      failedRecords: safeParseJsonArray<any>(row.failed_records_json),
+      lastError: String(row.last_error || ''),
+      createdAt: Number(row.created_at) || Date.now(),
+      updatedAt: Number(row.updated_at) || Date.now(),
+    };
+  };
+
+  router.post('/keep-import/jobs', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const body = req.body || {};
+    const jobId = String(body.id || crypto.randomUUID()).trim().slice(0, 128);
+    if (!jobId) {
+      res.status(400).json({ error: 'Job id is required' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id, user_id, created_at FROM keep_import_jobs WHERE id = ?')
+      .get(jobId) as { id: string; user_id: string; created_at: number } | undefined;
+    if (existing && existing.user_id !== user.uid) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    const method = body.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
+    const source = String(body.source || method).slice(0, 120);
+    const accountEmail = String(body.accountEmail || user.email || '').slice(0, 320);
+    const filename = String(body.filename || '').slice(0, 260);
+    const reimportMode = body.reimportMode === 'update_imported' ? 'update_imported' : 'skip_existing';
+    const status = VALID_IMPORT_JOB_STATUSES.has(body.status) ? body.status : 'running';
+    const totalDiscovered = Math.max(0, Math.round(Number(body.totalDiscovered) || 0));
+    const totalEligible = Math.max(0, Math.round(Number(body.totalEligible) || 0));
+    const importedCount = Math.max(0, Math.round(Number(body.importedCount) || 0));
+    const updatedCount = Math.max(0, Math.round(Number(body.updatedCount) || 0));
+    const skippedCount = Math.max(0, Math.round(Number(body.skippedCount) || 0));
+    const failedCount = Math.max(0, Math.round(Number(body.failedCount) || 0));
+    const attachmentsTotal = Math.max(0, Math.round(Number(body.attachmentsTotal) || 0));
+    const attachmentsCompleted = Math.max(0, Math.round(Number(body.attachmentsCompleted) || 0));
+    const attachmentsFailed = Math.max(0, Math.round(Number(body.attachmentsFailed) || 0));
+    const processedKeepIds = safeParseJsonArray<string>(body.processedKeepIds)
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .slice(0, 5000);
+    const failedRecords = safeParseJsonArray<any>(body.failedRecords).slice(0, 500);
+    const lastError = String(body.lastError || '').slice(0, 1000);
+    const now = Date.now();
+    const createdAt = existing?.created_at || now;
+
+    db.prepare(
+      `INSERT INTO keep_import_jobs (
+         id, user_id, source, method, account_email, filename, reimport_mode, status,
+         total_discovered, total_eligible, imported_count, updated_count, skipped_count, failed_count,
+         attachments_total, attachments_completed, attachments_failed,
+         processed_keep_ids_json, failed_records_json, last_error, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         total_discovered = excluded.total_discovered,
+         total_eligible = excluded.total_eligible,
+         imported_count = excluded.imported_count,
+         updated_count = excluded.updated_count,
+         skipped_count = excluded.skipped_count,
+         failed_count = excluded.failed_count,
+         attachments_total = excluded.attachments_total,
+         attachments_completed = excluded.attachments_completed,
+         attachments_failed = excluded.attachments_failed,
+         processed_keep_ids_json = excluded.processed_keep_ids_json,
+         failed_records_json = excluded.failed_records_json,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`
+    ).run(
+      jobId,
+      user.uid,
+      source,
+      method,
+      accountEmail,
+      filename,
+      reimportMode,
+      status,
+      totalDiscovered,
+      totalEligible,
+      importedCount,
+      updatedCount,
+      skippedCount,
+      failedCount,
+      attachmentsTotal,
+      attachmentsCompleted,
+      attachmentsFailed,
+      JSON.stringify(processedKeepIds),
+      JSON.stringify(failedRecords),
+      lastError,
+      createdAt,
+      now
+    );
+
+    const saved = db
+      .prepare('SELECT * FROM keep_import_jobs WHERE id = ? AND user_id = ?')
+      .get(jobId, user.uid);
+    res.status(existing ? 200 : 201).json({ job: formatKeepImportJobRow(saved) });
+  });
+
+  router.get('/keep-import/jobs/active', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const activeRow = db
+      .prepare(
+        `SELECT * FROM keep_import_jobs
+         WHERE user_id = ?
+           AND (status IN ('running', 'paused_offline', 'interrupted') OR (status = 'partial' AND failed_count > 0))
+         ORDER BY updated_at DESC
+         LIMIT 1`
+      )
+      .get(user.uid);
+    const recentRows = db
+      .prepare('SELECT * FROM keep_import_jobs WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10')
+      .all(user.uid) as any[];
+
+    res.json({
+      activeJob: formatKeepImportJobRow(activeRow),
+      jobs: recentRows.map(formatKeepImportJobRow).filter(Boolean),
+    });
+  });
+
+  router.patch('/keep-import/jobs/:jobId', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const jobId = String(req.params.jobId || '').trim();
+    if (!jobId) {
+      res.status(400).json({ error: 'jobId is required' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM keep_import_jobs WHERE id = ? AND user_id = ?')
+      .get(jobId, user.uid) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Import job not found' });
+      return;
+    }
+
+    const body = req.body || {};
+    const status = VALID_IMPORT_JOB_STATUSES.has(body.status) ? body.status : existing.status;
+    const totalEligible =
+      body.totalEligible !== undefined
+        ? Math.max(0, Math.round(Number(body.totalEligible) || 0))
+        : Number(existing.total_eligible) || 0;
+    const importedCount =
+      body.importedCount !== undefined
+        ? Math.max(0, Math.round(Number(body.importedCount) || 0))
+        : Number(existing.imported_count) || 0;
+    const updatedCount =
+      body.updatedCount !== undefined
+        ? Math.max(0, Math.round(Number(body.updatedCount) || 0))
+        : Number(existing.updated_count) || 0;
+    const skippedCount =
+      body.skippedCount !== undefined
+        ? Math.max(0, Math.round(Number(body.skippedCount) || 0))
+        : Number(existing.skipped_count) || 0;
+    const failedCount =
+      body.failedCount !== undefined
+        ? Math.max(0, Math.round(Number(body.failedCount) || 0))
+        : Number(existing.failed_count) || 0;
+    const attachmentsTotal =
+      body.attachmentsTotal !== undefined
+        ? Math.max(0, Math.round(Number(body.attachmentsTotal) || 0))
+        : Number(existing.attachments_total) || 0;
+    const attachmentsCompleted =
+      body.attachmentsCompleted !== undefined
+        ? Math.max(0, Math.round(Number(body.attachmentsCompleted) || 0))
+        : Number(existing.attachments_completed) || 0;
+    const attachmentsFailed =
+      body.attachmentsFailed !== undefined
+        ? Math.max(0, Math.round(Number(body.attachmentsFailed) || 0))
+        : Number(existing.attachments_failed) || 0;
+    const processedKeepIdsJson =
+      body.processedKeepIds !== undefined
+        ? JSON.stringify(
+            safeParseJsonArray<string>(body.processedKeepIds)
+              .map((s) => String(s || '').trim())
+              .filter(Boolean)
+              .slice(0, 5000)
+          )
+        : existing.processed_keep_ids_json;
+    const failedRecordsJson =
+      body.failedRecords !== undefined
+        ? JSON.stringify(safeParseJsonArray<any>(body.failedRecords).slice(0, 500))
+        : existing.failed_records_json;
+    const lastError =
+      body.lastError !== undefined ? String(body.lastError || '').slice(0, 1000) : existing.last_error;
+    const now = Date.now();
+
+    db.prepare(
+      `UPDATE keep_import_jobs
+       SET status = ?, total_eligible = ?, imported_count = ?, updated_count = ?,
+           skipped_count = ?, failed_count = ?, attachments_total = ?, attachments_completed = ?,
+           attachments_failed = ?, processed_keep_ids_json = ?, failed_records_json = ?,
+           last_error = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(
+      status,
+      totalEligible,
+      importedCount,
+      updatedCount,
+      skippedCount,
+      failedCount,
+      attachmentsTotal,
+      attachmentsCompleted,
+      attachmentsFailed,
+      processedKeepIdsJson,
+      failedRecordsJson,
+      lastError,
+      now,
+      jobId,
+      user.uid
+    );
+
+    const updated = db
+      .prepare('SELECT * FROM keep_import_jobs WHERE id = ? AND user_id = ?')
+      .get(jobId, user.uid);
+    res.json({ job: formatKeepImportJobRow(updated) });
+  });
+
+  router.post('/keep-import/diagnostics', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const body = req.body || {};
+    const jobId = String(body.jobId || 'unknown').trim().slice(0, 128);
+    const records = safeParseJsonArray<any>(body.records || (body.record ? [body.record] : [])).slice(0, 200);
+    const resolvedKeepIds = safeParseJsonArray<string>(body.resolvedKeepIds)
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .slice(0, 500);
+    const now = Date.now();
+
+    if (resolvedKeepIds.length > 0) {
+      const markResolved = db.prepare(
+        `UPDATE keep_import_diagnostics
+         SET resolved = 1, updated_at = ?
+         WHERE user_id = ? AND external_keep_id = ?`
+      );
+      for (const extId of resolvedKeepIds) {
+        markResolved.run(now, user.uid, extId.slice(0, 512));
+      }
+    }
+
+    const upsertStmt = db.prepare(
+      `INSERT INTO keep_import_diagnostics (
+         id, job_id, user_id, account_email, note_id, external_keep_id, note_title,
+         reason, error_code, error_response, attempt_count, can_retry, resolved, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         reason = excluded.reason,
+         error_code = excluded.error_code,
+         error_response = excluded.error_response,
+         attempt_count = excluded.attempt_count,
+         can_retry = excluded.can_retry,
+         resolved = excluded.resolved,
+         updated_at = excluded.updated_at`
+    );
+
+    for (const rec of records) {
+      if (!rec || typeof rec !== 'object') continue;
+      const extId = String(rec.externalKeepId || '').trim().slice(0, 512);
+      const id = String(rec.id || `${jobId}_${extId || crypto.randomUUID()}`).slice(0, 180);
+      upsertStmt.run(
+        id,
+        String(rec.jobId || jobId).slice(0, 128),
+        user.uid,
+        String(rec.accountEmail || user.email || '').slice(0, 320),
+        String(rec.noteId || '').slice(0, 128),
+        extId,
+        String(rec.noteTitle || 'Untitled').slice(0, 300),
+        String(rec.reason || 'Import error').slice(0, 500),
+        String(rec.errorCode || 'unknown').slice(0, 120),
+        String(rec.errorResponse || '').slice(0, 1200),
+        Math.max(1, Math.round(Number(rec.attemptCount) || 1)),
+        rec.canRetry === false ? 0 : 1,
+        rec.resolved ? 1 : 0,
+        Number(rec.lastAttemptedAt) || now,
+        now
+      );
+    }
+
+    res.status(201).json({ ok: true, count: records.length, resolvedCount: resolvedKeepIds.length });
+  });
+
+  router.get('/keep-import/diagnostics', requireFirebaseAuth, (req: FirebaseAuthedRequest, res) => {
+    const user = req.firebaseUser!;
+    const jobId = typeof req.query.jobId === 'string' ? req.query.jobId.trim() : '';
+    const rows = jobId
+      ? (db
+          .prepare(
+            `SELECT * FROM keep_import_diagnostics
+             WHERE user_id = ? AND job_id = ?
+             ORDER BY updated_at DESC LIMIT 200`
+          )
+          .all(user.uid, jobId) as any[])
+      : (db
+          .prepare(
+            `SELECT * FROM keep_import_diagnostics
+             WHERE user_id = ?
+             ORDER BY updated_at DESC LIMIT 100`
+          )
+          .all(user.uid) as any[]);
+
+    res.json({
+      diagnostics: rows.map((r) => ({
+        id: String(r.id),
+        jobId: String(r.job_id),
+        noteId: String(r.note_id || ''),
+        externalKeepId: String(r.external_keep_id || ''),
+        noteTitle: String(r.note_title || ''),
+        reason: String(r.reason || ''),
+        errorCode: String(r.error_code || ''),
+        errorResponse: String(r.error_response || ''),
+        attemptCount: Number(r.attempt_count) || 1,
+        canRetry: Boolean(r.can_retry),
+        resolved: Boolean(r.resolved),
+        lastAttemptedAt: Number(r.updated_at) || Number(r.created_at) || Date.now(),
+        accountEmail: String(r.account_email || ''),
+        uid: String(r.user_id || ''),
+      })),
+    });
+  });
+
+  router.get('/admin/keep-diagnostics', requireFirebaseAuth, requireAdmin, (_req, res) => {
+    const diagnosticRows = db
+      .prepare('SELECT * FROM keep_import_diagnostics ORDER BY updated_at DESC LIMIT 150')
+      .all() as any[];
+    const jobRows = db
+      .prepare('SELECT * FROM keep_import_jobs ORDER BY updated_at DESC LIMIT 50')
+      .all() as any[];
+
+    res.json({
+      diagnostics: diagnosticRows.map((r) => ({
+        id: String(r.id),
+        jobId: String(r.job_id),
+        uid: String(r.user_id),
+        accountEmail: String(r.account_email || ''),
+        noteId: String(r.note_id || ''),
+        externalKeepId: String(r.external_keep_id || ''),
+        noteTitle: String(r.note_title || ''),
+        reason: String(r.reason || ''),
+        errorCode: String(r.error_code || ''),
+        errorResponse: String(r.error_response || ''),
+        attemptCount: Number(r.attempt_count) || 1,
+        canRetry: Boolean(r.can_retry),
+        resolved: Boolean(r.resolved),
+        lastAttemptedAt: Number(r.updated_at) || Number(r.created_at) || Date.now(),
+      })),
+      jobs: jobRows.map(formatKeepImportJobRow).filter(Boolean),
+    });
+  });
+
   return router;
 }

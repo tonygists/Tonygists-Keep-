@@ -30,10 +30,12 @@ import {
   androidDb,
   db,
   defaultDb,
+  ensureFirestoreDbHealthProbed,
+  FIREBASE_PROJECT_ID,
+  getDatabaseIdForKey,
   getFirebaseIdToken,
   getFirestoreDbHealth,
   handleFirestoreError,
-  hasConfiguredAndroidDb,
   markFirestoreDbHealthy,
   markFirestoreDbUnhealthy,
   OperationType,
@@ -295,19 +297,25 @@ function getOrderedDbTargets(): Array<{ key: FirestoreDbKey; db: Firestore }> {
       { key: 'default', db: defaultDb },
     ];
   }
-  if (preferredDbKey === 'default') {
+  if (preferredDbKey === 'default' && health.default.status !== 'unhealthy') {
     return [
       { key: 'default', db: defaultDb },
       { key: 'android', db: androidDb },
     ];
   }
-  if (preferredDbKey === 'android') {
+  if (preferredDbKey === 'android' && health.android.status !== 'unhealthy') {
     return [
       { key: 'android', db: androidDb },
       { key: 'default', db: defaultDb },
     ];
   }
-  if (!hasConfiguredAndroidDb && health.default.status === 'healthy') {
+  if (health.android.status === 'healthy') {
+    return [
+      { key: 'android', db: androidDb },
+      { key: 'default', db: defaultDb },
+    ];
+  }
+  if (health.default.status === 'healthy') {
     return [
       { key: 'default', db: defaultDb },
       { key: 'android', db: androidDb },
@@ -319,12 +327,22 @@ function getOrderedDbTargets(): Array<{ key: FirestoreDbKey; db: Firestore }> {
   ];
 }
 
+function getHealthyDbTargets(): Array<{ key: FirestoreDbKey; db: Firestore }> {
+  const ordered = getOrderedDbTargets();
+  const health = getFirestoreDbHealth();
+  const healthy = ordered.filter((t) => health[t.key].status !== 'unhealthy');
+  return healthy.length > 0 ? healthy : ordered.slice(0, 1);
+}
+
 function getTargetDbsForNote(noteId: string): Array<{ key: FirestoreDbKey; db: Firestore }> {
   const ordered = getOrderedDbTargets();
+  const health = getFirestoreDbHealth();
   const tracked = noteDbTracker.get(noteId);
   if (!tracked || tracked.size === 0) {
     return ordered.slice(0, 1);
   }
+  const healthyTracked = ordered.filter((t) => tracked.has(t.key) && health[t.key].status !== 'unhealthy');
+  if (healthyTracked.length > 0) return healthyTracked;
   const targets = ordered.filter((t) => tracked.has(t.key));
   return targets.length > 0 ? targets : ordered.slice(0, 1);
 }
@@ -337,8 +355,10 @@ function markDbHealthFromError(
   const code = String((err as any)?.code || '').toLowerCase();
   const msg = String((err as any)?.message || '').toLowerCase();
   const isTimeout = Boolean((err as any)?.isTimeout) || code === 'deadline-exceeded' || msg.includes('timed out');
-  // Never mark the configured default DB unhealthy merely on a transient write timeout when no secondary Android DB is configured
-  if (key === 'default' && !hasConfiguredAndroidDb && isTimeout) {
+  const peerKey: FirestoreDbKey = key === 'android' ? 'default' : 'android';
+  const peerStatus = getFirestoreDbHealth()[peerKey].status;
+  // Never mark our only non-unhealthy DB unhealthy on a single transient timeout
+  if (isTimeout && peerStatus === 'unhealthy') {
     return;
   }
   if (
@@ -559,7 +579,7 @@ async function writeTombstonesToDbs(
 ): Promise<void> {
   if (items.length === 0) return;
   const nowTs = Timestamp.now();
-  for (const targetDb of [androidDb, defaultDb]) {
+  for (const { db: targetDb, key } of getHealthyDbTargets()) {
     try {
       const batch = writeBatch(targetDb);
       let ops = 0;
@@ -597,8 +617,9 @@ async function writeTombstonesToDbs(
         }
       }
       if (ops > 0) await batch.commit();
-    } catch {
-      // Non-fatal background tombstone sync
+      markFirestoreDbHealthy(key);
+    } catch (err) {
+      markDbHealthFromError(key, err, 'db');
     }
   }
 }
@@ -749,12 +770,16 @@ export async function clearTombstonesForNotesInFirestore(
     }
   }
 
+  await ensureFirestoreDbHealthProbed(1_500);
   const orderedTargets = getOrderedDbTargets();
   const health = getFirestoreDbHealth();
   const scanTargets = orderedTargets.filter((t) => health[t.key].status !== 'unhealthy');
   const activeScanTargets = scanTargets.length > 0 ? scanTargets : orderedTargets.slice(0, 1);
 
-  // Query Firestore tombstone collections on healthy DBs to discover any legacy IDs from prior sessions
+  const remoteExistingNoteIdsByDb = new Map<FirestoreDbKey, Set<string>>();
+  const remoteExistingKeepDocIdsByDb = new Map<FirestoreDbKey, Set<string>>();
+
+  // Query Firestore tombstone collections on healthy DBs to discover only remotely existing docs to delete
   await Promise.allSettled(
     activeScanTargets.map(async ({ db: targetDb, key }) => {
       try {
@@ -788,11 +813,14 @@ export async function clearTombstonesForNotesInFirestore(
           ]);
         }
         markFirestoreDbHealthy(key);
+        const existingNoteDocs = new Set<string>();
+        const existingKeepDocs = new Set<string>();
         for (const d of noteSnap.docs) {
           const data = d.data();
           const extId = String(data.externalKeepId || '').trim();
           const nId = String(data.noteId || d.id);
           if ((extId && extIdSet.has(extId)) || noteIdSet.has(nId) || noteIdSet.has(d.id)) {
+            existingNoteDocs.add(d.id);
             noteIdSet.add(d.id);
             if (nId) noteIdSet.add(nId);
           }
@@ -802,10 +830,13 @@ export async function clearTombstonesForNotesInFirestore(
           const extId = String(data.externalKeepId || '').trim();
           const nId = String(data.noteId || '');
           if ((extId && extIdSet.has(extId)) || (nId && noteIdSet.has(nId))) {
+            existingKeepDocs.add(d.id);
             keepDocIdSet.add(d.id);
             if (nId) noteIdSet.add(nId);
           }
         }
+        remoteExistingNoteIdsByDb.set(key, existingNoteDocs);
+        remoteExistingKeepDocIdsByDb.set(key, existingKeepDocs);
       } catch (err) {
         markDbHealthFromError(key, err, 'db');
       }
@@ -814,7 +845,6 @@ export async function clearTombstonesForNotesInFirestore(
 
   const allNoteIds = Array.from(noteIdSet);
   const allExtIds = Array.from(extIdSet);
-  const allKeepDocIds = Array.from(keepDocIdSet);
   const clearedAtMs = Date.now();
 
   // Purge local, tracked, and guard caches immediately
@@ -846,15 +876,17 @@ export async function clearTombstonesForNotesInFirestore(
     }
   }
 
-  const ops: Array<{ type: 'note' | 'keep'; docId: string }> = [
-    ...allNoteIds.map((noteId) => ({ type: 'note' as const, docId: noteId })),
-    ...allKeepDocIds.map((docId) => ({ type: 'keep' as const, docId })),
-  ];
-
-  if (ops.length === 0) return;
-
+  // Only commit remote deletes for tombstone documents that actually exist in each DB
   await Promise.allSettled(
-    activeScanTargets.map(async ({ db: targetDb }) => {
+    activeScanTargets.map(async ({ db: targetDb, key }) => {
+      const existingNoteDocs = Array.from(remoteExistingNoteIdsByDb.get(key) || []);
+      const existingKeepDocs = Array.from(remoteExistingKeepDocIdsByDb.get(key) || []);
+      const ops: Array<{ type: 'note' | 'keep'; docId: string }> = [
+        ...existingNoteDocs.map((docId) => ({ type: 'note' as const, docId })),
+        ...existingKeepDocs.map((docId) => ({ type: 'keep' as const, docId })),
+      ];
+      if (ops.length === 0) return;
+
       for (let i = 0; i < ops.length; i += 200) {
         const chunk = ops.slice(i, i + 200);
         const batch = writeBatch(targetDb);
@@ -872,7 +904,6 @@ export async function clearTombstonesForNotesInFirestore(
             'Clear Keep recovery tombstones'
           );
         } catch {
-          // Isolate deleteDoc per-document if any legacy ID or rule constraint fails the batch
           await Promise.allSettled(
             chunk.map((op) => {
               const ref =
@@ -1071,75 +1102,80 @@ export function subscribeToNotes(
     }
   );
 
-  const unsubDefault = onSnapshot(
-    collection(defaultDb, 'users', uid, 'notes'),
-    { includeMetadataChanges: true },
-    (snapshot) => {
-      const removedIds = new Set<string>();
-      const isServerBacked = !snapshot.metadata.fromCache;
+  const initialHealth = getFirestoreDbHealth();
+  const skipDefaultDb = initialHealth.default.status === 'unhealthy';
+  let unsubDefault: () => void = () => {};
 
-      if (isServerBacked) {
-        for (const change of snapshot.docChanges()) {
-          if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
-            removedIds.add(change.doc.id);
+  if (!skipDefaultDb) {
+    unsubDefault = onSnapshot(
+      collection(defaultDb, 'users', uid, 'notes'),
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const removedIds = new Set<string>();
+        const isServerBacked = !snapshot.metadata.fromCache;
+
+        if (isServerBacked) {
+          for (const change of snapshot.docChanges()) {
+            if (change.type === 'removed' && !change.doc.metadata.hasPendingWrites) {
+              removedIds.add(change.doc.id);
+            }
           }
         }
-      }
 
-      defaultMap.clear();
-      const currentIds = new Set<string>();
-      for (const d of snapshot.docs) {
-        currentIds.add(d.id);
-        defaultMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
-      }
+        defaultMap.clear();
+        const currentIds = new Set<string>();
+        for (const d of snapshot.docs) {
+          currentIds.add(d.id);
+          defaultMap.set(d.id, parseDocToNote(d.id, d.data(), d.metadata.hasPendingWrites));
+        }
 
-      if (isServerBacked) {
-        markFirestoreDbHealthy('default');
-        const pendingIds = getQueuedCreateOrUpdateNoteIds(uid);
-        for (const prevId of defaultKnownIds) {
-          if (
-            !currentIds.has(prevId) &&
-            !pendingIds.has(prevId) &&
-            !inFlightNoteCreations.has(prevId)
-          ) {
-            removedIds.add(prevId);
+        if (isServerBacked) {
+          markFirestoreDbHealthy('default');
+          const pendingIds = getQueuedCreateOrUpdateNoteIds(uid);
+          for (const prevId of defaultKnownIds) {
+            if (
+              !currentIds.has(prevId) &&
+              !pendingIds.has(prevId) &&
+              !inFlightNoteCreations.has(prevId)
+            ) {
+              removedIds.add(prevId);
+            }
           }
+          defaultKnownIds.clear();
+          for (const cid of currentIds) defaultKnownIds.add(cid);
+          saveKnownDbIds(uid, 'default', currentIds);
         }
-        defaultKnownIds.clear();
-        for (const cid of currentIds) defaultKnownIds.add(cid);
-        saveKnownDbIds(uid, 'default', currentIds);
-      }
 
-      defaultReady = true;
-      defaultErrored = false;
-      const health = getFirestoreDbHealth();
-      if (
-        androidErrored ||
-        health.android.status === 'unhealthy' ||
-        (isServerBacked && snapshot.docs.length > 0 && androidMap.size === 0) ||
-        (isServerBacked && !hasConfiguredAndroidDb && preferredDbKey === null)
-      ) {
-        preferredDbKey = 'default';
-      }
-      reconcileAndEmit(new Set(), removedIds);
-    },
-    (error) => {
-      defaultErrored = true;
-      markDbHealthFromError('default', error, 'db');
-      if (androidReady) {
-        preferredDbKey = 'android';
-      }
-      if (androidErrored) {
-        try {
-          handleFirestoreError(error, OperationType.LIST, path);
-        } catch (e: any) {
-          onError?.(e);
+        defaultReady = true;
+        defaultErrored = false;
+        const health = getFirestoreDbHealth();
+        if (
+          androidErrored ||
+          health.android.status === 'unhealthy' ||
+          (isServerBacked && snapshot.docs.length > 0 && androidMap.size === 0)
+        ) {
+          preferredDbKey = 'default';
         }
-      } else if (!androidReady && defaultMap.size === 0) {
-        reconcileAndEmit();
+        reconcileAndEmit(new Set(), removedIds);
+      },
+      (error) => {
+        defaultErrored = true;
+        markDbHealthFromError('default', error, 'db');
+        if (androidReady) {
+          preferredDbKey = 'android';
+        }
+        if (androidErrored) {
+          try {
+            handleFirestoreError(error, OperationType.LIST, path);
+          } catch (e: any) {
+            onError?.(e);
+          }
+        } else if (!androidReady && defaultMap.size === 0) {
+          reconcileAndEmit();
+        }
       }
-    }
-  );
+    );
+  }
 
   const handleTombstoneSnap = (snapshot: {
     docs: Array<{ id: string; data: () => DocumentData; metadata: { hasPendingWrites: boolean } }>;
@@ -1235,12 +1271,14 @@ export function subscribeToNotes(
     () => {}
   );
 
-  const unsubDefaultTombstones = onSnapshot(
-    collection(defaultDb, 'users', uid, 'noteTombstones'),
-    { includeMetadataChanges: true },
-    (snap) => handleTombstoneSnap(snap as any),
-    () => {}
-  );
+  const unsubDefaultTombstones = skipDefaultDb
+    ? () => {}
+    : onSnapshot(
+        collection(defaultDb, 'users', uid, 'noteTombstones'),
+        { includeMetadataChanges: true },
+        (snap) => handleTombstoneSnap(snap as any),
+        () => {}
+      );
 
   return () => {
     noteClearSet?.delete(handleExplicitClear);
@@ -1336,12 +1374,15 @@ export function subscribeToKeepTombstones(
     (snap) => handleSnap(snap as any),
     () => {}
   );
-  const unsubDefault = onSnapshot(
-    collection(defaultDb, 'users', uid, 'keepTombstones'),
-    { includeMetadataChanges: true },
-    (snap) => handleSnap(snap as any),
-    () => {}
-  );
+  const unsubDefault =
+    getFirestoreDbHealth().default.status === 'unhealthy'
+      ? () => {}
+      : onSnapshot(
+          collection(defaultDb, 'users', uid, 'keepTombstones'),
+          { includeMetadataChanges: true },
+          (snap) => handleSnap(snap as any),
+          () => {}
+        );
 
   return () => {
     keepClearSet?.delete(handleExplicitClear);
@@ -1373,13 +1414,16 @@ export function subscribeToSyncedLabels(
     },
     () => {}
   );
-  const unsubDefault = onSnapshot(
-    doc(defaultDb, 'users', uid, 'syncMeta', 'labels'),
-    (snap) => {
-      if (snap.exists()) handleDoc(snap.data());
-    },
-    () => {}
-  );
+  const unsubDefault =
+    getFirestoreDbHealth().default.status === 'unhealthy'
+      ? () => {}
+      : onSnapshot(
+          doc(defaultDb, 'users', uid, 'syncMeta', 'labels'),
+          (snap) => {
+            if (snap.exists()) handleDoc(snap.data());
+          },
+          () => {}
+        );
 
   return () => {
     unsubAndroid();
@@ -1403,12 +1447,18 @@ export async function saveSyncedLabelsToFirestore(
   };
 
   const [primary, secondary] = getOrderedDbTargets();
+  const skipSecondary = getFirestoreDbHealth()[secondary.key].status === 'unhealthy';
   try {
     await setDoc(doc(primary.db, 'users', uid, 'syncMeta', 'labels'), payload, { merge: true });
-    setDoc(doc(secondary.db, 'users', uid, 'syncMeta', 'labels'), payload, { merge: true }).catch(
-      () => {}
-    );
+    if (!skipSecondary) {
+      setDoc(doc(secondary.db, 'users', uid, 'syncMeta', 'labels'), payload, { merge: true }).catch(
+        () => {}
+      );
+    }
   } catch (err) {
+    if (skipSecondary) {
+      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/syncMeta/labels`);
+    }
     try {
       await setDoc(doc(secondary.db, 'users', uid, 'syncMeta', 'labels'), payload, {
         merge: true,
@@ -1515,10 +1565,11 @@ export function subscribeToEntitlement(
       }
     );
 
+  const skipDefaultEnt = getFirestoreDbHealth().default.status === 'unhealthy';
   const unsubAdminAndroid = listenAdmin(androidDb, false);
-  const unsubAdminDefault = listenAdmin(defaultDb, true);
+  const unsubAdminDefault = skipDefaultEnt ? () => {} : listenAdmin(defaultDb, true);
   const unsubSubAndroid = listenSub(androidDb, false);
-  const unsubSubDefault = listenSub(defaultDb, true);
+  const unsubSubDefault = skipDefaultEnt ? () => {} : listenSub(defaultDb, true);
 
   return () => {
     unsubAdminAndroid();
@@ -1528,6 +1579,42 @@ export function subscribeToEntitlement(
   };
 }
 
+export function truncateUtf8(input: string, maxBytes: number): string {
+  const str = String(input || '');
+  if (maxBytes <= 0 || !str) return '';
+  if (typeof TextEncoder === 'undefined') {
+    return str.slice(0, maxBytes);
+  }
+  const encoder = new TextEncoder();
+  if (encoder.encode(str).length <= maxBytes) {
+    return str;
+  }
+  // Binary search UTF-16 slice length that fits cleanly within maxBytes without splitting surrogates
+  let low = 0;
+  let high = str.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (encoder.encode(str.slice(0, mid)).length <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let end = low;
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end--;
+    }
+  }
+  return str.slice(0, end);
+}
+
+function clampNonNegativeMs(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.round(value));
+}
+
 function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   const payload: Record<string, any> = {
     userId: uid,
@@ -1535,9 +1622,9 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
     updatedAt: serverTimestamp(),
   };
 
-  if (patch.title !== undefined) payload.title = String(patch.title).slice(0, 5000);
-  if (patch.content !== undefined) payload.content = String(patch.content).slice(0, 200000);
-  if (patch.color !== undefined) payload.color = normalizeHexColor(patch.color).slice(0, 32);
+  if (patch.title !== undefined) payload.title = truncateUtf8(String(patch.title), 5000);
+  if (patch.content !== undefined) payload.content = truncateUtf8(String(patch.content), 200000);
+  if (patch.color !== undefined) payload.color = truncateUtf8(normalizeHexColor(patch.color), 32);
 
   if (patch.isPinned !== undefined) {
     payload.isPinned = Boolean(patch.isPinned);
@@ -1579,8 +1666,8 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
   }
   if (patch.checklist !== undefined) {
     payload.checklist = patch.checklist.slice(0, 500).map((c) => ({
-      id: String(c.id),
-      text: String(c.text || ''),
+      id: truncateUtf8(String(c.id), 128),
+      text: truncateUtf8(String(c.text || ''), 4000),
       isChecked: Boolean(c.isChecked),
     }));
   }
@@ -1594,22 +1681,23 @@ function sanitizeNotePayload(uid: string, patch: Partial<Note>) {
     payload.audioUris = patch.audioUris.map(String).filter(Boolean).slice(0, 50);
   }
   if (patch.reminderTime !== undefined) {
-    payload.reminderTime = patch.reminderTime;
+    payload.reminderTime =
+      patch.reminderTime === null ? null : clampNonNegativeMs(patch.reminderTime);
   }
   if (patch.importSource !== undefined) {
     payload.importSource = patch.importSource;
   }
   if (patch.externalKeepId !== undefined) {
-    payload.externalKeepId = String(patch.externalKeepId).slice(0, 512);
+    payload.externalKeepId = truncateUtf8(String(patch.externalKeepId), 512);
   }
   if (patch.importedAt !== undefined) {
-    payload.importedAt = patch.importedAt;
+    payload.importedAt = clampNonNegativeMs(patch.importedAt) ?? Date.now();
   }
   if (patch.lastSyncedAt !== undefined) {
-    payload.lastSyncedAt = patch.lastSyncedAt;
+    payload.lastSyncedAt = clampNonNegativeMs(patch.lastSyncedAt) ?? Date.now();
   }
   if (patch.importedFromEmail !== undefined) {
-    payload.importedFromEmail = String(patch.importedFromEmail).slice(0, 320);
+    payload.importedFromEmail = truncateUtf8(String(patch.importedFromEmail), 320);
   }
   if (patch.importedMethod !== undefined) {
     payload.importedMethod = patch.importedMethod;
@@ -1650,12 +1738,23 @@ export function buildCreateNotePayload(
 ) {
   const isInTrash = Boolean(initial.isInTrash);
   const isStarred = Boolean(initial.isStarred);
+  const safeCreatedAtMs = clampNonNegativeMs(initial.createdAt);
+  const safeUpdatedAtMs = clampNonNegativeMs(initial.updatedAt);
+  const safeReminder =
+    initial.reminderTime === null || initial.reminderTime === undefined
+      ? null
+      : clampNonNegativeMs(initial.reminderTime);
+  const safeImportedAt =
+    initial.importedAt !== undefined ? clampNonNegativeMs(initial.importedAt) : null;
+  const safeLastSyncedAt =
+    initial.lastSyncedAt !== undefined ? clampNonNegativeMs(initial.lastSyncedAt) : null;
+
   return {
     userId: uid,
     sourcePlatform: initial.sourcePlatform || 'web',
-    title: String(initial.title || '').slice(0, 5000),
-    content: String(initial.content || '').slice(0, 200000),
-    color: normalizeHexColor(initial.color).slice(0, 32),
+    title: truncateUtf8(String(initial.title || ''), 5000),
+    content: truncateUtf8(String(initial.content || ''), 200000),
+    color: truncateUtf8(normalizeHexColor(initial.color), 32),
     isPinned: isInTrash ? false : Boolean(initial.isPinned),
     pinned: isInTrash ? false : Boolean(initial.isPinned),
     isStarred,
@@ -1676,31 +1775,33 @@ export function buildCreateNotePayload(
     trashDeletedAt: isInTrash ? Timestamp.now() : null,
     labels: (initial.labels || []).map(String).filter(Boolean).slice(0, 50),
     checklist: (initial.checklist || []).slice(0, 500).map((c) => ({
-      id: String(c.id),
-      text: String(c.text || ''),
+      id: truncateUtf8(String(c.id), 128),
+      text: truncateUtf8(String(c.text || ''), 4000),
       isChecked: Boolean(c.isChecked),
     })),
     imageUris: (initial.imageUris || []).map(String).filter(Boolean).slice(0, 50),
     drawingUris: (initial.drawingUris || []).map(String).filter(Boolean).slice(0, 50),
     audioUris: (initial.audioUris || []).map(String).filter(Boolean).slice(0, 50),
-    reminderTime: initial.reminderTime ?? null,
+    reminderTime: safeReminder,
     ...(initial.importSource ? { importSource: initial.importSource } : {}),
     ...(initial.externalKeepId
-      ? { externalKeepId: String(initial.externalKeepId).slice(0, 512) }
+      ? { externalKeepId: truncateUtf8(String(initial.externalKeepId), 512) }
       : {}),
-    ...(initial.importedAt ? { importedAt: initial.importedAt } : {}),
-    ...(initial.lastSyncedAt ? { lastSyncedAt: initial.lastSyncedAt } : {}),
+    ...(safeImportedAt !== null ? { importedAt: safeImportedAt } : {}),
+    ...(safeLastSyncedAt !== null ? { lastSyncedAt: safeLastSyncedAt } : {}),
     ...(initial.importedFromEmail
-      ? { importedFromEmail: String(initial.importedFromEmail).slice(0, 320) }
+      ? { importedFromEmail: truncateUtf8(String(initial.importedFromEmail), 320) }
       : {}),
     ...(initial.importedMethod ? { importedMethod: initial.importedMethod } : {}),
+    createdAtMs: safeCreatedAtMs ?? Date.now(),
+    updatedAtMs: safeUpdatedAtMs ?? Date.now(),
     createdAt:
-      typeof initial.createdAt === 'number' && Number.isFinite(initial.createdAt)
-        ? Timestamp.fromMillis(initial.createdAt)
+      safeCreatedAtMs !== null
+        ? Timestamp.fromMillis(safeCreatedAtMs)
         : serverTimestamp(),
     updatedAt:
-      typeof initial.updatedAt === 'number' && Number.isFinite(initial.updatedAt)
-        ? Timestamp.fromMillis(initial.updatedAt)
+      safeUpdatedAtMs !== null
+        ? Timestamp.fromMillis(safeUpdatedAtMs)
         : serverTimestamp(),
   };
 }
@@ -1711,9 +1812,208 @@ export interface BatchUpsertNoteItem {
   data: Partial<Note>;
 }
 
+const SERVER_TIMESTAMP_SENTINEL = JSON.stringify(serverTimestamp());
+const DELETE_FIELD_SENTINEL = JSON.stringify(deleteField());
+
+function isServerTimestampSentinel(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  if ((val as any)?._methodName === 'serverTimestamp') return true;
+  try {
+    return JSON.stringify(val) === SERVER_TIMESTAMP_SENTINEL;
+  } catch {
+    return false;
+  }
+}
+
+function isDeleteFieldSentinel(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  if ((val as any)?._methodName === 'deleteField') return true;
+  try {
+    return JSON.stringify(val) === DELETE_FIELD_SENTINEL;
+  } catch {
+    return false;
+  }
+}
+
+export function encodeFirestoreRestValue(val: unknown): Record<string, any> {
+  if (val === null || val === undefined) {
+    return { nullValue: null };
+  }
+  if (typeof val === 'boolean') {
+    return { booleanValue: val };
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' };
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
+  }
+  if (typeof val === 'string') {
+    return { stringValue: val };
+  }
+  if (val instanceof Timestamp || (typeof (val as any)?.toMillis === 'function' && typeof (val as any)?.seconds === 'number')) {
+    const ms = typeof (val as any).toMillis === 'function'
+      ? (val as any).toMillis()
+      : Math.round((val as any).seconds * 1000 + Number((val as any).nanoseconds || 0) / 1e6);
+    return { timestampValue: new Date(Math.max(0, ms)).toISOString() };
+  }
+  if (Array.isArray(val)) {
+    return {
+      arrayValue: {
+        values: val.map((item) => encodeFirestoreRestValue(item)),
+      },
+    };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      fields[k] = encodeFirestoreRestValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+export function buildRestCommitWrites(params: {
+  projectId: string;
+  databaseId: string;
+  uid: string;
+  items: BatchUpsertNoteItem[];
+  stripCreatedAt?: boolean;
+}): Array<Record<string, any>> {
+  const { projectId, databaseId, uid, items, stripCreatedAt = false } = params;
+  return items.map((entry) => {
+    const rawPayload =
+      entry.mode === 'create'
+        ? buildCreateNotePayload(uid, { ...entry.data, id: entry.id })
+        : sanitizeNotePayload(uid, entry.data);
+    const docName = `projects/${projectId}/databases/${databaseId}/documents/users/${uid}/notes/${entry.id}`;
+    const fields: Record<string, any> = {};
+    const fieldPaths: string[] = [];
+    const fieldTransforms: Array<Record<string, any>> = [];
+
+    for (const [key, value] of Object.entries(rawPayload)) {
+      if (value === undefined) continue;
+      if (stripCreatedAt && key === 'createdAt') continue;
+      if (isServerTimestampSentinel(value)) {
+        fieldTransforms.push({
+          fieldPath: key,
+          setToServerValue: 'REQUEST_TIME',
+        });
+        continue;
+      }
+      if (isDeleteFieldSentinel(value)) {
+        fieldPaths.push(key);
+        continue;
+      }
+      fields[key] = encodeFirestoreRestValue(value);
+      fieldPaths.push(key);
+    }
+
+    const write: Record<string, any> = {
+      update: {
+        name: docName,
+        fields,
+      },
+      updateMask: {
+        fieldPaths,
+      },
+    };
+    if (fieldTransforms.length > 0) {
+      write.updateTransforms = fieldTransforms;
+    }
+    return write;
+  });
+}
+
+async function commitUpsertBatchViaRest(
+  uid: string,
+  chunk: BatchUpsertNoteItem[],
+  dbKey: FirestoreDbKey,
+  timeoutMs: number,
+  stripCreatedAt = false
+): Promise<void> {
+  if (typeof fetch !== 'function' || !FIREBASE_PROJECT_ID) {
+    throw Object.assign(new Error('REST transport unavailable'), { code: 'unavailable' });
+  }
+  let token = await getFirebaseIdToken(false);
+  if (!token) {
+    token = await getFirebaseIdToken(true);
+  }
+  if (!token) {
+    throw Object.assign(new Error('Firebase auth token missing for REST commit'), { code: 'unauthenticated' });
+  }
+
+  const dbId = getDatabaseIdForKey(dbKey);
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_PROJECT_ID
+  )}/databases/${encodeURIComponent(dbId)}/documents:commit`;
+
+  const doCommit = async (bearerToken: string) => {
+    const writes = buildRestCommitWrites({
+      projectId: FIREBASE_PROJECT_ID,
+      databaseId: dbId,
+      uid,
+      items: chunk,
+      stripCreatedAt,
+    });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = setTimeout(() => controller?.abort(), Math.max(2_000, timeoutMs));
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        body: JSON.stringify({ writes }),
+        signal: controller?.signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const lower = errText.toLowerCase();
+        let code = 'unavailable';
+        if (res.status === 401) code = 'unauthenticated';
+        else if (res.status === 403) code = 'permission-denied';
+        else if (res.status === 404) code = 'not-found';
+        else if (res.status === 400) code = 'invalid-argument';
+        else if (res.status === 429) code = 'resource-exhausted';
+        else if (res.status === 504 || lower.includes('deadline')) code = 'deadline-exceeded';
+        throw Object.assign(new Error(`Firestore REST commit HTTP ${res.status}: ${errText.slice(0, 240)}`), {
+          code,
+          status: res.status,
+        });
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw Object.assign(new Error(`Firestore REST commit timed out after ${Math.round(timeoutMs / 1000)}s`), {
+          code: 'deadline-exceeded',
+          isTimeout: true,
+        });
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    await doCommit(token);
+  } catch (err: any) {
+    if (err?.code === 'unauthenticated' || err?.status === 401) {
+      const refreshed = await getFirebaseIdToken(true);
+      if (refreshed) {
+        await doCommit(refreshed);
+        return;
+      }
+    }
+    throw err;
+  }
+}
+
 /**
- * Bulk writes up to 400 notes per Firestore WriteBatch with hard timeout protection
- * and smart cached routing between androidDb and defaultDb.
+ * Bulk writes up to 10 notes per Firestore WriteBatch with hard timeout protection,
+ * REST `:commit` fallback when WebChannel stalls, and health-aware DB routing.
  */
 export async function batchUpsertNotesInFirestore(
   uid: string,
@@ -1721,11 +2021,22 @@ export async function batchUpsertNotesInFirestore(
   timeoutMs = 20_000
 ): Promise<void> {
   if (items.length === 0) return;
+  await ensureFirestoreDbHealthProbed(1_500);
   const path = `users/${uid}/notes`;
-  const MAX_OPS_PER_BATCH = 400;
+  const MAX_OPS_PER_BATCH = 10;
 
   for (let offset = 0; offset < items.length; offset += MAX_OPS_PER_BATCH) {
     const chunk = items.slice(offset, offset + MAX_OPS_PER_BATCH);
+
+    const recordCommitSuccess = (dbKey: FirestoreDbKey) => {
+      markFirestoreDbHealthy(dbKey);
+      preferredDbKey = dbKey;
+      for (const entry of chunk) {
+        const existing = noteDbTracker.get(entry.id) || new Set<FirestoreDbKey>();
+        existing.add(dbKey);
+        noteDbTracker.set(entry.id, existing);
+      }
+    };
 
     const commitToDb = async (
       targetDb: Firestore,
@@ -1750,19 +2061,43 @@ export async function batchUpsertNotesInFirestore(
         timeoutMs,
         `Firestore batch upsert (${chunk.length} notes)`
       );
-      markFirestoreDbHealthy(dbKey);
-      preferredDbKey = dbKey;
-      for (const entry of chunk) {
-        const existing = noteDbTracker.get(entry.id) || new Set<FirestoreDbKey>();
-        existing.add(dbKey);
-        noteDbTracker.set(entry.id, existing);
-      }
+      recordCommitSuccess(dbKey);
+    };
+
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    const isTransportFailure = (err: any) => {
+      const code = String(err?.code || '').toLowerCase();
+      return (
+        Boolean(err?.isTimeout) ||
+        code === 'deadline-exceeded' ||
+        code === 'unavailable' ||
+        String(err?.message || '').toLowerCase().includes('timed out')
+      );
     };
 
     const [primary, secondary] = getOrderedDbTargets();
     try {
       await commitToDb(primary.db, primary.key, false);
     } catch (primaryError: any) {
+      if (isOnline && isTransportFailure(primaryError) && typeof fetch === 'function') {
+        try {
+          await commitUpsertBatchViaRest(uid, chunk, primary.key, timeoutMs, false);
+          recordCommitSuccess(primary.key);
+          continue;
+        } catch (restErr: any) {
+          const restCode = String(restErr?.code || '').toLowerCase();
+          if (restCode === 'permission-denied') {
+            try {
+              await commitUpsertBatchViaRest(uid, chunk, primary.key, timeoutMs, true);
+              recordCommitSuccess(primary.key);
+              continue;
+            } catch {
+              // Fall through to SDK/secondary handling
+            }
+          }
+        }
+      }
+
       markDbHealthFromError(primary.key, primaryError, 'db');
       const code = String(primaryError?.code || '').toLowerCase();
       const msg = String(primaryError?.message || '').toLowerCase();
@@ -1782,11 +2117,9 @@ export async function batchUpsertNotesInFirestore(
         }
       }
       if (!recovered) {
-        const skipDeadAndroidSecondary =
-          secondary.key === 'android' &&
-          !hasConfiguredAndroidDb &&
-          getFirestoreDbHealth().android.status === 'unhealthy';
-        if (skipDeadAndroidSecondary) {
+        const skipDeadSecondary =
+          getFirestoreDbHealth()[secondary.key].status === 'unhealthy';
+        if (skipDeadSecondary) {
           handleFirestoreError(primaryError, OperationType.WRITE, path);
         }
         console.warn('[Firestore] Primary batch upsert failed, failing over to secondary DB:', {
@@ -1817,6 +2150,7 @@ export async function createNoteInFirestore(
   initial: Partial<Note> & { id?: string } = {},
   timeoutMs = 15_000
 ): Promise<string> {
+  await ensureFirestoreDbHealthProbed(1_500);
   const noteId = initial.id || safeRandomId();
   const path = `users/${uid}/notes/${noteId}`;
   const payload = buildCreateNotePayload(uid, { ...initial, id: noteId });
@@ -1839,12 +2173,35 @@ export async function createNoteInFirestore(
 
   const runCreate = async () => {
     const [primary, secondary] = getOrderedDbTargets();
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
     try {
       await tryCreateWithPayload(primary.db, primary.key, payload);
     } catch (primaryError: any) {
-      markDbHealthFromError(primary.key, primaryError, 'db');
       const code = String(primaryError?.code || '').toLowerCase();
       const msg = String(primaryError?.message || '').toLowerCase();
+      if (
+        isOnline &&
+        (Boolean(primaryError?.isTimeout) || code === 'deadline-exceeded' || code === 'unavailable' || msg.includes('timed out')) &&
+        typeof fetch === 'function'
+      ) {
+        try {
+          await commitUpsertBatchViaRest(
+            uid,
+            [{ id: noteId, mode: 'create', data: { ...initial, id: noteId } }],
+            primary.key,
+            timeoutMs,
+            false
+          );
+          markFirestoreDbHealthy(primary.key);
+          preferredDbKey = primary.key;
+          noteDbTracker.set(noteId, new Set([primary.key]));
+          return;
+        } catch {
+          // Fall through to standard retry/failover
+        }
+      }
+
+      markDbHealthFromError(primary.key, primaryError, 'db');
       if (
         code.includes('permission-denied') ||
         code.includes('unauthenticated') ||
@@ -1859,11 +2216,9 @@ export async function createNoteInFirestore(
         }
       }
 
-      const skipDeadAndroidSecondary =
-        secondary.key === 'android' &&
-        !hasConfiguredAndroidDb &&
-        getFirestoreDbHealth().android.status === 'unhealthy';
-      if (skipDeadAndroidSecondary) {
+      const skipDeadSecondary =
+        getFirestoreDbHealth()[secondary.key].status === 'unhealthy';
+      if (skipDeadSecondary) {
         handleFirestoreError(primaryError, OperationType.CREATE, path);
       }
 
@@ -2317,7 +2672,7 @@ export async function deleteNoteForeverInFirestore(
   let succeeded = false;
 
   await Promise.all(
-    [androidDb, defaultDb].map(async (targetDb) => {
+    getHealthyDbTargets().map(async ({ db: targetDb }) => {
       try {
         const batch = writeBatch(targetDb);
         batch.delete(doc(targetDb, 'users', uid, 'notes', noteId));
@@ -3437,7 +3792,7 @@ export async function renameLabelAcrossNotesInFirestore(
   newName: string
 ): Promise<void> {
   const path = `users/${uid}/notes`;
-  for (const targetDb of [androidDb, defaultDb]) {
+  for (const { db: targetDb } of getHealthyDbTargets()) {
     try {
       const snap = await getDocs(collection(targetDb, 'users', uid, 'notes'));
       const batch = writeBatch(targetDb);
@@ -3474,7 +3829,7 @@ export async function removeLabelFromNotesInFirestore(
   labelName: string
 ): Promise<void> {
   const path = `users/${uid}/notes`;
-  for (const targetDb of [androidDb, defaultDb]) {
+  for (const { db: targetDb } of getHealthyDbTargets()) {
     try {
       const snap = await getDocs(collection(targetDb, 'users', uid, 'notes'));
       const batch = writeBatch(targetDb);
@@ -3511,7 +3866,7 @@ export async function addLabelToNotesInFirestore(
   if (noteIds.length === 0 || !labelName.trim()) return;
   const path = `users/${uid}/notes`;
   try {
-    for (const targetDb of [androidDb, defaultDb]) {
+    for (const { db: targetDb } of getHealthyDbTargets()) {
       const batch = writeBatch(targetDb);
       for (const id of noteIds) {
         batch.update(doc(targetDb, 'users', uid, 'notes', id), {

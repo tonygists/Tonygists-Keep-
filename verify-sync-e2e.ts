@@ -4,13 +4,16 @@ import {
   batchRestoreFromTrashInFirestore,
   batchTrashNotesInFirestore,
   buildCreateNotePayload,
+  buildRestCommitWrites,
   clearTombstonesForNotesInFirestore,
   computeSafeKeepTombstoneDocId,
+  encodeFirestoreRestValue,
   formatBulkFirestoreError,
   getPreferredFirestoreDbKey,
   mergeSyncedNotesSnapshot,
   parseDocToNote,
   setPreferredFirestoreDbKey,
+  truncateUtf8,
   type BulkNoteOperationProgress,
 } from './src/lib/firestoreNotes';
 import {
@@ -43,18 +46,27 @@ import {
   type StorageAdapter,
 } from './src/lib/offlineSyncQueue';
 import {
+  cancelBackgroundKeepImport,
+  classifyKeepImportError,
   clearFailedKeepAttachments,
   computeDeterministicKeepAttachmentId,
   computeKeepImportPreviewStats,
   deleteImportedKeepNotes,
   formatKeepAttachmentErrorMessage,
+  getBackgroundKeepImportSnapshot,
+  hydrateBackgroundKeepImportForUser,
   importParsedKeepNotes,
+  isSupportedMediaMime,
   loadFailedKeepAttachments,
   loadKeepImportCheckpoint,
   parseGoogleKeepTakeoutFiles,
+  resetBackgroundKeepImportForTests,
+  resumeBackgroundKeepImport,
   retryFailedKeepAttachments,
+  retryFailedNotesInBackgroundImport,
   saveKeepImportCheckpoint,
   setKeepRepairStorageAdapter,
+  startBackgroundKeepImport,
   upsertFailedKeepAttachment,
   type ParsedKeepNote,
 } from './src/lib/googleKeepImport';
@@ -2565,7 +2577,368 @@ async function runAllTests() {
   )!;
   assert.equal(photoNote.imageUris.length, 1);
 
-  console.log('PASS: All 29 universal multi-account bidirectional sync, tombstone suppression, conflict resolution, 150-note & 120-note restoration, Part A 7-step Takeout lifecycle, attachment retry/repair, bulk Trash/Restore, 124-note & 4-note Keep delete with dead DB failover, verification read-back, timeout promotion/attachment settlement, honest preview/recovery, DB health, and nested Takeout parsing tests passed!');
+  // ---------------------------------------------------------------------------
+  // SCENARIO 30: Fix 2% Import Stall — 120-Note Import with Transient Batch Failure,
+  // Accurate pendingCount/retryingCount During Phase 1B, and Zero Permanent Stall
+  // ---------------------------------------------------------------------------
+  const UID_NO_STALL = 'test_uid_no_stall_120';
+  const noStallStore = new Map<string, Note>();
+  const noStallNotes: ParsedKeepNote[] = Array.from({ length: 120 }, (_, i) => ({
+    externalKeepId: `stall_fix_${i + 1}`,
+    title: `Stall Fix Note ${i + 1}`,
+    content: i === 0 ? 'A'.repeat(24_000) : `Body for note ${i + 1}`,
+    checklist: [],
+    labels: ['Work'],
+    color: '#FFFFFF',
+    isPinned: false,
+    isArchived: false,
+    isInTrash: false,
+    createdAt: 1721000000000 + i * 1000,
+    updatedAt: 1721000000000 + i * 1000,
+    method: 'google_takeout',
+    attachments: [],
+  }));
+
+  let sawPositivePendingRetry = false;
+  let sawActiveRetrying = false;
+  let failedFirstChunkOnce = false;
+  const noStallRes = await importParsedKeepNotes({
+    uid: UID_NO_STALL,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: noStallNotes,
+    existingNotes: [],
+    respectDeletedTombstones: false,
+    batchSize: 10,
+    timeouts: { retryBaseDelayMs: 5 },
+    onProgress: (p) => {
+      if (p.pendingCount > 0) sawPositivePendingRetry = true;
+      if (p.retryingCount > 0) sawActiveRetrying = true;
+    },
+    adapters: {
+      persistBatch: async (u, items) => {
+        if (!failedFirstChunkOnce && items.some((it) => it.data.externalKeepId === 'stall_fix_1')) {
+          failedFirstChunkOnce = true;
+          const err: any = new Error('DEADLINE_EXCEEDED: batch timed out');
+          err.code = 'deadline-exceeded';
+          throw err;
+        }
+        for (const it of items) {
+          noStallStore.set(
+            it.id,
+            parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false)
+          );
+        }
+      },
+      verifyPersistedNotes: async (_u, ids) => ({
+        verifiedIds: new Set(ids.filter((id) => noStallStore.has(id))),
+        missingIds: ids.filter((id) => !noStallStore.has(id)),
+      }),
+    },
+  });
+  assert.equal(noStallRes.importedCount, 120, 'All 120 notes must complete after Phase 1B retry');
+  assert.equal(noStallRes.failedCount, 0);
+  assert.equal(noStallStore.size, 120);
+  assert.ok(sawPositivePendingRetry, 'pendingCount must become > 0 when notes are queued for Phase 1B retry');
+  assert.ok(sawActiveRetrying, 'retryingCount must become > 0 while Phase 1B retries execute');
+
+  // ---------------------------------------------------------------------------
+  // SCENARIO 31: Error Classification & Structured FailedNoteDiagnosticRecord
+  // ---------------------------------------------------------------------------
+  const permErr = Object.assign(new Error('Document exceeds maximum size'), { code: 'invalid-argument' });
+  const permClass = classifyKeepImportError(permErr);
+  assert.equal(permClass.canRetry, false, 'invalid-argument must be classified non-retryable');
+  assert.equal(permClass.errorCode, 'invalid-argument');
+
+  const transErr = Object.assign(new Error('Network unavailable'), { code: 'unavailable' });
+  const transClass = classifyKeepImportError(transErr);
+  assert.equal(transClass.canRetry, true, 'unavailable must be classified retryable');
+  assert.equal(transClass.errorCode, 'unavailable');
+
+  let nonRetryableCalls = 0;
+  const diagNotes: ParsedKeepNote[] = [
+    {
+      externalKeepId: 'diag_bad_1',
+      title: 'Oversized Bad Note',
+      content: 'Bad payload',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1722000000000,
+      updatedAt: 1722000000000,
+      method: 'google_takeout',
+      attachments: [],
+    },
+    {
+      externalKeepId: 'diag_good_2',
+      title: 'Good Companion Note',
+      content: 'Saves cleanly',
+      checklist: [],
+      labels: [],
+      color: '#FFFFFF',
+      isPinned: false,
+      isArchived: false,
+      isInTrash: false,
+      createdAt: 1722000001000,
+      updatedAt: 1722000001000,
+      method: 'google_takeout',
+      attachments: [],
+    },
+  ];
+  const diagStore = new Map<string, Note>();
+  const diagRes = await importParsedKeepNotes({
+    uid: UID_NO_STALL,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: diagNotes,
+    existingNotes: [],
+    respectDeletedTombstones: false,
+    batchSize: 10,
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (u, items) => {
+        if (items.some((it) => it.data.externalKeepId === 'diag_bad_1')) {
+          if (items.length === 1) nonRetryableCalls++;
+          const err: any = new Error('Invalid field payload');
+          err.code = 'invalid-argument';
+          throw err;
+        }
+        for (const it of items) {
+          diagStore.set(
+            it.id,
+            parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false)
+          );
+        }
+      },
+    },
+  });
+  assert.equal(diagRes.importedCount, 1);
+  assert.equal(diagRes.failedCount, 1);
+  assert.equal(nonRetryableCalls, 1, 'Non-retryable permanent error must not waste retries');
+  assert.equal(diagRes.failedNoteRecords.length, 1);
+  assert.equal(diagRes.failedNoteRecords[0].externalKeepId, 'diag_bad_1');
+  assert.equal(diagRes.failedNoteRecords[0].errorCode, 'invalid-argument');
+  assert.equal(diagRes.failedNoteRecords[0].canRetry, false);
+
+  // ---------------------------------------------------------------------------
+  // SCENARIO 32: Durable Background Runner Interrupt -> Resume -> Manual Retry
+  // ---------------------------------------------------------------------------
+  resetBackgroundKeepImportForTests();
+  const UID_BG = 'test_uid_bg_runner';
+  const bgStore = new Map<string, Note>();
+  const bgNotes: ParsedKeepNote[] = Array.from({ length: 15 }, (_, i) => ({
+    externalKeepId: `bg_note_${i + 1}`,
+    title: `BG Note ${i + 1}`,
+    content: `Background resilient note ${i + 1}`,
+    checklist: [],
+    labels: [],
+    color: '#FFFFFF',
+    isPinned: false,
+    isArchived: false,
+    isInTrash: false,
+    createdAt: 1723000000000 + i * 1000,
+    updatedAt: 1723000000000 + i * 1000,
+    method: 'google_takeout',
+    attachments: [],
+  }));
+
+  let bgBatchNum = 0;
+  let failBgNote7 = true;
+  const firstBgRes = await startBackgroundKeepImport({
+    uid: UID_BG,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: bgNotes,
+    existingNotes: [],
+    recoverDeleted: true,
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (u, items) => {
+        bgBatchNum++;
+        if (bgBatchNum === 2) {
+          await new Promise((r) => setTimeout(r, 15));
+          cancelBackgroundKeepImport();
+          const err: any = new Error('Cancelled mid-run');
+          err.name = 'AbortError';
+          throw err;
+        }
+        for (const it of items) {
+          bgStore.set(
+            it.id,
+            parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false)
+          );
+        }
+      },
+      verifyPersistedNotes: async (_u, ids) => ({
+        verifiedIds: new Set(ids.filter((id) => bgStore.has(id))),
+        missingIds: ids.filter((id) => !bgStore.has(id)),
+      }),
+    },
+  });
+  assert.ok(firstBgRes?.interrupted, 'First run should report interrupted after cancellation');
+  assert.ok(bgStore.size >= 1 && bgStore.size < 15, 'Partial progress saved before interrupt');
+
+  const hydratedJob = await hydrateBackgroundKeepImportForUser(UID_BG);
+  assert.ok(hydratedJob, 'Hydrate should recover incomplete job');
+  assert.equal(getBackgroundKeepImportSnapshot().resumableHasParsedNotes, true);
+
+  const resumedBgRes = await resumeBackgroundKeepImport({
+    uid: UID_BG,
+    userEmail: 'tonygiststv@gmail.com',
+    existingNotes: Array.from(bgStore.values()),
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (u, items) => {
+        if (failBgNote7 && items.some((it) => it.data.externalKeepId === 'bg_note_14')) {
+          const err: any = new Error('Transient hiccup on #14');
+          err.code = 'unavailable';
+          throw err;
+        }
+        for (const it of items) {
+          bgStore.set(
+            it.id,
+            parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false)
+          );
+        }
+      },
+      verifyPersistedNotes: async (_u, ids) => ({
+        verifiedIds: new Set(ids.filter((id) => bgStore.has(id))),
+        missingIds: ids.filter((id) => !bgStore.has(id)),
+      }),
+    },
+  });
+  assert.ok(resumedBgRes);
+  assert.equal(bgStore.size, 14, 'Resume must complete remaining non-failing notes with zero duplicates');
+  assert.equal(resumedBgRes.failedNoteRecords.length, 1);
+
+  failBgNote7 = false;
+  const manualRetryRes = await retryFailedNotesInBackgroundImport({
+    uid: UID_BG,
+    userEmail: 'tonygiststv@gmail.com',
+    existingNotes: Array.from(bgStore.values()),
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (u, items) => {
+        for (const it of items) {
+          bgStore.set(
+            it.id,
+            parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false)
+          );
+        }
+      },
+      verifyPersistedNotes: async (_u, ids) => ({
+        verifiedIds: new Set(ids.filter((id) => bgStore.has(id))),
+        missingIds: ids.filter((id) => !bgStore.has(id)),
+      }),
+    },
+  });
+  assert.ok(manualRetryRes);
+  assert.equal(bgStore.size, 15, 'Manual retry recovers remaining failed note cleanly');
+  resetBackgroundKeepImportForTests();
+
+  // ---------------------------------------------------------------------------
+  // SCENARIO 33: Drawing & SVG Attachment Detection + drawingUris Routing
+  // ---------------------------------------------------------------------------
+  assert.equal(isSupportedMediaMime('image/svg+xml', 'sketch.svg'), 'drawing');
+  assert.equal(isSupportedMediaMime('image/png', 'keep_drawing_1.png'), 'drawing');
+  assert.equal(isSupportedMediaMime('image/jpeg', 'photo.jpg'), 'image');
+  assert.equal(isSupportedMediaMime('audio/3gpp', 'voice.3gp'), 'audio');
+
+  const drawingStore = new Map<string, Note>();
+  const drawingNote: ParsedKeepNote = {
+    externalKeepId: 'drawing_keep_1',
+    title: 'Drawing Note',
+    content: '',
+    checklist: [],
+    labels: [],
+    color: '#FFFFFF',
+    isPinned: false,
+    isArchived: false,
+    isInTrash: false,
+    createdAt: 1724000000000,
+    updatedAt: 1724000000000,
+    method: 'google_takeout',
+    attachments: [
+      {
+        kind: 'drawing',
+        filename: 'keep_sketch.svg',
+        mimeType: 'image/svg+xml',
+        loadBlob: async () => new Blob(['<svg></svg>'], { type: 'image/svg+xml' }),
+      },
+    ],
+  };
+  const drawingImportRes = await importParsedKeepNotes({
+    uid: UID_NO_STALL,
+    userEmail: 'tonygiststv@gmail.com',
+    parsedNotes: [drawingNote],
+    existingNotes: [],
+    respectDeletedTombstones: false,
+    timeouts: { retryBaseDelayMs: 5 },
+    adapters: {
+      persistBatch: async (u, items) => {
+        for (const it of items) {
+          drawingStore.set(
+            it.id,
+            parseDocToNote(it.id, buildCreateNotePayload(u, { ...it.data, id: it.id }) as any, false)
+          );
+        }
+      },
+      uploadAttachment: async ({ attachment, attachmentId }) => ({
+        kind: attachment.kind,
+        url: `https://cdn.example.com/${attachmentId}/${attachment.filename}`,
+      }),
+      appendNoteAttachments: async (_u, noteId, addition) => {
+        const cur = drawingStore.get(noteId)!;
+        cur.drawingUris = mergeUniqueMediaUrls(cur.drawingUris, addition.drawingUris);
+        cur.imageUris = mergeUniqueMediaUrls(cur.imageUris, addition.imageUris);
+        return {
+          imageUris: cur.imageUris,
+          drawingUris: cur.drawingUris,
+          audioUris: cur.audioUris,
+        };
+      },
+    },
+  });
+  await drawingImportRes.attachmentsPromise;
+  const savedDrawingNote = Array.from(drawingStore.values())[0];
+  assert.equal(savedDrawingNote.drawingUris.length, 1, 'Drawing SVG must route to drawingUris');
+  assert.equal(savedDrawingNote.imageUris.length, 0);
+
+  // ---------------------------------------------------------------------------
+  // SCENARIO 34: UTF-8 Truncation, Negative Timestamp Clamping & REST Commit Writes
+  // ---------------------------------------------------------------------------
+  const emojiTitle = '📝'.repeat(200);
+  const truncatedEmoji = truncateUtf8(emojiTitle, 100);
+  assert.ok(Buffer.byteLength(truncatedEmoji, 'utf8') <= 100, 'truncateUtf8 must enforce byte budget');
+
+  const clampedPayload = buildCreateNotePayload('uid_rest_test', {
+    id: 'rest_note_1',
+    title: emojiTitle,
+    content: 'Hello',
+    createdAt: -500,
+    updatedAt: -10,
+  });
+  assert.ok(clampedPayload.createdAtMs >= 0, 'Negative timestamps must clamp to >= 0');
+  assert.ok(clampedPayload.updatedAtMs >= 0);
+
+  const encodedVal = encodeFirestoreRestValue({ ok: true, count: 3, list: ['a'] });
+  assert.equal(encodedVal.mapValue.fields.ok.booleanValue, true);
+  assert.equal(encodedVal.mapValue.fields.count.integerValue, '3');
+
+  const restWrites = buildRestCommitWrites({
+    projectId: 'proj-1',
+    databaseId: 'db-1',
+    uid: 'uid_rest_test',
+    items: [{ mode: 'create', id: 'rest_note_1', data: clampedPayload as unknown as Partial<Note> }],
+  });
+  assert.equal(restWrites.length, 1);
+  assert.equal(
+    restWrites[0].update.name,
+    'projects/proj-1/databases/db-1/documents/users/uid_rest_test/notes/rest_note_1'
+  );
+  assert.ok(restWrites[0].updateMask.fieldPaths.includes('createdAtMs'));
+
+  console.log('PASS: All 34 universal multi-account bidirectional sync, 2%-stall fix, error classification, Phase 1B counters, background resume/retry, drawing attachments, REST commit encoding, tombstone suppression, and conflict resolution tests passed!');
 }
 
 runAllTests()

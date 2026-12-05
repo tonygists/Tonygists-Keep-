@@ -76,9 +76,7 @@ const ALLOWED_NOTE_KEYS = new Set([
   'updatedAt',
 ]);
 
-const MUTABLE_NOTE_KEYS = new Set(
-  Array.from(ALLOWED_NOTE_KEYS).filter((k) => k !== 'createdAt')
-);
+const MUTABLE_NOTE_KEYS = new Set(ALLOWED_NOTE_KEYS);
 
 function isValidId(id: string): boolean {
   return typeof id === 'string' && id.length >= 1 && id.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(id);
@@ -514,6 +512,47 @@ export function runSecurityRulesTestSuite(): void {
         imageUris: ['https://cdn.example.com/17be1032a00.bd8e3652ff967ab2.jpg'],
         lastSyncedAt: 1700000100000,
         sourcePlatform: 'web',
+        updatedAt: 1700000100000,
+      },
+    })
+  );
+  assertAllowed(
+    'Legit verified owner initializes missing/null createdAt and sets createdAtMs on update',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/gkeep_null_created',
+      op: 'update',
+      auth: userA,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'Legacy note without createdAt',
+        createdAt: null,
+        updatedAt: 1700000000000,
+      },
+      incoming: {
+        userId: 'userA_google_uid',
+        title: 'Legacy note without createdAt',
+        createdAt: 1700000000000,
+        createdAtMs: 1700000000000,
+        updatedAt: 1700000100000,
+      },
+    })
+  );
+  assertAllowed(
+    'Legit verified owner updates createdAtMs alongside content on existing note',
+    evaluateRule({
+      path: '/users/userA_google_uid/notes/gkeep_existing_created_ms',
+      op: 'update',
+      auth: userA,
+      existing: {
+        userId: 'userA_google_uid',
+        title: 'Original Keep Note',
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+      incoming: {
+        userId: 'userA_google_uid',
+        title: 'Updated Keep Note',
+        createdAtMs: 1700000000000,
         updatedAt: 1700000100000,
       },
     })

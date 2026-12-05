@@ -307,7 +307,7 @@ export interface KeepAttachmentProgressItem {
   externalKeepId: string;
   noteTitle: string;
   filename: string;
-  kind: 'image' | 'audio';
+  kind: 'image' | 'drawing' | 'audio';
   mimeType: string;
   status: KeepAttachmentStatus;
   attempts: number;
@@ -324,13 +324,64 @@ export interface FailedKeepAttachmentRepairRecord {
   externalKeepId: string;
   noteTitle: string;
   filename: string;
-  kind: 'image' | 'audio';
+  kind: 'image' | 'drawing' | 'audio';
   mimeType: string;
   apiAttachmentName?: string;
   uploadedUrl?: string;
   hasCachedPayload?: boolean;
   attempts: number;
   lastError: string;
+  updatedAt: number;
+}
+
+export interface FailedNoteDiagnosticRecord {
+  id: string;
+  jobId: string;
+  noteId: string;
+  externalKeepId: string;
+  noteTitle: string;
+  reason: string;
+  errorCode: string;
+  errorResponse: string;
+  attemptCount: number;
+  canRetry: boolean;
+  resolved?: boolean;
+  lastAttemptedAt: number;
+  accountEmail?: string;
+  uid?: string;
+}
+
+export type KeepImportJobStatus =
+  | 'running'
+  | 'paused_offline'
+  | 'interrupted'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export interface KeepImportJobRecord {
+  id: string;
+  userId: string;
+  source: string;
+  method: 'google_keep_api' | 'google_takeout';
+  accountEmail: string;
+  filename: string;
+  reimportMode: 'skip_existing' | 'update_imported';
+  status: KeepImportJobStatus;
+  totalDiscovered: number;
+  totalEligible: number;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  attachmentsTotal: number;
+  attachmentsCompleted: number;
+  attachmentsFailed: number;
+  processedKeepIds: string[];
+  failedRecords: FailedNoteDiagnosticRecord[];
+  lastError?: string;
+  createdAt: number;
   updatedAt: number;
 }
 

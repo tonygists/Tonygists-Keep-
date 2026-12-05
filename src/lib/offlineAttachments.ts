@@ -9,7 +9,7 @@ export interface KeepRepairPayloadRecord {
   id: string;
   uid: string;
   noteId: string;
-  kind: 'image' | 'audio';
+  kind: 'image' | 'drawing' | 'audio';
   filename: string;
   mimeType: string;
   base64Data: string;

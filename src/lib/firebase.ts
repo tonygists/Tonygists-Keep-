@@ -35,11 +35,17 @@ export interface FirestoreDbHealth {
   checkedAt: number;
 }
 
+export const FIREBASE_PROJECT_ID: string = String((firebaseConfig as any).projectId || '');
+
 export const ANDROID_FIRESTORE_DB_ID =
   (firebaseConfig as any).firestoreDatabaseId ||
   'ai-studio-android-keep-88f411c5-3b2b-4137-98b5-d4096028e306';
 
 export const hasConfiguredAndroidDb = Boolean((firebaseConfig as any).firestoreDatabaseId);
+
+export function getDatabaseIdForKey(key: FirestoreDbKey): string {
+  return key === 'android' ? ANDROID_FIRESTORE_DB_ID : '(default)';
+}
 
 const dbHealth: Record<FirestoreDbKey, FirestoreDbHealth> = {
   android: { status: 'unknown', checkedAt: 0 },
@@ -64,6 +70,7 @@ export function getFirestoreDbHealth(): Record<FirestoreDbKey, FirestoreDbHealth
 export function resetFirestoreDbHealth(): void {
   dbHealth.android = { status: 'unknown', checkedAt: 0 };
   dbHealth.default = { status: 'unknown', checkedAt: 0 };
+  inFlightHealthProbe = null;
 }
 
 function initFirestoreDb(databaseId?: string): Firestore {
@@ -88,15 +95,17 @@ export const androidDb = initFirestoreDb(ANDROID_FIRESTORE_DB_ID);
 export const defaultDb = initFirestoreDb(undefined);
 export const db = androidDb;
 
-// Validate Firestore connectivity on boot (non-blocking) and record DB health for fast failover
-async function testFirestoreConnection() {
-  const probeTarget = async (key: FirestoreDbKey, targetDb: Firestore) => {
+let inFlightHealthProbe: Promise<Record<FirestoreDbKey, FirestoreDbHealth>> | null = null;
+
+async function probeTargetViaRest(key: FirestoreDbKey, timeoutMs: number): Promise<void> {
+  const dbId = getDatabaseIdForKey(key);
+  if (typeof fetch !== 'function' || !FIREBASE_PROJECT_ID) {
+    const targetDb = key === 'android' ? androidDb : defaultDb;
     try {
       await getDocFromServer(doc(targetDb, 'test', 'connection'));
       markFirestoreDbHealthy(key);
     } catch (err: any) {
       const code = String(err?.code || '').toLowerCase();
-      // permission-denied proves the Firestore database endpoint exists and enforced security rules
       if (code === 'permission-denied' || code === 'unauthenticated') {
         markFirestoreDbHealthy(key);
       } else if (
@@ -109,20 +118,89 @@ async function testFirestoreConnection() {
         markFirestoreDbUnhealthy(key, code);
       }
     }
-  };
+    return;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = setTimeout(() => {
+    controller?.abort();
+  }, Math.max(400, timeoutMs));
 
   try {
-    await Promise.allSettled([
-      probeTarget('android', androidDb),
-      probeTarget('default', defaultDb),
-    ]);
-    console.info('[Firestore] Connectivity probe:', getFirestoreDbHealth());
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(dbId)}/documents/test/connection`;
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller?.signal,
+    });
+    if (res.status === 200 || res.status === 401 || res.status === 403) {
+      markFirestoreDbHealthy(key);
+      return;
+    }
+    if (res.status === 404) {
+      const text = await res.text().catch(() => '');
+      const lower = text.toLowerCase();
+      // Non-existent Firestore database returns 404 mentioning "database" / "does not exist"
+      if (lower.includes('database') || !lower.includes('document')) {
+        markFirestoreDbUnhealthy(key, 'not-found');
+      } else {
+        markFirestoreDbHealthy(key);
+      }
+      return;
+    }
+    if (res.status >= 500) {
+      markFirestoreDbUnhealthy(key, 'unavailable');
+    }
   } catch {
-    // Non-blocking connectivity check
+    // Do not poison database health on transient offline abort
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+/**
+ * Performs a fast REST connectivity check against both Firestore databases so dead/404
+ * databases (such as an unprovisioned "(default)" database) are skipped immediately.
+ */
+export async function ensureFirestoreDbHealthProbed(
+  timeoutMs = 2_000
+): Promise<Record<FirestoreDbKey, FirestoreDbHealth>> {
+  const now = Date.now();
+  const current = getFirestoreDbHealth();
+  const bothKnownFresh =
+    current.android.status !== 'unknown' &&
+    current.default.status !== 'unknown' &&
+    now - Math.min(current.android.checkedAt, current.default.checkedAt) < 60_000;
+  if (bothKnownFresh) {
+    return current;
+  }
+  if (inFlightHealthProbe) {
+    return inFlightHealthProbe;
+  }
+
+  inFlightHealthProbe = Promise.allSettled([
+    probeTargetViaRest('android', timeoutMs),
+    probeTargetViaRest('default', timeoutMs),
+  ])
+    .then(() => {
+      const snapshot = getFirestoreDbHealth();
+      console.info('[Firestore] Connectivity probe:', snapshot);
+      return snapshot;
+    })
+    .finally(() => {
+      inFlightHealthProbe = null;
+    });
+
+  return inFlightHealthProbe;
+}
+
 if (typeof window !== 'undefined') {
-  testFirestoreConnection();
+  ensureFirestoreDbHealthProbed(2_000).catch(() => {});
 }
 
 export enum OperationType {

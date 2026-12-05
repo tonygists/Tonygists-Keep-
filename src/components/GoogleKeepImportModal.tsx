@@ -26,24 +26,28 @@ import { api } from '../lib/api';
 import { normalizeHexColor } from '../lib/colors';
 import {
   authorizeGoogleKeepForUser,
+  cancelBackgroundKeepAttachments,
+  cancelBackgroundKeepImport,
   computeKeepImportPreviewStats,
   deleteImportedKeepNotes,
+  dismissBackgroundKeepImportJob,
   fetchAllGoogleKeepApiNotes,
+  getBackgroundKeepImportSnapshot,
   getCachedGoogleKeepAuth,
-  importParsedKeepNotes,
+  hydrateBackgroundKeepImportForUser,
   isConsumerGmailAddress,
   isKeepNotePreviouslyDeleted,
   loadFailedKeepAttachments,
-  loadKeepImportCheckpoint,
   parseGoogleKeepTakeoutFiles,
+  resumeBackgroundKeepImport,
   retryFailedKeepAttachments,
+  retryFailedNotesInBackgroundImport,
   revokeAndDisconnectGoogleKeep,
-  saveKeepImportCheckpoint,
+  startBackgroundKeepImport,
+  subscribeBackgroundKeepImport,
+  type BackgroundKeepImportState,
   type GoogleKeepAuthResult,
-  type KeepBackgroundAttachmentsResult,
   type KeepBackgroundAttachmentsStatus,
-  type KeepImportProgress,
-  type KeepImportResult,
   type ParsedKeepNote,
 } from '../lib/googleKeepImport';
 import type {
@@ -52,8 +56,8 @@ import type {
 } from '../lib/firestoreNotes';
 import type {
   FailedKeepAttachmentRepairRecord,
+  FailedNoteDiagnosticRecord,
   ImportHistoryRecord,
-  KeepAttachmentProgressItem,
   NavSection,
   Note,
 } from '../types';
@@ -66,6 +70,7 @@ interface GoogleKeepImportModalProps {
     email: string;
     name: string;
   };
+  isAdmin?: boolean;
   notes: Note[];
   deletedKeepIds?: Set<string>;
   existingLabels: string[];
@@ -90,6 +95,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   isOpen,
   onClose,
   user,
+  isAdmin = false,
   notes,
   deletedKeepIds,
   existingLabels,
@@ -132,25 +138,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [parseError, setParseError] = useState<string | null>(null);
   const [selectedTakeoutLabel, setSelectedTakeoutLabel] = useState<string | null>(null);
 
-  // Import execution progress & result
+  // Module-level durable background runner subscription
+  const [bgState, setBgState] = useState<BackgroundKeepImportState>(() =>
+    getBackgroundKeepImportSnapshot()
+  );
   const [recoverDeleted, setRecoverDeleted] = useState(true);
-  const [confirmRestoreDeleted, setConfirmRestoreDeleted] = useState<{ count: number } | null>(null);
-  const [importing, setImporting] = useState(false);
-  const [importProgress, setImportProgress] = useState<KeepImportProgress | null>(null);
-  const [importResult, setImportResult] = useState<KeepImportResult | null>(null);
-  const [sessionBaseline, setSessionBaseline] = useState<{
-    total: number;
-    newCount: number;
-    modifiedCount?: number;
-    previouslyDeletedCount: number;
-    duplicates: number;
-    invalidOrEmpty: number;
-    checklists: number;
-    attachments: number;
-  } | null>(null);
-  const [backgroundAttachmentStatus, setBackgroundAttachmentStatus] =
-    useState<KeepBackgroundAttachmentsStatus | null>(null);
-  const [attachmentItems, setAttachmentItems] = useState<KeepAttachmentProgressItem[]>([]);
   const [failedRepairRecords, setFailedRepairRecords] = useState<
     FailedKeepAttachmentRepairRecord[]
   >(() => loadFailedKeepAttachments(user.uid));
@@ -158,7 +150,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [repairStatus, setRepairStatus] = useState<KeepBackgroundAttachmentsStatus | null>(null);
   const [showFailedRepairDetails, setShowFailedRepairDetails] = useState(false);
   const [showImportDetails, setShowImportDetails] = useState(false);
-  const [checkpointDismissed, setCheckpointDismissed] = useState(false);
+  const [showAdminDiagnostics, setShowAdminDiagnostics] = useState(false);
+  const [adminDiagnostics, setAdminDiagnostics] = useState<FailedNoteDiagnosticRecord[]>([]);
+  const [loadingAdminDiagnostics, setLoadingAdminDiagnostics] = useState(false);
 
   // Persistent import history
   const [history, setHistory] = useState<ImportHistoryRecord[]>([]);
@@ -173,13 +167,53 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [locallyDeletedIds, setLocallyDeletedIds] = useState<Set<string>>(new Set());
   const [deleteBanner, setDeleteBanner] = useState<string | null>(null);
+  const [confirmRestoreDeleted, setConfirmRestoreDeleted] = useState<{ count: number } | null>(
+    null
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const importAbortRef = useRef<AbortController | null>(null);
-  const attachmentAbortRef = useRef<AbortController | null>(null);
+  const repairAbortRef = useRef<AbortController | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const deleteAbortRef = useRef<AbortController | null>(null);
-  const lastHistoryRecordIdRef = useRef<string | null>(null);
+  const lastBgHistorySeqRef = useRef<number>(bgState.historySeq);
+
+  useEffect(() => {
+    setBgState(getBackgroundKeepImportSnapshot());
+    const unsub = subscribeBackgroundKeepImport((next) => {
+      setBgState(next);
+    });
+    return unsub;
+  }, []);
+
+  const isBgForCurrentUser = bgState.uid === user.uid || (!bgState.uid && bgState.status === 'idle');
+  const importing = Boolean(isBgForCurrentUser && bgState.running);
+  const importProgress = isBgForCurrentUser ? bgState.progress : null;
+  const importResult = isBgForCurrentUser ? bgState.result : null;
+  const backgroundAttachmentStatus = isBgForCurrentUser ? bgState.backgroundAttachmentStatus : null;
+  const attachmentItems = isBgForCurrentUser ? bgState.attachmentItems : [];
+  const failedNoteRecords =
+    isBgForCurrentUser && bgState.failedNoteRecords.length > 0
+      ? bgState.failedNoteRecords
+      : importResult?.failedNoteRecords || [];
+  const resumableJob =
+    isBgForCurrentUser && bgState.resumableJob?.userId === user.uid
+      ? bgState.resumableJob
+      : null;
+
+  useEffect(() => {
+    if (bgState.historySeq !== lastBgHistorySeqRef.current) {
+      lastBgHistorySeqRef.current = bgState.historySeq;
+      setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
+      loadImportHistory();
+      onHistoryUpdated?.();
+      if (bgState.error) {
+        setParseError(bgState.error);
+      }
+      if ((bgState.result?.failedCount ?? 0) > 0 || bgState.failedNoteRecords.length > 0) {
+        setShowImportDetails(true);
+      }
+    }
+  }, [bgState.historySeq, bgState.error, bgState.result?.failedCount, bgState.failedNoteRecords.length, user.uid]);
 
   const importedNotes = useMemo(
     () =>
@@ -193,14 +227,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         .sort((a, b) => (b.importedAt || b.updatedAt) - (a.importedAt || a.updatedAt)),
     [notes, user.uid, locallyDeletedIds]
   );
-
-  const existingKeepIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const n of importedNotes) {
-      if (n.externalKeepId) set.add(n.externalKeepId);
-    }
-    return set;
-  }, [importedNotes]);
 
   const previewStats = useMemo(() => {
     if (!parsedNotes) return null;
@@ -216,7 +242,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     });
   }, [parsedNotes, notes, locallyDeletedIds, user.uid, deletedKeepIds]);
 
-  const displayPreviewStats = sessionBaseline || previewStats;
+  const displayPreviewStats =
+    (isBgForCurrentUser && (importing || importResult) ? bgState.sessionBaseline : null) ||
+    previewStats;
 
   const loadImportHistory = async () => {
     setLoadingHistory(true);
@@ -227,6 +255,19 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
       // Non-blocking
     } finally {
       setLoadingHistory(false);
+    }
+  };
+
+  const loadAdminDiagnostics = async () => {
+    if (!isAdmin) return;
+    setLoadingAdminDiagnostics(true);
+    try {
+      const res = await api.getAdminKeepDiagnostics();
+      setAdminDiagnostics(res.diagnostics || []);
+    } catch {
+      // Non-blocking
+    } finally {
+      setLoadingAdminDiagnostics(false);
     }
   };
 
@@ -241,11 +282,10 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setDeleteError(null);
     setLocallyDeletedIds(new Set());
     setRecoverDeleted(true);
-    setConfirmRestoreDeleted(null);
     setScopeError(null);
-    setCheckpointDismissed(false);
     setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
     loadImportHistory();
+    hydrateBackgroundKeepImportForUser(user.uid).catch(() => {});
 
     const cached = getCachedGoogleKeepAuth(user.uid);
     if (cached.accessToken && cached.email && !cached.isExpired) {
@@ -298,7 +338,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setAuthLoading(true);
     setParseError(null);
     setScopeError(null);
-    setImportResult(null);
     try {
       const res = await authorizeGoogleKeepForUser(user.email, {
         forceConsent: options?.forceConsent,
@@ -353,7 +392,8 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
   };
 
   const handleDisconnectGoogleKeep = async () => {
-    attachmentAbortRef.current?.abort();
+    cancelBackgroundKeepAttachments();
+    repairAbortRef.current?.abort();
     await revokeAndDisconnectGoogleKeep();
     setAccessToken(null);
     setConnectedEmail(null);
@@ -363,9 +403,6 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setScopeError(null);
     setAuthResult(null);
     setParsedNotes(null);
-    setSessionBaseline(null);
-    setImportResult(null);
-    setBackgroundAttachmentStatus(null);
     onShowToast('Google Keep access revoked and disconnected.');
   };
 
@@ -388,10 +425,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     setFetchingNotes(true);
     setFetchedCount(0);
     setParseError(null);
-    setImportResult(null);
-    setSessionBaseline(null);
     setRecoverDeleted(true);
-    setBackgroundAttachmentStatus(null);
     try {
       const list = await fetchAllGoogleKeepApiNotes(
         token,
@@ -440,10 +474,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     if (files.length === 0) return;
     setFetchingNotes(true);
     setParseError(null);
-    setImportResult(null);
-    setSessionBaseline(null);
     setRecoverDeleted(true);
-    setBackgroundAttachmentStatus(null);
     setSelectedTakeoutLabel(
       files.length === 1 ? files[0].name : `${files.length} files selected`
     );
@@ -469,297 +500,74 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     modeOverride?: 'skip_existing' | 'update_imported';
     recoverDeletedOverride?: boolean;
   }) => {
-    if (!parsedNotes || parsedNotes.length === 0 || importing) return;
+    if (importing) return;
+    if ((!parsedNotes || parsedNotes.length === 0) && runOpts?.skipCompletedExternalIds) {
+      await resumeBackgroundKeepImport({
+        uid: user.uid,
+        userEmail: user.email,
+        existingNotes: notes,
+        existingLabels,
+        deletedKeepIds,
+        onAddLabels,
+        onRegisterFallback,
+        onShowToast,
+      });
+      return;
+    }
+    if (!parsedNotes || parsedNotes.length === 0) return;
+
     const activeMode = runOpts?.modeOverride || reimportMode;
     const shouldRecoverDeleted = runOpts?.recoverDeletedOverride ?? recoverDeleted;
-    const controller = new AbortController();
-    const attController = new AbortController();
-    importAbortRef.current = controller;
-    attachmentAbortRef.current = attController;
-
-    // Freeze baseline preview counters so live Firestore onSnapshot updates never contradict session stats
-    if (previewStats) {
-      setSessionBaseline(previewStats);
-    }
-
-    setImporting(true);
     setParseError(null);
     setShowImportDetails(false);
-    setBackgroundAttachmentStatus(null);
-    setAttachmentItems([]);
-    lastHistoryRecordIdRef.current = null;
-    if (!runOpts?.onlyExternalIds) {
-      setImportResult(null);
-    }
 
-    const totalDiscovered = parsedNotes.length;
-    setImportProgress({
-      phase: 'preparing',
-      totalDiscovered,
-      alreadyImportedCount: 0,
-      previouslyDeletedCount: 0,
-      totalEligible: totalDiscovered,
-      completedEligible: 0,
-      remainingEligible: totalDiscovered,
-      pendingCount: 0,
-      retryingCount: 0,
-      stalledRecoveries: 0,
-      activeWorkers: 0,
-      current: 0,
-      total: totalDiscovered,
-      importedCount: 0,
-      restoredCount: 0,
-      updatedCount: 0,
-      skippedDuplicates: 0,
-      intraBatchSkipped: 0,
-      invalidSkipped: 0,
-      unrecoverableSkipped: 0,
-      failedCount: 0,
-      attachmentsTotal: 0,
-      attachmentsCompleted: 0,
-      attachmentsFailed: 0,
-      attachmentsRemaining: 0,
-      attachmentsInBackground: false,
-      notesProgressPct: 0,
-      attachmentsProgressPct: 0,
-      progressPct: 0,
-      concurrency: 2,
-      stageStatus: 'Scanning eligible notes',
-      currentStage: 'Scanning eligible notes...',
-      currentTitle: 'Preparing batch import queue...',
+    const res = await startBackgroundKeepImport({
+      uid: user.uid,
+      userEmail: user.email,
+      accountEmail: connectedEmail || user.email,
+      filename:
+        parsedNotes[0]?.method === 'google_keep_api'
+          ? `Keep API (${connectedEmail || user.email})`
+          : selectedTakeoutLabel || 'Takeout archive',
+      parsedNotes,
+      existingNotes: notes,
+      existingLabels,
+      deletedKeepIds,
+      reimportMode: activeMode,
+      recoverDeleted: shouldRecoverDeleted,
+      onlyExternalIds: runOpts?.onlyExternalIds,
+      skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
+      sessionBaseline: previewStats || null,
+      onAddLabels,
+      onRegisterFallback,
+      onShowToast,
     });
+    if (res && res.savedNotes.length > 0) {
+      onNotesImported?.(res.savedNotes);
+    }
+  };
 
-    const settledBgAttBox: { current: KeepBackgroundAttachmentsResult | null } = { current: null };
-
-    try {
-      const result = await importParsedKeepNotes({
-        uid: user.uid,
-        userEmail: connectedEmail || user.email,
-        parsedNotes,
-        existingNotes: notes,
-        reimportMode: activeMode,
-        deletedKeepIds,
-        respectDeletedTombstones: !shouldRecoverDeleted,
-        onlyExternalIds: runOpts?.onlyExternalIds,
-        skipCompletedExternalIds: runOpts?.skipCompletedExternalIds,
-        concurrency: 2,
-        batchSize: 25,
-        attachmentConcurrency: 3,
-        signal: controller.signal,
-        attachmentSignal: attController.signal,
-        onProgress: (p) => {
-          setImportProgress(p);
-          if (p.attachmentItems && p.attachmentItems.length > 0) {
-            setAttachmentItems(p.attachmentItems);
-          }
-        },
-        onAttachmentsProgress: (attStatus) => {
-          setBackgroundAttachmentStatus(attStatus);
-          if (attStatus.items && attStatus.items.length > 0) {
-            setAttachmentItems(attStatus.items);
-          }
-        },
-        onAttachmentsComplete: (bgResult) => {
-          settledBgAttBox.current = bgResult;
-          setBackgroundAttachmentStatus({
-            running: false,
-            total: bgResult.total,
-            completed: bgResult.completed,
-            failed: bgResult.failed,
-            remaining: 0,
-            progressPct:
-              bgResult.total === 0
-                ? 100
-                : Math.round((bgResult.completed / bgResult.total) * 100),
-            currentFilename: '',
-            interrupted: bgResult.interrupted,
-            items: bgResult.items,
-          });
-          if (bgResult.items && bgResult.items.length > 0) {
-            setAttachmentItems(bgResult.items);
-          }
-          setFailedRepairRecords(loadFailedKeepAttachments(user.uid));
-          setImportResult((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  attachmentsCompleted: bgResult.completed,
-                  attachmentsFailed: bgResult.failed,
-                  attachmentsInBackground: false,
-                  failedAttachmentExternalIds: bgResult.failedAttachmentExternalIds,
-                  attachmentItems: bgResult.items,
-                  failedAttachmentRecords: bgResult.failedRecords,
-                  errors:
-                    bgResult.errors.length > 0
-                      ? [...prev.errors, ...bgResult.errors]
-                      : prev.errors,
-                }
-              : prev
-          );
-
-          const histId = lastHistoryRecordIdRef.current;
-          if (histId) {
-            const finalStatus: 'completed' | 'interrupted' | 'partial' | 'failed' =
-              bgResult.interrupted || bgResult.failed > 0 ? 'partial' : 'completed';
-            api
-              .updateKeepImportHistory(histId, {
-                attachmentsTotal: bgResult.total,
-                attachmentsCompleted: bgResult.completed,
-                attachmentsFailed: bgResult.failed,
-                status: finalStatus,
-              })
-              .then(() => {
-                loadImportHistory();
-                onHistoryUpdated?.();
-              })
-              .catch(() => {});
-          }
-
-          if (bgResult.interrupted) {
-            onShowToast('Attachment uploads were paused.');
-          } else if (bgResult.failed > 0) {
-            setShowImportDetails(true);
-            onShowToast(
-              `Attachments finished with ${bgResult.failed} error${bgResult.failed === 1 ? '' : 's'} (${bgResult.completed}/${bgResult.total} uploaded). Use "Retry Failed Attachments" to repair.`
-            );
-          } else if (bgResult.total > 0) {
-            onShowToast(
-              `All Google Keep attachments completed (${bgResult.completed}/${bgResult.total}).`
-            );
-          }
-        },
-        onRegisterFallback,
-      });
-
-      const missingLabels = result.discoveredLabels.filter(
-        (l: string) => !existingLabels.includes(l)
-      );
-      if (missingLabels.length > 0) {
-        await onAddLabels(missingLabels).catch(() => {});
-      }
-
-      const settledBgAttResult = settledBgAttBox.current;
-      const finalResultSnapshot = settledBgAttResult
-        ? {
-            ...result,
-            attachmentsCompleted: settledBgAttResult.completed,
-            attachmentsFailed: settledBgAttResult.failed,
-            attachmentsInBackground: false,
-            failedAttachmentExternalIds: settledBgAttResult.failedAttachmentExternalIds,
-            attachmentItems: settledBgAttResult.items,
-            failedAttachmentRecords: settledBgAttResult.failedRecords,
-            errors:
-              settledBgAttResult.errors.length > 0
-                ? [...result.errors, ...settledBgAttResult.errors]
-                : result.errors,
-          }
-        : result;
-
-      setImportResult(finalResultSnapshot);
-      if (finalResultSnapshot.savedNotes && finalResultSnapshot.savedNotes.length > 0) {
-        onNotesImported?.(finalResultSnapshot.savedNotes);
-      }
-      if (finalResultSnapshot.attachmentItems.length > 0) {
-        setAttachmentItems(finalResultSnapshot.attachmentItems);
-      }
-
-      const usedMethod =
-        parsedNotes[0]?.method === 'google_keep_api' ? 'google_keep_api' : 'google_takeout';
-      const status: 'completed' | 'interrupted' | 'partial' | 'failed' =
-        finalResultSnapshot.interrupted
-          ? 'interrupted'
-          : finalResultSnapshot.failedCount > 0 &&
-              finalResultSnapshot.importedCount + finalResultSnapshot.updatedCount === 0
-            ? 'failed'
-            : finalResultSnapshot.failedCount > 0 || finalResultSnapshot.attachmentsFailed > 0
-              ? 'partial'
-              : 'completed';
-
-      try {
-        const histRes = await api.recordKeepImportHistory({
-          source: usedMethod === 'google_keep_api' ? 'Google Keep API' : 'Google Takeout',
-          method: usedMethod,
-          accountEmail: connectedEmail || user.email,
-          filename:
-            usedMethod === 'google_keep_api'
-              ? `Keep API (${connectedEmail || user.email})`
-              : selectedTakeoutLabel || 'Takeout archive',
-          reimportMode: activeMode,
-          totalFound: finalResultSnapshot.totalDiscovered,
-          importedCount: finalResultSnapshot.importedCount,
-          updatedCount: finalResultSnapshot.updatedCount,
-          skippedDuplicates:
-            finalResultSnapshot.skippedDuplicates + finalResultSnapshot.invalidSkipped,
-          failedCount: finalResultSnapshot.failedCount,
-          attachmentsTotal: finalResultSnapshot.attachmentsTotal,
-          attachmentsCompleted:
-            settledBgAttResult?.completed ?? finalResultSnapshot.attachmentsCompleted,
-          attachmentsFailed:
-            settledBgAttResult?.failed ?? finalResultSnapshot.attachmentsFailed,
-          status: settledBgAttResult
-            ? settledBgAttResult.interrupted ||
-              settledBgAttResult.failed > 0 ||
-              finalResultSnapshot.failedCount > 0
-              ? 'partial'
-              : status
-            : status,
-        });
-        if (histRes?.record?.id) {
-          lastHistoryRecordIdRef.current = histRes.record.id;
-          if (settledBgAttResult) {
-            api
-              .updateKeepImportHistory(histRes.record.id, {
-                attachmentsTotal: settledBgAttResult.total,
-                attachmentsCompleted: settledBgAttResult.completed,
-                attachmentsFailed: settledBgAttResult.failed,
-                status:
-                  settledBgAttResult.interrupted ||
-                  settledBgAttResult.failed > 0 ||
-                  finalResultSnapshot.failedCount > 0
-                    ? 'partial'
-                    : 'completed',
-              })
-              .catch(() => {});
-          }
-        }
-      } catch {
-        // Non-blocking
-      }
-      loadImportHistory();
-      onHistoryUpdated?.();
-
-      if (result.interrupted) {
-        onShowToast('Import paused safely. Your imported notes have been saved.');
-      } else if (result.attachmentsInBackground && result.attachmentsTotal > 0) {
-        onShowToast(
-          `Notes import completed (100%)! Uploading ${result.attachmentsTotal} attachment${result.attachmentsTotal === 1 ? '' : 's'}...`
-        );
-      } else if (result.restoredCount > 0 && result.restoredCount === result.importedCount) {
-        onShowToast(
-          `Restored ${result.restoredCount} previously deleted Google Keep ${
-            result.restoredCount === 1 ? 'note' : 'notes'
-          }!`
-        );
-      } else if (result.importedCount > 0 || result.updatedCount > 0) {
-        onShowToast(
-          `Imported ${result.importedCount} new${
-            result.updatedCount > 0 ? ` and updated ${result.updatedCount}` : ''
-          }${result.restoredCount > 0 ? ` (${result.restoredCount} restored)` : ''} Google Keep notes!`
-        );
-      } else if ((result.previouslyDeletedCount ?? 0) > 0 && result.importedCount === 0) {
-        onShowToast(
-          `Skipped ${result.previouslyDeletedCount} permanently deleted note${
-            result.previouslyDeletedCount === 1 ? '' : 's'
-          } still present in your Google Keep source.`
-        );
-      } else if (result.skippedDuplicates + result.invalidSkipped > 0) {
-        onShowToast('All notes from this export are already in Tonygists Keep.');
-      }
-    } catch (err: any) {
-      setParseError(err?.message || 'Import failed unexpectedly.');
-    } finally {
-      importAbortRef.current = null;
-      setImporting(false);
+  const handleRetryFailedNotes = async (onlyIds?: Set<string>) => {
+    if (importing) return;
+    setParseError(null);
+    const res = await retryFailedNotesInBackgroundImport({
+      uid: user.uid,
+      userEmail: user.email,
+      existingNotes: notes,
+      existingLabels,
+      deletedKeepIds,
+      onlyExternalIds: onlyIds,
+      parsedNotesOverride: parsedNotes,
+      recoverDeletedOverride:
+        recoverDeleted ||
+        (importResult?.restoredCount ?? 0) > 0 ||
+        (importResult?.previouslyDeletedCount ?? 0) > 0,
+      onAddLabels,
+      onRegisterFallback,
+      onShowToast,
+    });
+    if (res && res.savedNotes.length > 0) {
+      onNotesImported?.(res.savedNotes);
     }
   };
 
@@ -773,7 +581,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     }
 
     const attController = new AbortController();
-    attachmentAbortRef.current = attController;
+    repairAbortRef.current = attController;
     setRepairingAttachments(true);
     setRepairStatus({
       running: true,
@@ -796,62 +604,12 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         signal: attController.signal,
         onProgress: (st) => {
           setRepairStatus(st);
-          if (st.items && st.items.length > 0) {
-            setAttachmentItems((prev) => {
-              if (prev.length === 0) return st.items!;
-              const byId = new Map(prev.map((item) => [item.id, item]));
-              for (const updated of st.items!) {
-                byId.set(updated.id, updated);
-              }
-              return Array.from(byId.values());
-            });
-          }
         },
         onRegisterFallback,
       });
 
       const remaining = repairRes.remainingRecords;
       setFailedRepairRecords(remaining);
-      setImportResult((prev) => {
-        if (!prev) return prev;
-        const nextCompleted = Math.min(
-          prev.attachmentsTotal,
-          prev.attachmentsCompleted + repairRes.recovered
-        );
-        const nextFailed = Math.max(0, prev.attachmentsTotal - nextCompleted);
-        const updatedMap = new Map(prev.attachmentItems.map((it) => [it.id, it]));
-        for (const it of repairRes.items) {
-          updatedMap.set(it.id, it);
-        }
-        return {
-          ...prev,
-          attachmentsCompleted: nextCompleted,
-          attachmentsFailed: nextFailed,
-          attachmentItems: Array.from(updatedMap.values()),
-          failedAttachmentRecords: remaining,
-          errors: repairRes.errors.length > 0 ? repairRes.errors : remaining.length === 0 ? [] : prev.errors,
-        };
-      });
-
-      const histId = lastHistoryRecordIdRef.current;
-      if (histId && importResult) {
-        const nextCompleted = Math.min(
-          importResult.attachmentsTotal,
-          importResult.attachmentsCompleted + repairRes.recovered
-        );
-        const nextFailed = Math.max(0, importResult.attachmentsTotal - nextCompleted);
-        await api
-          .updateKeepImportHistory(histId, {
-            attachmentsTotal: importResult.attachmentsTotal,
-            attachmentsCompleted: nextCompleted,
-            attachmentsFailed: nextFailed,
-            status:
-              importResult.failedCount > 0 || nextFailed > 0 ? 'partial' : 'completed',
-          })
-          .catch(() => {});
-        loadImportHistory();
-        onHistoryUpdated?.();
-      }
 
       if (repairRes.recovered > 0 && repairRes.failed === 0) {
         onShowToast(
@@ -867,13 +625,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
         );
       }
     } finally {
-      attachmentAbortRef.current = null;
+      repairAbortRef.current = null;
       setRepairingAttachments(false);
     }
   };
 
   const handleCancelImport = () => {
-    importAbortRef.current?.abort();
+    cancelBackgroundKeepImport();
   };
 
   const toggleSelectImported = (id: string) => {
@@ -1029,24 +787,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
     await executeConfirmedDelete(retryTargets, deleteResult.succeededIds);
   };
 
-  const savedCheckpoint = useMemo(() => loadKeepImportCheckpoint(user.uid), [user.uid, isOpen]);
-  const checkpointResumeCount = useMemo(() => {
-    if (!savedCheckpoint || !parsedNotes || parsedNotes.length === 0) return 0;
-    const completed = new Set(savedCheckpoint.completedExternalIds);
-    return parsedNotes.filter((n) => !completed.has(n.externalKeepId) && !existingKeepIds.has(n.externalKeepId)).length;
-  }, [savedCheckpoint, parsedNotes, existingKeepIds]);
-
-  const notesSavedCanBrowseEarly = Boolean(
-    importing && importProgress?.phase === 'processing_attachments'
-  );
-
   if (!isOpen) return null;
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs"
       onClick={() => {
-        if ((!importing || notesSavedCanBrowseEarly) && !deleting) onClose();
+        if (!deleting) onClose();
       }}
     >
       <div
@@ -1076,7 +823,7 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
           </div>
           <button
             type="button"
-            disabled={(importing && !notesSavedCanBrowseEarly) || deleting}
+            disabled={deleting}
             onClick={onClose}
             aria-label="Close Google Keep import"
             className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
@@ -1940,34 +1687,50 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                     );
                   })()}
 
-                  {/* Resume saved checkpoint banner if available */}
-                  {!importing && !importResult && !checkpointDismissed && savedCheckpoint && checkpointResumeCount > 0 && (
-                    <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-amber-900 dark:text-amber-200">
-                        Previous paused import detected — {checkpointResumeCount} remaining note
-                        {checkpointResumeCount === 1 ? '' : 's'} ready to resume without duplicates.
-                      </span>
-                      <div className="flex items-center gap-2">
+                  {/* Durable Resumable Job / Recovery Banner */}
+                  {!importing && resumableJob && (resumableJob.processedKeepIds.length < resumableJob.totalEligible || resumableJob.failedCount > 0 || (resumableJob.failedRecords?.length || 0) > 0) && (
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 p-3.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                      <div className="space-y-0.5 min-w-0 flex-1">
+                        <div className="font-semibold text-amber-950 dark:text-amber-100">
+                          Incomplete Keep import ({resumableJob.processedKeepIds.length}/{resumableJob.totalEligible} saved
+                          {resumableJob.failedCount > 0 ? ` · ${resumableJob.failedCount} failed` : ''})
+                        </div>
+                        <div className="text-[11px] text-amber-900/85 dark:text-amber-200/85">
+                          {bgState.resumableHasParsedNotes || (parsedNotes && parsedNotes.length > 0)
+                            ? 'Resume right where you left off without creating duplicate notes.'
+                            : 'Select your Takeout file or reconnect Google Keep to finish remaining notes.'}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {(bgState.resumableHasParsedNotes || (parsedNotes && parsedNotes.length > 0)) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              resumableJob.processedKeepIds.length < resumableJob.totalEligible
+                                ? resumeBackgroundKeepImport({
+                                    uid: user.uid,
+                                    userEmail: user.email,
+                                    existingNotes: notes,
+                                    existingLabels,
+                                    deletedKeepIds,
+                                    parsedNotesOverride: parsedNotes,
+                                    onAddLabels,
+                                    onRegisterFallback,
+                                    onShowToast,
+                                  })
+                                : handleRetryFailedNotes()
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold"
+                          >
+                            {resumableJob.processedKeepIds.length < resumableJob.totalEligible
+                              ? 'Resume Import'
+                              : `Retry Failed (${resumableJob.failedCount})`}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
-                            executeImportRun({
-                              skipCompletedExternalIds: new Set(
-                                savedCheckpoint.completedExternalIds
-                              ),
-                            })
-                          }
-                          className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-semibold"
-                        >
-                          Resume Import
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            saveKeepImportCheckpoint(user.uid, null);
-                            setCheckpointDismissed(true);
-                          }}
-                          className="text-slate-500 hover:underline"
+                          onClick={() => dismissBackgroundKeepImportJob(user.uid, resumableJob.id)}
+                          className="text-slate-600 dark:text-slate-300 hover:underline font-medium"
                         >
                           Dismiss
                         </button>
@@ -1978,6 +1741,13 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                   {/* Live Self-Recovering Queue Progress */}
                   {importProgress && importing && (
                     <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 p-4 space-y-3.5">
+                      {(importProgress.isOfflinePaused || !bgState.isOnline) && (
+                        <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-3 py-2 text-[11px] font-medium text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                          <PauseCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                          <span>Network offline — import is paused safely and will auto-resume when your internet returns.</span>
+                        </div>
+                      )}
+
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -1987,7 +1757,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                                   ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
                                   : importProgress.stageStatus === 'Retrying note'
                                     ? 'bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300'
-                                    : 'bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300'
+                                    : importProgress.stageStatus === 'Paused'
+                                      ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                      : 'bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300'
                               }`}
                             >
                               {importProgress.stageStatus}
@@ -1995,6 +1767,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                             {importProgress.activeWorkers > 0 && (
                               <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                                 {importProgress.activeWorkers} active workers
+                              </span>
+                            )}
+                            {importProgress.retryingCount > 0 && (
+                              <span className="text-[11px] text-purple-600 dark:text-purple-300 tabular-nums">
+                                · {importProgress.retryingCount} retrying
                               </span>
                             )}
                             {importProgress.stalledRecoveries > 0 && (
@@ -2085,6 +1862,9 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         <div className="font-semibold text-slate-800 dark:text-slate-200">
                           Remaining: {importProgress.remainingEligible}
                         </div>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Import runs reliably in the background — you can close this window anytime.
                       </div>
                     </div>
                   )}
@@ -2463,18 +2243,11 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                           {importResult.failedExternalIds.length > 0 && (
                             <button
                               type="button"
-                              onClick={() =>
-                                executeImportRun({
-                                  onlyExternalIds: new Set(importResult.failedExternalIds),
-                                  recoverDeletedOverride:
-                                    recoverDeleted ||
-                                    (importResult.restoredCount ?? 0) > 0 ||
-                                    (importResult.previouslyDeletedCount ?? 0) > 0,
-                                })
-                              }
-                              className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+                              onClick={() => handleRetryFailedNotes()}
+                              className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                             >
-                              Retry Failed Notes ({importResult.failedExternalIds.length})
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Retry Failed Notes ({importResult.failedExternalIds.length})</span>
                             </button>
                           )}
                           {importResult.remainingExternalIds.length > 0 && (
@@ -2509,13 +2282,68 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                         {showImportDetails && (
                           <div className="rounded-lg bg-white/95 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-800 p-3 space-y-3 text-[11px]">
                             <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-700 dark:text-slate-200">
-                              <span>Import Details &amp; Attachment Diagnostics</span>
+                              <span>Import Details &amp; Diagnostics</span>
                               <span className="tabular-nums text-slate-500">
                                 Eligible: {importResult.totalEligible} · Intra-batch dup:{' '}
                                 {importResult.intraBatchSkipped} · Invalid/empty:{' '}
                                 {importResult.invalidSkipped}
                               </span>
                             </div>
+
+                            {/* Failed Notes Structured Diagnostics */}
+                            {failedNoteRecords.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-red-700 dark:text-red-300">
+                                  <span>Failed Notes ({failedNoteRecords.length})</span>
+                                  {failedNoteRecords.some((r) => r.canRetry) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRetryFailedNotes()}
+                                      className="text-red-700 dark:text-red-300 hover:underline inline-flex items-center gap-1"
+                                    >
+                                      <RefreshCw className="w-3 h-3" />
+                                      <span>Retry All Retryable</span>
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="max-h-48 overflow-y-auto rounded-lg border border-red-200/70 dark:border-red-900/60 divide-y divide-red-100 dark:divide-red-900/40">
+                                  {failedNoteRecords.map((rec) => (
+                                    <div key={rec.id} className="p-2.5 flex items-start justify-between gap-2.5">
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[240px]">
+                                            {rec.noteTitle}
+                                          </span>
+                                          <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 text-[10px] font-mono">
+                                            {rec.errorCode}
+                                          </span>
+                                          <span className="text-[10px] text-slate-500 tabular-nums">
+                                            {rec.attemptCount} attempt{rec.attemptCount === 1 ? '' : 's'}
+                                          </span>
+                                        </div>
+                                        <div className="text-red-700 dark:text-red-300 break-words">
+                                          {rec.reason}
+                                        </div>
+                                        {rec.errorResponse && (
+                                          <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                                            {rec.errorResponse}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRetryFailedNotes(new Set([rec.externalKeepId]))
+                                        }
+                                        className="px-2 py-1 rounded-md border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-semibold text-[10px] shrink-0"
+                                      >
+                                        Retry
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
 
                             {/* Per-attachment status breakdown */}
                             {attachmentItems.length > 0 && (
@@ -2868,6 +2696,70 @@ export const GoogleKeepImportModal: React.FC<GoogleKeepImportModalProps> = ({
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {isAdmin && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showAdminDiagnostics;
+                        setShowAdminDiagnostics(next);
+                        if (next && adminDiagnostics.length === 0) {
+                          loadAdminDiagnostics();
+                        }
+                      }}
+                      className="text-xs font-semibold text-slate-700 dark:text-slate-200 hover:underline inline-flex items-center gap-1.5"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-purple-600" />
+                      <span>
+                        {showAdminDiagnostics ? 'Hide Admin Diagnostic Log' : 'Admin Diagnostic Log'}
+                      </span>
+                    </button>
+                    {showAdminDiagnostics && (
+                      <button
+                        type="button"
+                        onClick={loadAdminDiagnostics}
+                        disabled={loadingAdminDiagnostics}
+                        className="text-xs font-semibold text-purple-600 dark:text-purple-400 hover:underline inline-flex items-center gap-1"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${loadingAdminDiagnostics ? 'animate-spin' : ''}`} />
+                        Refresh
+                      </button>
+                    )}
+                  </div>
+                  {showAdminDiagnostics && (
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto text-[11px]">
+                      {loadingAdminDiagnostics && adminDiagnostics.length === 0 ? (
+                        <div className="p-4 text-center text-slate-500">Loading admin diagnostic logs...</div>
+                      ) : adminDiagnostics.length === 0 ? (
+                        <div className="p-4 text-center text-slate-500">No failed Keep note diagnostics recorded.</div>
+                      ) : (
+                        adminDiagnostics.map((diag) => (
+                          <div key={diag.id} className="p-2.5 space-y-0.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                {diag.noteTitle} · {diag.accountEmail || diag.uid}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]">
+                                {diag.errorCode}
+                              </span>
+                            </div>
+                            <div className="text-red-600 dark:text-red-400 break-words">
+                              {diag.reason}
+                            </div>
+                            <div className="text-[10px] text-slate-400 tabular-nums">
+                              Job {diag.jobId} · Attempts: {diag.attemptCount} ·{' '}
+                              {diag.resolved ? 'Resolved' : diag.canRetry ? 'Retryable' : 'Non-retryable'} ·{' '}
+                              {new Date(diag.lastAttemptedAt).toLocaleString()}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </section>

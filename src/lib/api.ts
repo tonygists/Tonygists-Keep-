@@ -5,8 +5,11 @@ import type {
   AttachmentMetadata,
   CleanupAuditResult,
   EntitlementState,
+  FailedNoteDiagnosticRecord,
   HomepagePromotion,
   ImportHistoryRecord,
+  KeepImportJobRecord,
+  KeepImportJobStatus,
   Note,
   PublicAndroidAppConfig,
   ShareInfo,
@@ -471,6 +474,75 @@ export const api = {
         body: JSON.stringify(patch),
       }
     );
+  },
+
+  createOrUpdateKeepImportJob(payload: Partial<KeepImportJobRecord> & { id: string }) {
+    return apiFetch<{ job: KeepImportJobRecord }>('/api/keep-import/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getActiveKeepImportJob() {
+    return apiFetch<{ activeJob: KeepImportJobRecord | null; jobs: KeepImportJobRecord[] }>(
+      '/api/keep-import/jobs/active',
+      { cache: 'no-store' }
+    );
+  },
+
+  updateKeepImportJob(
+    jobId: string,
+    patch: {
+      status?: KeepImportJobStatus;
+      totalEligible?: number;
+      importedCount?: number;
+      updatedCount?: number;
+      skippedCount?: number;
+      failedCount?: number;
+      attachmentsTotal?: number;
+      attachmentsCompleted?: number;
+      attachmentsFailed?: number;
+      processedKeepIds?: string[];
+      failedRecords?: FailedNoteDiagnosticRecord[];
+      lastError?: string;
+    }
+  ) {
+    return apiFetch<{ job: KeepImportJobRecord }>(
+      `/api/keep-import/jobs/${encodeURIComponent(jobId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    );
+  },
+
+  saveKeepImportDiagnostics(payload: {
+    jobId: string;
+    records?: FailedNoteDiagnosticRecord[];
+    resolvedKeepIds?: string[];
+  }) {
+    return apiFetch<{ ok: boolean; count: number; resolvedCount: number }>(
+      '/api/keep-import/diagnostics',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  getKeepImportDiagnostics(jobId?: string) {
+    const query = jobId ? `?jobId=${encodeURIComponent(jobId)}` : '';
+    return apiFetch<{ diagnostics: FailedNoteDiagnosticRecord[] }>(
+      `/api/keep-import/diagnostics${query}`,
+      { cache: 'no-store' }
+    );
+  },
+
+  getAdminKeepDiagnostics() {
+    return apiFetch<{
+      diagnostics: FailedNoteDiagnosticRecord[];
+      jobs: KeepImportJobRecord[];
+    }>('/api/admin/keep-diagnostics', { cache: 'no-store' });
   },
 
   async uploadMedia(

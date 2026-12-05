@@ -5,6 +5,7 @@ import {
   CheckSquare,
   Copy,
   Image as ImageIcon,
+  Loader2,
   Mic,
   PenTool,
   RotateCcw,
@@ -65,7 +66,16 @@ import {
   signInWithGoogleIdentity,
   signOutGoogleIdentity,
 } from './lib/firebase';
-import { clearGoogleKeepAuthCache } from './lib/googleKeepImport';
+import {
+  cancelBackgroundKeepAttachments,
+  cancelBackgroundKeepImport,
+  clearGoogleKeepAuthCache,
+  getBackgroundKeepImportSnapshot,
+  hydrateBackgroundKeepImportForUser,
+  resumeBackgroundKeepImport,
+  subscribeBackgroundKeepImport,
+  type BackgroundKeepImportState,
+} from './lib/googleKeepImport';
 import {
   batchDeleteNotesForeverInFirestore,
   batchRestoreFromTrashInFirestore,
@@ -241,6 +251,14 @@ export default function App() {
     'skip_existing' | 'update_imported'
   >('skip_existing');
   const [keepHistoryRefreshKey, setKeepHistoryRefreshKey] = useState(0);
+  const [bgKeepState, setBgKeepState] = useState<BackgroundKeepImportState>(() =>
+    getBackgroundKeepImportSnapshot()
+  );
+  const lastMergedBgSeqRef = useRef(0);
+  const lastBgHistorySeqRef = useRef(0);
+  const allLabelsRef = useRef<string[]>(DEFAULT_LABELS);
+  const deletedKeepIdsRef = useRef<Set<string>>(deletedKeepIds);
+  deletedKeepIdsRef.current = deletedKeepIds;
   const [paymentBanner, setPaymentBanner] = useState<PaymentVerificationBanner | null>(null);
   const [promoRefreshKey, setPromoRefreshKey] = useState(0);
   const [hasActiveApk, setHasActiveApk] = useState(false);
@@ -367,6 +385,8 @@ export default function App() {
         bulkAbortControllerRef.current = null;
       }
 
+      cancelBackgroundKeepImport();
+      cancelBackgroundKeepAttachments();
       clearGoogleKeepAuthCache();
       setAdminSessionToken(null);
       setActiveAuthSessionUid(null);
@@ -738,6 +758,120 @@ export default function App() {
     };
   }, [fbUser, showToast]);
 
+  // Subscribe to module-level background Google Keep import runner & hydrate durable job state
+  useEffect(() => {
+    return subscribeBackgroundKeepImport((snap) => {
+      setBgKeepState(snap);
+    });
+  }, []);
+
+  useEffect(() => {
+    const uid = fbUser?.uid;
+    if (!uid) return;
+    let cancelled = false;
+    void hydrateBackgroundKeepImportForUser(uid).then((hydrated) => {
+      if (cancelled || !hydrated) return;
+      // Only auto-resume jobs that were interrupted by reload/crash or waiting for network when online
+      if (
+        (hydrated.status === 'interrupted' || hydrated.status === 'paused_offline') &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void resumeBackgroundKeepImport({
+          uid,
+          userEmail: fbUser.email || '',
+          existingNotes: notesRef.current,
+          existingLabels: allLabelsRef.current,
+          deletedKeepIds: deletedKeepIdsRef.current,
+          jobOverride: hydrated,
+          onAddLabels: async (newLabels) => {
+            const next = Array.from(new Set([...allLabelsRef.current, ...newLabels]));
+            await handleUpdatePreferences({ customLabels: next });
+          },
+          onRegisterFallback: (primary, fallback) =>
+            setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback })),
+          onShowToast: showToast,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fbUser?.uid, fbUser?.email, showToast]);
+
+  useEffect(() => {
+    if (!fbUser || !isOnline) return;
+    if (
+      bgKeepState.uid === fbUser.uid &&
+      !bgKeepState.running &&
+      bgKeepState.status === 'paused_offline' &&
+      bgKeepState.resumableHasParsedNotes
+    ) {
+      void resumeBackgroundKeepImport({
+        uid: fbUser.uid,
+        userEmail: fbUser.email || '',
+        existingNotes: notesRef.current,
+        existingLabels: allLabelsRef.current,
+        deletedKeepIds: deletedKeepIdsRef.current,
+        onAddLabels: async (newLabels) => {
+          const next = Array.from(new Set([...allLabelsRef.current, ...newLabels]));
+          await handleUpdatePreferences({ customLabels: next });
+        },
+        onRegisterFallback: (primary, fallback) =>
+          setAttachmentFallbacks((prev) => ({ ...prev, [primary]: fallback })),
+        onShowToast: showToast,
+      });
+    }
+  }, [
+    fbUser,
+    isOnline,
+    bgKeepState.uid,
+    bgKeepState.running,
+    bgKeepState.status,
+    bgKeepState.resumableHasParsedNotes,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (!fbUser || bgKeepState.uid !== fbUser.uid) return;
+    if (bgKeepState.lastSavedNotesSeq > lastMergedBgSeqRef.current) {
+      lastMergedBgSeqRef.current = bgKeepState.lastSavedNotesSeq;
+      const incoming = bgKeepState.lastSavedNotes;
+      if (incoming.length > 0) {
+        setLoadingNotes(false);
+        setNotes((prev) => {
+          const map = new Map(prev.map((n) => [n.id, n]));
+          for (const n of incoming) {
+            map.set(n.id, n);
+          }
+          const combined = Array.from(map.values()).sort((a, b) => {
+            if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+            return b.updatedAt - a.updatedAt;
+          });
+          saveLocalCachedNotes(fbUser.uid, combined);
+          return combined;
+        });
+      }
+      const missingLabels = bgKeepState.lastDiscoveredLabels.filter(
+        (l) => !allLabelsRef.current.includes(l)
+      );
+      if (missingLabels.length > 0) {
+        const next = Array.from(new Set([...allLabelsRef.current, ...missingLabels]));
+        void handleUpdatePreferences({ customLabels: next });
+      }
+    }
+    if (bgKeepState.historySeq > lastBgHistorySeqRef.current) {
+      lastBgHistorySeqRef.current = bgKeepState.historySeq;
+      setKeepHistoryRefreshKey((k) => k + 1);
+    }
+  }, [
+    fbUser,
+    bgKeepState.uid,
+    bgKeepState.lastSavedNotesSeq,
+    bgKeepState.lastSavedNotes,
+    bgKeepState.lastDiscoveredLabels,
+    bgKeepState.historySeq,
+  ]);
+
   // Reconcile Android-synced R2 attachments and populate signed proxy fallback URLs
   useEffect(() => {
     if (!fbUser || notes.length === 0) return;
@@ -859,6 +993,7 @@ export default function App() {
     }
     return Array.from(set);
   }, [preferences?.customLabels, notes]);
+  allLabelsRef.current = allLabels;
 
   // Browser Reminders Notification Loop
   useEffect(() => {
@@ -1968,6 +2103,37 @@ export default function App() {
         />
 
         <main className="flex-1 px-3 sm:px-6 pb-24 pt-2 max-w-7xl w-full mx-auto space-y-6">
+          {/* Background Google Keep Import Indicator (visible only while actively running with modal closed) */}
+          {bgKeepState.running && bgKeepState.uid === fbUser.uid && !googleKeepImportOpen && (
+            <button
+              type="button"
+              onClick={() => {
+                setGoogleKeepImportTab('import');
+                setGoogleKeepImportOpen(true);
+              }}
+              className="w-full max-w-5xl mx-auto flex items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-2.5 text-left shadow-xs hover:bg-amber-100/80 dark:hover:bg-amber-950/60 transition"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin text-amber-600 dark:text-amber-400" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {bgKeepState.status === 'paused_offline'
+                      ? 'Google Keep import paused (offline)'
+                      : `Importing Google Keep notes in background (${bgKeepState.progress?.completedEligible ?? 0}/${bgKeepState.progress?.totalEligible ?? 0})`}
+                  </p>
+                  {bgKeepState.progress?.currentTitle && (
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                      {bgKeepState.progress.currentTitle}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <span className="shrink-0 text-xs font-bold text-amber-700 dark:text-amber-300">
+                {bgKeepState.progress?.notesProgressPct ?? 0}% · View
+              </span>
+            </button>
+          )}
+
           {/* Dynamic Promotional Announcement Banner for TonyGists Keep Android App */}
           {activeSection === 'notes' && !searchQuery && typeFilter === 'all' && (
             <PromotionalBanner
@@ -2321,6 +2487,7 @@ export default function App() {
             email: userInfo.email,
             name: userInfo.name,
           }}
+          isAdmin={isAdminUser}
           notes={notes}
           deletedKeepIds={deletedKeepIds}
           existingLabels={allLabels}

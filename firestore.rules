@@ -449,7 +449,9 @@ service cloud.firestore {
              'syncVersion',
              'version',
              'syncStatus',
+             'createdAtMs',
              'updatedAtMs',
+             'createdAt',
              'updatedAt'
            ])) ||
           isAdmin()
