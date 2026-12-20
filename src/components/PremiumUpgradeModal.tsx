@@ -362,7 +362,7 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                   </div>
                   <p className="text-xs text-emerald-700 dark:text-emerald-300">
                     {isAdmin
-                      ? 'Unrestricted access to all image attachments, audio recording, Cloudflare R2 cloud sync, and administrator controls without payment.'
+                      ? 'Unrestricted access to all image attachments, audio recording, cloud media sync, and administrator controls without payment.'
                       : 'Your Paystack subscription is active. All image uploads and voice recording features are unlocked across web and Android.'}
                   </p>
                   {isPaidPremium && entitlement.subscription?.nextBillingDate && (
@@ -425,7 +425,7 @@ export const PremiumUpgradeModal: React.FC<PremiumUpgradeModalProps> = ({
                   <li className="flex items-start gap-2.5">
                     <ImageIcon className="w-4 h-4 text-orange-500 shrink-0 mt-0.5" />
                     <span>
-                      <strong className="font-semibold">Unlimited Image Uploads &amp; Camera Capture</strong> — Store high-resolution photos &amp; web thumbnails on Cloudflare R2 CDN.
+                      <strong className="font-semibold">Unlimited Image Uploads &amp; Camera Capture</strong> — Store high-resolution photos &amp; web thumbnails in cloud media storage.
                     </span>
                   </li>
                   <li className="flex items-start gap-2.5">

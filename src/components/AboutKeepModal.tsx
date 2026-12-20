@@ -118,7 +118,7 @@ export const AboutKeepModal: React.FC<AboutKeepModalProps> = ({ isOpen, onClose 
                 About Tonygists Keep
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Tony G Media and Tech Hub · Secure User Data Isolation &amp; Cloud Synchronization
+                Tonygists Media and Tech Hub · Capture. Organise. Remember. Stay Productive.
               </p>
             </div>
           </div>

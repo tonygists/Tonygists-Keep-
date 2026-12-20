@@ -213,7 +213,7 @@ export const SignInView: React.FC<SignInViewProps> = ({
       </main>
 
       <footer className="max-w-5xl w-full mx-auto text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 pt-4">
-        <span>Tonygists Keep · Tony G Media and Tech Hub</span>
+        <span>Tonygists Keep · Tonygists Media and Tech Hub</span>
         <div className="flex items-center gap-4">
           {onOpenAbout && (
             <button

@@ -425,7 +425,7 @@ export async function initializePaystackCheckout(params: {
   const secretKey = getPaystackSecretKey();
   if (!secretKey) {
     throw new Error(
-      'Paystack payments are not yet configured on this server (missing PAYSTACK_SECRET_KEY). If you just added it in AI Studio Secrets, restart/redeploy the app so the server reloads environment secrets.'
+      'Paystack payments are not yet configured on this server (missing PAYSTACK_SECRET_KEY). If you recently added it to your environment secrets, restart the server so it reloads environment configuration.'
     );
   }
   if (secretKey.startsWith('pk_')) {
