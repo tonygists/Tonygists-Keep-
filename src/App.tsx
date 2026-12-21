@@ -22,6 +22,7 @@ import {
 import { EditLabelsModal } from './components/EditLabelsModal';
 import { FloatingAddFab } from './components/FloatingAddFab';
 import { GoogleKeepImportModal } from './components/GoogleKeepImportModal';
+import { GreetingCard } from './components/GreetingCard';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
 import {
@@ -2132,6 +2133,15 @@ export default function App() {
                 {bgKeepState.progress?.notesProgressPct ?? 0}% · View
               </span>
             </button>
+          )}
+
+          {/* Dynamic Personalised Greeting, Date, Live Clock & Timezone Card */}
+          {activeSection === 'notes' && !searchQuery && typeFilter === 'all' && (
+            <GreetingCard
+              displayName={userInfo.name}
+              email={userInfo.email}
+              className="max-w-5xl mx-auto"
+            />
           )}
 
           {/* Dynamic Promotional Announcement Banner for TonyGists Keep Android App */}
